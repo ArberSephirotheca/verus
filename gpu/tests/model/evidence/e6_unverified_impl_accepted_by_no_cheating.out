@@ -1,0 +1,16 @@
+$ verus --crate-type=lib --no-cheating e6_unverified_impl_accepted_by_no_cheating.rs
+verification results:: 2 verified, 0 errors
+
+$ verus --crate-type=lib --no-cheating --no-external-by-default e6_unverified_impl_accepted_by_no_cheating.rs
+error: postcondition not satisfied
+  --> e6_unverified_impl_accepted_by_no_cheating.rs:20:13
+   |
+20 |             r == 1,
+   |             ^^^^^^ failed this postcondition
+...
+43 |         2
+   |         - at the end of the function body
+
+verification results:: 2 verified, 1 errors
+error: aborting due to 1 previous error
+

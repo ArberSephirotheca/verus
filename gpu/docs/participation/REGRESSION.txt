@@ -1,0 +1,32 @@
+Verus's own test suite on the patched tree (Verus bfffda99 + warp-participation.patch, version
+with the cluster level)
+Run on 2026-11-28 in this tree, aarch64 (Jetson AGX Thor):
+  vargo test --release -p rust_verify_test --no-fail-fast
+
+  test binaries: 155 (154 of upstream + tests/warp_participation.rs)
+  tests passed:  5,535
+  tests failed:  2
+  tests ignored: 63
+
+The two failures are tests/observer.rs::test_observer_cvc5_eval and
+::test_observer_cvc5_confirmed_failures. Both stop with
+  "could not execute cvc5 process (No such file or directory)":
+the cvc5 solver is not installed on this machine. They do not involve the patch.
+
+tests/warp_participation.rs: 80 passed (58 from the two-level version, with one expected
+message updated, and 22 for the cluster level).
+tests/no_cheating.rs: 15 passed, tests/no_cheating_assumptions.rs: 24 passed (the patch adds
+three rules to `--no-cheating`; an earlier version of one of them broke two tests of
+no_cheating.rs and was narrowed).
+vstd: 2357 verified, 0 errors.
+`vargo fmt -- --check`: clean.
+
+With the same binary:
+  gpu/tests/model/run.sh          121 items, 0 mismatches (29 verify, 92 rejected)
+  audit/check.sh                 58 commands; accepted exactly the 9 listed in audit/expected_accepted.txt
+
+History of these numbers:
+  two-level version (block, warp):         5,513 passed; library 97 items, then 106 with tensor cores
+  three-level version (cluster added):     5,535 passed; library 121 items
+The 106 items that existed before the cluster level were changed mechanically (a cluster
+phase parameter in the footprint signatures) and give the same verdicts at the same places.

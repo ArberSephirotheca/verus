@@ -1,0 +1,28 @@
+verification results:: 1 verified, 0 errors
+error[E0283]: type annotations needed
+  --> e2_tracked_token_erasure.rs:41:15
+   |
+41 |     let tid = thread_idx(Tracked(&*th));
+   |               ^^^^^^^^^^ ------------- type must be known at this point
+   |               |
+   |               cannot infer type of the type parameter `K` declared on the function `thread_idx`
+   |
+   = note: the type must implement `Protocol`
+help: the trait `Protocol` is implemented for `Saxpy`
+  --> e2_tracked_token_erasure.rs:34:1
+   |
+34 | impl Protocol for Saxpy {
+   | ^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `thread_idx`
+  --> e2_tracked_token_erasure.rs:25:22
+   |
+25 | pub fn thread_idx<K: Protocol>(Tracked(th): Tracked<&Token<K>>) -> (r: u32)
+   |                      ^^^^^^^^ required by this bound in `thread_idx`
+help: consider specifying a concrete type for the type parameter `K`
+   |
+41 |     let tid = thread_idx::</* Type */>(Tracked(&*th));
+   |                         ++++++++++++++
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0283`.

@@ -1,0 +1,37 @@
+error: postcondition not satisfied
+   --> gpu.rs:179:13
+    |
+179 |             !concurrent(t1, bp1, wp1, t2, bp2, wp2),  // OBL[race-free: a write conflicts with a concurrent access of another thread]
+    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ failed this postcondition
+    |
+   ::: evidence/e5_symbolic_stride_without_hints.rs:41:11
+    |
+ 41 |     proof fn race_free(&self, l: Launch, t1: nat, bp1: nat, wp1: nat, t2: nat, bp2: nat, wp2: nat, buf: nat, i: int) {
+    |           ---------------------------------------------------------------------------------------------------------- at the end of the function body
+
+error: precondition not satisfied
+   --> evidence/e5_symbolic_stride_without_hints.rs:55:13
+    |
+ 55 |             self.m.write(tid * self.stride + j, j, th);
+    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+   ::: gpu.rs:626:13
+    |
+626 |             i < self.len(),  // OBL[bounds: write index out of bounds]
+    |             -------------- failed precondition
+
+error: possible arithmetic underflow/overflow
+  --> evidence/e5_symbolic_stride_without_hints.rs:55:26
+   |
+55 |             self.m.write(tid * self.stride + j, j, th);
+   |                          ^^^^^^^^^^^^^^^^^
+
+error: possible arithmetic underflow/overflow
+  --> evidence/e5_symbolic_stride_without_hints.rs:55:26
+   |
+55 |             self.m.write(tid * self.stride + j, j, th);
+   |                          ^^^^^^^^^^^^^^^^^^^^^
+
+verification results:: 7 verified, 2 errors
+error: aborting due to 4 previous errors
+

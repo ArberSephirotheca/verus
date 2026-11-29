@@ -1,0 +1,1116 @@
+// gpu.rs -- TRUSTED GPU model for "footprint contracts" (WarpDRF, CUDA configuration).
+//
+// Everything in this file is trusted. Kernel code lives in other files. A kernel file is NOT a
+// crate root: check.py generates the root, which includes this file as the trusted module
+// `crate::gpu` and the kernel file as the module `crate::kernel`, locked with
+// `#[verus::untrusted]` and `#[forbid(unsafe_code)]`, and runs
+// `verus --no-cheating --no-external-by-default` on it. Kernel files start with
+// `use crate::gpu::*;`.
+//
+// This file needs Verus with the participation pass (source/vir/src/warp_participation.rs). The roles given to
+// the functions below (`#[verifier::cluster(...)]`, `#[verifier::block(...)]`,
+// `#[verifier::warp(...)]`) make that pass enforce what no library precondition can express:
+//   - every branch/loop that encloses a synchronisation event has a guard obtained from
+//     `uniform_cluster` / `uniform_block` / `uniform_warp`, and no thread leaves early
+//     before an event
+//     (the structural half of Condition 2);
+//   - events are performed only by functions that declare it, never through a closure, a
+//     function value or `dyn`;
+//   - everything a kernel body can reach is checked by Verus, including for termination.
+//
+// Each `requires`/`ensures` clause that kernel code can fail carries a tag `// OBL[...]`;
+// check.py reads the tag from Verus's own diagnostic to say WHICH obligation failed.
+#![verus::trusted]
+#![allow(unused_imports)]
+#![allow(dead_code)]
+
+use vstd::prelude::*;
+
+verus! {
+
+// =====================================================================================
+// 1. Launch model
+// =====================================================================================
+// A launch runs a GRID of `gdim` blocks (gridDim = (gdim,1,1)), each of `bdim` threads
+// (blockDim = (bdim,1,1)), in CLUSTERS of `cdim` consecutive blocks (`__cluster_dims__(cdim,
+// 1, 1)`; a launch without cluster dimensions has cdim = 1: every block is a cluster of its
+// own). Warp width 32, lanes x-contiguous: warp = tid / 32, lane = tid % 32.
+// All statements below are about the REFERENCE execution of the launch: threads run in a
+// fixed order, each up to its next barrier or warp primitive; a primitive fires when all
+// its participants have arrived. There is a barrier for each of the three nested groups: the
+// warp, the block and the cluster. Nothing synchronises two different clusters.
+//
+// A `Launch` value is the launch as seen from ONE block: every thread of block `bidx` has the
+// same `Launch` value, two blocks of one launch agree on `gdim`, `bdim` and `cdim`.
+
+/// The reference execution of one launch, as observed by one block. Opaque: kernel code can
+/// only name the values below.
+#[verifier::external_body]
+pub ghost struct Run {
+    _private: (),
+}
+
+impl Run {
+    /// Value of location (buf, i) during the interval of warp `warp` (of the observing block)
+    /// that has cluster phase `cp`, block phase `bp` and warp phase `wp`, PROVIDED no thread of
+    /// the grid may write it concurrently with that interval (see `State::quiescent`). Has no
+    /// lane parameter: it is warp-uniform.
+    pub uninterp spec fn stable(self, buf: nat, i: int, cp: nat, bp: nat, warp: nat, wp: nat) -> u32;
+
+    /// Operand that lane `lane` of warp `warp` (of the observing block) supplies to the
+    /// collective at position `pos` of the warp schedule.
+    pub uninterp spec fn operand(self, warp: nat, pos: nat, lane: nat) -> u32;
+}
+
+pub ghost struct Launch {
+    pub gdim: nat,  // gridDim.x
+    pub bidx: nat,  // blockIdx.x
+    pub bdim: nat,  // blockDim.x
+    pub cdim: nat,  // blocks in a cluster (1 if the launch has no cluster dimensions)
+    pub run: Run,
+}
+
+/// The launch as seen from one CLUSTER: every block of the cluster has the same `Cluster`
+/// value. It has no block index, so whatever is phrased in terms of it is cluster-uniform.
+pub ghost struct Cluster {
+    pub gdim: nat,
+    pub bdim: nat,
+    pub cdim: nat,
+    pub cidx: nat,  // index of the cluster in the grid
+}
+
+impl Launch {
+    /// Clusters are complete: the grid size is a multiple of the cluster size.
+    pub open spec fn wf(self) -> bool {
+        &&& self.bidx < self.gdim && self.gdim <= 0xffff_ffff && 0 < self.bdim <= 1024
+        &&& 0 < self.cdim <= self.gdim && self.gdim % self.cdim == 0
+    }
+
+    /// Index of the block's cluster in the grid.
+    pub open spec fn cidx(self) -> nat {
+        self.bidx / self.cdim
+    }
+
+    /// Rank of the block in its cluster (`%cluster_ctarank`, `cluster.block_rank()`).
+    pub open spec fn rank(self) -> nat {
+        self.bidx % self.cdim
+    }
+
+    pub open spec fn cluster(self) -> Cluster {
+        Cluster { gdim: self.gdim, bdim: self.bdim, cdim: self.cdim, cidx: self.cidx() }
+    }
+
+    /// Number of threads in warp `warp` (the last warp of a block may be partial).
+    pub open spec fn warp_size(self, warp: nat) -> nat {
+        if 32 * warp + 32 <= self.bdim {
+            32
+        } else if 32 * warp < self.bdim {
+            (self.bdim - 32 * warp) as nat
+        } else {
+            0
+        }
+    }
+
+    /// `other` is a DIFFERENT block of the same grid launch.
+    pub open spec fn other_block(self, other: Launch) -> bool {
+        &&& other.wf()
+        &&& other.gdim == self.gdim
+        &&& other.bdim == self.bdim
+        &&& other.cdim == self.cdim
+        &&& other.bidx != self.bidx
+    }
+
+    /// The two blocks (of one launch) are in the same cluster.
+    pub open spec fn same_cluster(self, other: Launch) -> bool {
+        self.cidx() == other.cidx()
+    }
+}
+
+/// Is the buffer with identity `buf` a `__shared__` array? Every block has its own instance
+/// of such a buffer. A thread writes only the instance of its own block; it can load from the
+/// instance of another block of its cluster (distributed shared memory, `Buf::read_remote`).
+/// All other buffers are global: one instance, addressable by every thread of the grid.
+pub uninterp spec fn is_shared(buf: nat) -> bool;
+
+// =====================================================================================
+// 2. Synchronisation events
+// =====================================================================================
+/// Cluster-level events: cluster-uniform guards and cluster barriers.
+pub enum ClusterEv {
+    Guard(bool),
+    Sync,
+}
+
+/// Block-level events: block-uniform guards and block barriers.
+pub enum BlockEv {
+    Guard(bool),
+    Sync,
+}
+
+/// Warp-level events: warp-uniform guards, the warp barrier, the warp collectives, and the
+/// tensor-core multiply-accumulate.
+pub enum WarpEv {
+    Guard(bool),
+    Sync,
+    Shfl,
+    ShflXor,
+    Reduce,
+    Mma,
+}
+
+/// The checker's race rule, with a phase for each of the three nested groups: cluster phase
+/// = number of cluster barriers executed, block phase = number of `__syncthreads`, warp phase
+/// = number of `__syncwarp`. Two accesses of DISTINCT threads of ONE block are potentially
+/// concurrent iff their cluster phases are equal, their block phases are equal, and (the
+/// threads are in different warps or their warp phases are equal).
+/// Accesses of threads of two different blocks of ONE cluster are potentially concurrent iff
+/// their cluster phases are equal (see `ClusterProtocol`); those of two different clusters
+/// always are (see `GridProtocol`).
+pub open spec fn concurrent(t1: nat, cp1: nat, bp1: nat, wp1: nat, t2: nat, cp2: nat, bp2: nat, wp2: nat) -> bool {
+    cp1 == cp2 && bp1 == bp2 && (t1 / 32 != t2 / 32 || wp1 == wp2)
+}
+
+// =====================================================================================
+// 3. The kernel contract (user-supplied; nothing in it is trusted)
+// =====================================================================================
+pub trait Protocol: Sized {
+    /// Launch contract: what the kernel assumes about the launch and its arguments. It must
+    /// hold for every block of the launch.
+    spec fn pre(&self, l: Launch) -> bool;
+
+    /// Write footprint: may thread `tid` of block `l.bidx` write (buf, i) in cluster phase
+    /// `cp`, block phase `bp`, warp phase `wp`? (Of a `__shared__` buffer: the instance of
+    /// the thread's own block.)
+    spec fn wr(&self, l: Launch, cp: nat, bp: nat, wp: nat, tid: nat, buf: nat, i: int) -> bool;
+
+    /// Read footprint.
+    spec fn rd(&self, l: Launch, cp: nat, bp: nat, wp: nat, tid: nat, buf: nat, i: int) -> bool;
+
+    /// Cluster schedule: the sequence of cluster events EVERY thread of the cluster executes.
+    /// Its parameter is the cluster, not the block, so whatever it says is cluster-uniform.
+    open spec fn csched(&self, c: Cluster) -> Seq<ClusterEv> {
+        Seq::empty()
+    }
+
+    /// A number of cluster barriers that every thread of the cluster is sure to execute.
+    /// A load through distributed shared memory must come before the last of them
+    /// (`Buf::read_remote`); kernels without such loads leave it at 0.
+    open spec fn csyncs(&self, c: Cluster) -> nat {
+        0
+    }
+
+    /// Block schedule: the sequence of block events EVERY thread of the block executes.
+    /// It has no thread parameter, so whatever it says is block-uniform.
+    open spec fn bsched(&self, l: Launch) -> Seq<BlockEv> {
+        Seq::empty()
+    }
+
+    /// Warp schedule: the sequence of warp events EVERY lane of warp `warp` executes.
+    /// It has no lane parameter, so whatever it says is warp-uniform.
+    open spec fn wsched(&self, l: Launch, warp: nat) -> Seq<WarpEv> {
+        Seq::empty()
+    }
+
+    /// Rely/guarantee invariant on collective operands: every lane proves it for the value
+    /// it supplies at warp-schedule position `pos` and may assume it of the other lanes.
+    open spec fn operand_inv(&self, l: Launch, warp: nat, pos: nat, lane: nat, v: u32) -> bool {
+        true
+    }
+
+    /// Condition 1 inside one block, the two-thread obligation: whenever the footprints let
+    /// two distinct threads of the block touch the same location, one of them writing, the two
+    /// accesses are NOT concurrent under the checker's rule.
+    proof fn race_free(
+        &self,
+        l: Launch,
+        t1: nat,
+        cp1: nat,
+        bp1: nat,
+        wp1: nat,
+        t2: nat,
+        cp2: nat,
+        bp2: nat,
+        wp2: nat,
+        buf: nat,
+        i: int,
+    )
+        requires
+            l.wf(),
+            self.pre(l),
+            t1 < l.bdim,
+            t2 < l.bdim,
+            t1 != t2,
+            self.wr(l, cp1, bp1, wp1, t1, buf, i),
+            self.wr(l, cp2, bp2, wp2, t2, buf, i) || self.rd(l, cp2, bp2, wp2, t2, buf, i),
+        ensures
+            !concurrent(t1, cp1, bp1, wp1, t2, cp2, bp2, wp2),  // OBL[race-free: a write conflicts with a concurrent access of another thread]
+    ;
+}
+
+/// Condition 1 between two blocks of a launch WITHOUT clusters. Required of every kernel that
+/// is launched on a grid of more than one block with `launch_grid`. Every block is then a
+/// cluster of its own and no barrier orders two blocks, so a write of one block conflicts
+/// with ANY access of another block to the same location, whatever the phases: the
+/// footprints may let two blocks meet only on `__shared__` buffers, of which each block has
+/// its own instance.
+pub trait GridProtocol: Protocol {
+    proof fn grid_free(
+        &self,
+        l1: Launch,
+        t1: nat,
+        cp1: nat,
+        bp1: nat,
+        wp1: nat,
+        l2: Launch,
+        t2: nat,
+        cp2: nat,
+        bp2: nat,
+        wp2: nat,
+        buf: nat,
+        i: int,
+    )
+        requires
+            l1.wf(),
+            l1.other_block(l2),
+            self.pre(l1),
+            self.pre(l2),
+            t1 < l1.bdim,
+            t2 < l2.bdim,
+            self.wr(l1, cp1, bp1, wp1, t1, buf, i),
+            self.wr(l2, cp2, bp2, wp2, t2, buf, i) || self.rd(l2, cp2, bp2, wp2, t2, buf, i),
+        ensures
+            is_shared(buf),  // OBL[grid-race-free: a write conflicts with an access of another block (no barrier orders two blocks)]
+    ;
+}
+
+/// The contract of a kernel that is launched in clusters (`launch_cluster`) or that loads
+/// through distributed shared memory (`Buf::read_remote`).
+///
+/// The cluster barrier orders the blocks of one cluster as `__syncthreads` orders the warps
+/// of one block: two accesses of threads of two blocks of one cluster are potentially
+/// concurrent iff their cluster phases are equal. Nothing orders two clusters.
+pub trait ClusterProtocol: Protocol {
+    /// Load footprint of distributed shared memory: may thread `tid` of block `l.bidx` load
+    /// cell `i` of the instance of the `__shared__` buffer `buf` that belongs to the block of
+    /// rank `rank` of its cluster, in phases (`cp`, `bp`, `wp`)?
+    spec fn rd_remote(&self, l: Launch, cp: nat, bp: nat, wp: nat, tid: nat, rank: nat, buf: nat, i: int) -> bool;
+
+    /// Condition 1 between two blocks of one launch. Whenever the footprints let a thread
+    /// of block `l1` write a location that a thread of another block `l2` may touch
+    ///  - a global cell, or
+    ///  - a cell of block `l1`'s instance of a `__shared__` buffer, which `l2` loads through
+    ///    distributed shared memory,
+    /// the two blocks are in the same cluster and the two accesses are in different cluster
+    /// phases: a cluster barrier lies between them.
+    proof fn cluster_free(
+        &self,
+        l1: Launch,
+        t1: nat,
+        cp1: nat,
+        bp1: nat,
+        wp1: nat,
+        l2: Launch,
+        t2: nat,
+        cp2: nat,
+        bp2: nat,
+        wp2: nat,
+        buf: nat,
+        i: int,
+    )
+        requires
+            l1.wf(),
+            l1.other_block(l2),
+            self.pre(l1),
+            self.pre(l2),
+            t1 < l1.bdim,
+            t2 < l2.bdim,
+            self.wr(l1, cp1, bp1, wp1, t1, buf, i),
+            ({
+                ||| !is_shared(buf) && (self.wr(l2, cp2, bp2, wp2, t2, buf, i) || self.rd(l2, cp2, bp2, wp2, t2, buf, i))
+                ||| is_shared(buf) && l1.same_cluster(l2) && self.rd_remote(l2, cp2, bp2, wp2, t2, l1.rank(), buf, i)
+            }),
+        ensures
+            l1.same_cluster(l2) && cp1 != cp2,  // OBL[cluster-race-free: a write conflicts with an access of another block that no cluster barrier orders]
+    ;
+
+    /// Condition 1 inside one block, for a load of the block's OWN instance through
+    /// distributed shared memory (rank = the block's own rank): it is an access to the same
+    /// memory as the local accesses of the block, so the rule for two threads of one block
+    /// applies.
+    proof fn remote_free(
+        &self,
+        l: Launch,
+        t1: nat,
+        cp1: nat,
+        bp1: nat,
+        wp1: nat,
+        t2: nat,
+        cp2: nat,
+        bp2: nat,
+        wp2: nat,
+        buf: nat,
+        i: int,
+    )
+        requires
+            l.wf(),
+            self.pre(l),
+            t1 < l.bdim,
+            t2 < l.bdim,
+            t1 != t2,
+            is_shared(buf),
+            self.wr(l, cp1, bp1, wp1, t1, buf, i),
+            self.rd_remote(l, cp2, bp2, wp2, t2, l.rank(), buf, i),
+        ensures
+            !concurrent(t1, cp1, bp1, wp1, t2, cp2, bp2, wp2),  // OBL[race-free: a write conflicts with a concurrent access of another thread]
+    ;
+}
+
+/// Global cells indexed `blockIdx.x * blockDim.x + threadIdx.x` (in either operand order) are
+/// distinct for distinct blocks. A verified convenience lemma for `grid_free` proofs.
+pub proof fn lemma_block_offset(b1: nat, t1: nat, b2: nat, t2: nat, d: nat)
+    requires
+        t1 < d,
+        t2 < d,
+        b1 != b2,
+    ensures
+        b1 * d + t1 != b2 * d + t2,
+        d * b1 + t1 != d * b2 + t2,
+{
+    if b1 < b2 {
+        assert(b1 * d + d <= b2 * d && d * b1 == b1 * d && d * b2 == b2 * d) by (nonlinear_arith)
+            requires
+                b1 < b2,
+        ;
+    } else {
+        assert(b2 * d + d <= b1 * d && d * b1 == b1 * d && d * b2 == b2 * d) by (nonlinear_arith)
+            requires
+                b2 < b1,
+        ;
+    }
+}
+
+/// A kernel = a contract + a per-thread body. (Two traits because Verus's trait-cycle check
+/// rejects a method body that instantiates library generics with the impl it belongs to.)
+pub trait Kernel: Protocol {
+    /// The code of one thread. `opens_invariants none` makes it DEVICE code: Verus then lets
+    /// it call only functions that are themselves declared `opens_invariants none`, i.e. the
+    /// device-side operations of this file (sections 4 and 5), vstd's primitive operations
+    /// (wrapping arithmetic etc.) and user helpers that carry the same clause. It cannot call
+    /// the host side (`Device::new`, `alloc`, `launch`), locks, or anything else that blocks.
+    #[verifier::cluster(convergent)]
+    fn body(&self, th: &mut Thread<Self>)
+        requires
+            old(th)@.at_entry(*self),
+        ensures
+            final(th)@.block_done(),  // OBL[barrier-uniformity: thread ends without completing the block schedule]
+            final(th)@.warp_done(),  // OBL[participation: thread ends without completing its warp schedule]
+            final(th)@.cluster_done(),  // OBL[cluster-uniformity: thread ends without completing the cluster schedule]
+            final(th)@.syncs_done(),  // OBL[dsm-exited: thread ends before it has executed the number of cluster barriers that the contract declares (`csyncs`)]
+        opens_invariants none  // OBL[device-code: kernel code may only call device-side operations (functions declared `opens_invariants none`)]
+    ;
+}
+
+// =====================================================================================
+// 4. The per-thread handle
+// =====================================================================================
+/// Ghost state of one GPU thread.
+pub ghost struct State<K> {
+    pub kernel: K,
+    pub launch: Launch,
+    pub tid: nat,
+    pub cphase: nat,  // cluster phase = number of cluster barriers executed
+    pub bphase: nat,  // block phase = number of block barriers executed
+    pub wphase: nat,  // warp phase  = number of warp barriers executed
+    pub cpc: nat,  // position in the cluster schedule
+    pub bpc: nat,  // position in the block schedule
+    pub wpc: nat,  // position in the warp schedule
+}
+
+impl<K: Protocol> State<K> {
+    pub open spec fn warp(self) -> nat {
+        self.tid / 32
+    }
+
+    pub open spec fn lane(self) -> nat {
+        self.tid % 32
+    }
+
+    pub open spec fn at_entry(self, k: K) -> bool {
+        &&& self.kernel == k
+        &&& self.launch.wf()
+        &&& k.pre(self.launch)
+        &&& self.tid < self.launch.bdim
+        &&& self.cphase == 0
+        &&& self.bphase == 0
+        &&& self.wphase == 0
+        &&& self.cpc == 0
+        &&& self.bpc == 0
+        &&& self.wpc == 0
+    }
+
+    pub open spec fn cluster_done(self) -> bool {
+        self.cpc == self.kernel.csched(self.launch.cluster()).len()
+    }
+
+    /// The thread has executed the cluster barriers that the contract promises (`csyncs`).
+    pub open spec fn syncs_done(self) -> bool {
+        self.cphase >= self.kernel.csyncs(self.launch.cluster())
+    }
+
+    pub open spec fn block_done(self) -> bool {
+        self.bpc == self.kernel.bsched(self.launch).len()
+    }
+
+    pub open spec fn warp_done(self) -> bool {
+        self.wpc == self.kernel.wsched(self.launch, self.warp()).len()
+    }
+
+    /// The next event of the cluster schedule is `e`.
+    pub open spec fn cluster_ev(self, e: ClusterEv) -> bool {
+        self.cpc < self.kernel.csched(self.launch.cluster()).len() && self.kernel.csched(
+            self.launch.cluster(),
+        )[self.cpc as int] == e
+    }
+
+    /// The next event of the block schedule is `e`.
+    pub open spec fn block_ev(self, e: BlockEv) -> bool {
+        self.bpc < self.kernel.bsched(self.launch).len() && self.kernel.bsched(self.launch)[self.bpc as int]
+            == e
+    }
+
+    /// The next event of this thread's warp schedule is `e`.
+    pub open spec fn warp_ev(self, e: WarpEv) -> bool {
+        self.wpc < self.kernel.wsched(self.launch, self.warp()).len() && self.kernel.wsched(
+            self.launch,
+            self.warp(),
+        )[self.wpc as int] == e
+    }
+
+    pub open spec fn may_write(self, buf: nat, i: int) -> bool {
+        self.kernel.wr(self.launch, self.cphase, self.bphase, self.wphase, self.tid, buf, i)
+    }
+
+    pub open spec fn may_read(self, buf: nat, i: int) -> bool {
+        self.kernel.rd(self.launch, self.cphase, self.bphase, self.wphase, self.tid, buf, i) || self.kernel.wr(
+            self.launch,
+            self.cphase,
+            self.bphase,
+            self.wphase,
+            self.tid,
+            buf,
+            i,
+        )
+    }
+
+    /// No thread of the GRID may write (buf, i) concurrently with this thread's current
+    /// interval. Lane-independent. Two parts:
+    ///  - no thread of this block, in an interval that is concurrent with the current one;
+    ///  - if the buffer is global: no thread of any other block, in any phase. (Stronger
+    ///    than needed for a block of the same cluster, where another cluster phase would do.)
+    /// A `__shared__` buffer is written by the threads of its own block only.
+    pub open spec fn quiescent(self, buf: nat, i: int) -> bool {
+        &&& forall|t: nat, q: nat|
+            t < self.launch.bdim && (t / 32 != self.warp() || q == self.wphase) ==> !#[trigger] self.kernel.wr(
+                self.launch,
+                self.cphase,
+                self.bphase,
+                q,
+                t,
+                buf,
+                i,
+            )
+        &&& (is_shared(buf) || forall|l2: Launch, c: nat, p: nat, q: nat, t: nat|
+            self.launch.other_block(l2) && self.kernel.pre(l2) && t < l2.bdim ==> !#[trigger] self.kernel.wr(
+                l2,
+                c,
+                p,
+                q,
+                t,
+                buf,
+                i,
+            ))
+    }
+
+    pub open spec fn operand_ok(self, lane: nat, v: u32) -> bool {
+        self.kernel.operand_inv(self.launch, self.warp(), self.wpc, lane, v)
+    }
+
+    /// State after a cluster event / block event / warp event.
+    pub open spec fn cluster_step(self) -> Self {
+        State { cpc: self.cpc + 1, ..self }
+    }
+
+    pub open spec fn block_step(self) -> Self {
+        State { bpc: self.bpc + 1, ..self }
+    }
+
+    pub open spec fn warp_step(self) -> Self {
+        State { wpc: self.wpc + 1, ..self }
+    }
+}
+
+/// The per-thread handle. Opaque and zero-sized; only the launch rules create one.
+/// `&Thread`  = capability to access memory within the current footprint;
+/// `&mut Thread` = capability to execute synchronisation events.
+#[verifier::external_body]
+#[verifier::reject_recursive_types(K)]
+pub struct Thread<K> {
+    _kernel: core::marker::PhantomData<K>,
+}
+
+impl<K: Protocol> Thread<K> {
+    pub uninterp spec fn view(&self) -> State<K>;
+
+    // ---- launch queries -------------------------------------------------------------
+    /// threadIdx.x
+    #[verifier::external_body]
+    pub fn thread_idx(&self) -> (r: u32)
+        ensures
+            r == self@.tid,
+        opens_invariants none
+    {
+        unimplemented!()
+    }
+
+    /// blockDim.x
+    #[verifier::external_body]
+    pub fn block_dim(&self) -> (r: u32)
+        ensures
+            r == self@.launch.bdim,
+        opens_invariants none
+    {
+        unimplemented!()
+    }
+
+    /// blockIdx.x
+    #[verifier::external_body]
+    pub fn block_idx(&self) -> (r: u32)
+        ensures
+            r == self@.launch.bidx,
+        opens_invariants none
+    {
+        unimplemented!()
+    }
+
+    /// gridDim.x
+    #[verifier::external_body]
+    pub fn grid_dim(&self) -> (r: u32)
+        ensures
+            r == self@.launch.gdim,
+        opens_invariants none
+    {
+        unimplemented!()
+    }
+
+    /// `%cluster_ctarank` (`cluster.block_rank()`): rank of the block in its cluster
+    #[verifier::external_body]
+    pub fn cluster_rank(&self) -> (r: u32)
+        ensures
+            r == self@.launch.rank(),
+            r < self@.launch.cdim,
+        opens_invariants none
+    {
+        unimplemented!()
+    }
+
+    /// `%cluster_nctarank` (`cluster.dim_blocks().x`): number of blocks in a cluster
+    #[verifier::external_body]
+    pub fn cluster_dim(&self) -> (r: u32)
+        ensures
+            r == self@.launch.cdim,
+        opens_invariants none
+    {
+        unimplemented!()
+    }
+
+    // ---- barriers -------------------------------------------------------------------
+    /// `cluster.sync()`, i.e. `barrier.cluster.arrive.release.aligned;
+    /// barrier.cluster.wait.acquire.aligned`: cluster barrier. Advances the cluster phase.
+    /// PTX: when the wait completes, the "memory accesses ... requested, in program order,
+    /// prior to the preceding barrier.cluster.arrive by all threads in the cluster are
+    /// complete and visible to the executing thread". In a launch without cluster dimensions
+    /// the cluster is the block.
+    #[verifier::external_body]
+    #[verifier::cluster(primitive)]
+    pub fn cluster_sync(&mut self)
+        requires
+            old(self)@.cluster_ev(ClusterEv::Sync),  // OBL[cluster-uniformity: the cluster barrier is not the next event of the cluster schedule]
+        ensures
+            final(self)@ == (State { cphase: old(self)@.cphase + 1, ..old(self)@.cluster_step() }),
+        opens_invariants none
+    {
+        unimplemented!()
+    }
+
+    /// __syncthreads(): block barrier. Advances the block phase.
+    #[verifier::external_body]
+    #[verifier::block(primitive)]
+    pub fn sync_threads(&mut self)
+        requires
+            old(self)@.block_ev(BlockEv::Sync),  // OBL[barrier-uniformity: __syncthreads is not the next event of the block schedule]
+        ensures
+            final(self)@ == (State { bphase: old(self)@.bphase + 1, ..old(self)@.block_step() }),
+        opens_invariants none
+    {
+        unimplemented!()
+    }
+
+    /// __syncwarp(): warp barrier (full mask). Advances the warp phase.
+    #[verifier::external_body]
+    #[verifier::warp(primitive)]
+    pub fn sync_warp(&mut self)
+        requires
+            old(self)@.warp_ev(WarpEv::Sync),  // OBL[participation: __syncwarp is not the next event of the warp schedule]
+        ensures
+            final(self)@ == (State { wphase: old(self)@.wphase + 1, ..old(self)@.warp_step() }),
+        opens_invariants none
+    {
+        unimplemented!()
+    }
+
+    // ---- declared-uniform control ------------------------------------------------------
+    /// Declares `c` as the condition of a branch or loop that encloses a cluster barrier.
+    /// It must equal the value the cluster schedule gives, hence be the same in every thread
+    /// of the cluster.
+    #[verifier::external_body]
+    #[verifier::cluster(primitive, uniform)]
+    pub fn uniform_cluster(&mut self, c: bool) -> (r: bool)
+        requires
+            old(self)@.cluster_ev(ClusterEv::Guard(c)),  // OBL[cluster-uniformity: guard is not cluster-uniform]
+        ensures
+            r == c,
+            final(self)@ == old(self)@.cluster_step(),
+        opens_invariants none
+    {
+        c
+    }
+
+    /// Declares `c` as the condition of a branch or loop that encloses a block barrier.
+    /// It must equal the value the block schedule gives, hence be the same in every thread
+    /// of the block.
+    #[verifier::external_body]
+    #[verifier::block(primitive, uniform)]
+    pub fn uniform_block(&mut self, c: bool) -> (r: bool)
+        requires
+            old(self)@.block_ev(BlockEv::Guard(c)),  // OBL[barrier-uniformity: guard is not block-uniform]
+        ensures
+            r == c,
+            final(self)@ == old(self)@.block_step(),
+        opens_invariants none
+    {
+        c
+    }
+
+    /// Declares `c` as the condition of a branch or loop that encloses a warp primitive.
+    /// It must equal the value the warp schedule gives, hence be the same in every lane.
+    #[verifier::external_body]
+    #[verifier::warp(primitive, uniform)]
+    pub fn uniform_warp(&mut self, c: bool) -> (r: bool)
+        requires
+            old(self)@.warp_ev(WarpEv::Guard(c)),  // OBL[participation: guard of a warp primitive is not warp-uniform]
+        ensures
+            r == c,
+            final(self)@ == old(self)@.warp_step(),
+        opens_invariants none
+    {
+        c
+    }
+
+    // ---- warp collectives (full mask). They do NOT advance any phase. ---------------------
+    /// __shfl_sync(0xffffffff, v, src): the operand of lane `src`.
+    #[verifier::external_body]
+    #[verifier::warp(primitive)]
+    pub fn shfl(&mut self, v: u32, src: u32) -> (r: u32)
+        requires
+            old(self)@.warp_ev(WarpEv::Shfl),  // OBL[participation: shuffle is not the next event of the warp schedule]
+            old(self)@.operand_ok(old(self)@.lane(), v),  // OBL[operand-inv: operand violates the declared operand invariant]
+            src < 32,
+        ensures
+            final(self)@ == old(self)@.warp_step(),
+            old(self)@.launch.run.operand(old(self)@.warp(), old(self)@.wpc, old(self)@.lane()) == v,
+            32 * old(self)@.warp() + src < old(self)@.launch.bdim ==> r == old(self)@.launch.run.operand(
+                old(self)@.warp(),
+                old(self)@.wpc,
+                src as nat,
+            ) && old(self)@.operand_ok(src as nat, r),
+        opens_invariants none
+    {
+        unimplemented!()
+    }
+
+    /// __shfl_xor_sync(0xffffffff, v, mask): the operand of lane `lane ^ mask`.
+    #[verifier::external_body]
+    #[verifier::warp(primitive)]
+    pub fn shfl_xor(&mut self, v: u32, mask: u32) -> (r: u32)
+        requires
+            old(self)@.warp_ev(WarpEv::ShflXor),  // OBL[participation: xor-shuffle is not the next event of the warp schedule]
+            old(self)@.operand_ok(old(self)@.lane(), v),  // OBL[operand-inv: operand violates the declared operand invariant]
+            mask < 32,
+        ensures
+            final(self)@ == old(self)@.warp_step(),
+            old(self)@.launch.run.operand(old(self)@.warp(), old(self)@.wpc, old(self)@.lane()) == v,
+            32 * old(self)@.warp() + xor_lane(old(self)@.lane(), mask) < old(self)@.launch.bdim ==> r
+                == old(self)@.launch.run.operand(
+                old(self)@.warp(),
+                old(self)@.wpc,
+                xor_lane(old(self)@.lane(), mask),
+            ) && old(self)@.operand_ok(xor_lane(old(self)@.lane(), mask), r),
+        opens_invariants none
+    {
+        unimplemented!()
+    }
+
+    /// warp_reduce_sum(v): the wrapping sum of the operands of all lanes of the warp.
+    /// The value is specified for a complete warp only (32 lanes); it is then the same in
+    /// every lane.
+    #[verifier::external_body]
+    #[verifier::warp(primitive)]
+    pub fn reduce_sum(&mut self, v: u32) -> (r: u32)
+        requires
+            old(self)@.warp_ev(WarpEv::Reduce),  // OBL[participation: reduction is not the next event of the warp schedule]
+            old(self)@.operand_ok(old(self)@.lane(), v),  // OBL[operand-inv: operand violates the declared operand invariant]
+        ensures
+            final(self)@ == old(self)@.warp_step(),
+            old(self)@.launch.run.operand(old(self)@.warp(), old(self)@.wpc, old(self)@.lane()) == v,
+            old(self)@.launch.warp_size(old(self)@.warp()) == 32 ==> r == reduce_result(
+                old(self)@.launch.run,
+                old(self)@.warp(),
+                old(self)@.wpc,
+            ),
+            old(self)@.launch.warp_size(old(self)@.warp()) == 32 ==> forall|j: nat|
+                j < 32 ==> old(self)@.operand_ok(
+                    j,
+                    #[trigger] old(self)@.launch.run.operand(old(self)@.warp(), old(self)@.wpc, j),
+                ),
+        opens_invariants none
+    {
+        unimplemented!()
+    }
+
+    // ---- tensor cores. SAFETY ONLY: the result is not specified. ---------------------------
+    /// `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {c}, {a}, {b}, {c}`: one
+    /// multiply-accumulate `C += A * B` of a 16x16 by a 16x8 tile on the tensor cores. Every
+    /// lane supplies its fragments of the three matrices in registers (`a`, `b`: two BF16
+    /// values per word) and receives its fragment of the result.
+    ///
+    /// What is checked is what PTX requires of the instruction (PTX ISA 9.5, section
+    /// "Multiply-and-Accumulate Instruction: mma"): "all threads in the warp must execute the
+    /// same mma instruction"; in conditionally executed code only "if it is known that all
+    /// threads in the warp evaluate the condition identically, otherwise behavior is
+    /// undefined"; and undefined also "if any thread in the warp has exited". So it is
+    ///  - a warp primitive: the participation pass keeps it out of lane-dependent control and
+    ///    away from lanes that left early;
+    ///  - an event of the warp schedule, like every other warp primitive;
+    ///  - allowed in a complete warp of 32 threads only.
+    /// It touches no memory, so it has no footprint, and it advances no phase: PTX gives no
+    /// memory-ordering guarantee for it, unlike `bar.warp.sync`.
+    ///
+    /// The result is NOT specified (no `ensures` on `d`): a kernel can store it, but cannot
+    /// prove anything about its value, nor use it where a proof is needed (an index, a
+    /// uniform guard). PTX itself leaves "the accumulation order, rounding, and handling of
+    /// subnormal inputs" of the BF16 form unspecified.
+    #[verifier::external_body]
+    #[verifier::warp(primitive)]
+    pub fn mma_bf16(&mut self, c: [f32; 4], a: [u32; 4], b: [u32; 2]) -> (d: [f32; 4])
+        requires
+            old(self)@.warp_ev(WarpEv::Mma),  // OBL[participation: mma.sync is not the next event of the warp schedule]
+            old(self)@.launch.warp_size(old(self)@.warp()) == 32,  // OBL[complete-warp: mma.sync needs a complete warp of 32 threads]
+        ensures
+            final(self)@ == old(self)@.warp_step(),
+        opens_invariants none
+    {
+        unimplemented!()
+    }
+}
+
+/// `__float_as_uint(x)`: the bits of a float32, to keep it in a `Buf` (whose cells are u32).
+#[verifier::external_body]
+pub fn float_as_uint(x: f32) -> (r: u32)
+    ensures
+        r == f32_to_bits(x),
+    opens_invariants none
+{
+    x.to_bits()
+}
+
+/// `__uint_as_float(u)`: the float32 with bits `u`.
+#[verifier::external_body]
+pub fn uint_as_float(u: u32) -> (r: f32)
+    ensures
+        f32_to_bits(r) == u,
+    opens_invariants none
+{
+    f32::from_bits(u)
+}
+
+/// Lane selected by an xor-shuffle.
+pub open spec fn xor_lane(lane: nat, mask: u32) -> nat {
+    ((lane as u32) ^ mask) as nat
+}
+
+/// Wrapping sum of the operands of lanes 0..n of a collective.
+pub open spec fn operand_sum(run: Run, warp: nat, pos: nat, n: nat) -> u32
+    decreases n,
+{
+    if n == 0 {
+        0
+    } else {
+        operand_sum(run, warp, pos, (n - 1) as nat).wrapping_add(run.operand(warp, pos, (n - 1) as nat))
+    }
+}
+
+/// Result of a sum reduction over a complete warp. It has no lane parameter.
+pub open spec fn reduce_result(run: Run, warp: nat, pos: nat) -> u32 {
+    operand_sum(run, warp, pos, 32)
+}
+
+// =====================================================================================
+// 5. Device memory
+// =====================================================================================
+/// A buffer of u32 cells: global memory (one instance for the grid) or a `__shared__` array
+/// (one instance per block), see `is_shared`.
+#[verifier::external_body]
+pub struct Buf {
+    ptr: *mut u32,
+    len: usize,
+}
+
+// The kernel object, hence its buffers, is shared by all threads of the launch.
+#[verifier::external]
+unsafe impl Sync for Buf {
+
+}
+
+#[verifier::external]
+unsafe impl Send for Buf {
+
+}
+
+impl Buf {
+    /// Identity of the buffer: a location is a pair (id, index), within one block if the
+    /// buffer is `__shared__`.
+    pub uninterp spec fn id(&self) -> nat;
+
+    pub uninterp spec fn len(&self) -> nat;
+
+    /// Is this a `__shared__` array (one instance per block)?
+    pub open spec fn shared(&self) -> bool {
+        is_shared(self.id())
+    }
+
+    /// Read cell `i`. Conformance: the cell is in the thread's read or write footprint for
+    /// its current phases.
+    #[verifier::external_body]
+    pub fn read<K: Protocol>(&self, i: u32, th: &Thread<K>) -> (r: u32)
+        requires
+            i < self.len(),  // OBL[bounds: read index out of bounds]
+            th@.may_read(self.id(), i as int),  // OBL[conformance: read outside the declared footprint of the current phase]
+        ensures
+            th@.quiescent(self.id(), i as int) ==> r == th@.launch.run.stable(
+                self.id(),
+                i as int,
+                th@.cphase,
+                th@.bphase,
+                th@.warp(),
+                th@.wphase,
+            ),
+        opens_invariants none
+    {
+        unimplemented!()
+    }
+
+    /// Distributed shared memory: load cell `i` of the instance of this `__shared__` array
+    /// that belongs to the block of rank `rank` of the thread's cluster, i.e.
+    /// `ld.shared::cluster` at the address `mapa.shared::cluster` gives
+    /// (`cluster.map_shared_rank(&a[i], rank)`). With the thread's own rank it is the
+    /// thread's own instance.
+    ///
+    /// Beyond the footprint, the memory must EXIST. PTX: "The executing CTA has to make sure
+    /// that the shared memory of the peer CTA exists before communicating with it via shared
+    /// memory and the peer CTA hasn't exited before completing the shared memory operation."
+    /// CUDA's rule for it is a cluster barrier on either side: after the first one every
+    /// block has started, and a block cannot pass a later one, hence cannot exit, before the
+    /// loading thread arrives there too. So the load must lie between two cluster barriers:
+    /// in a cluster phase of at least 1, and with a cluster barrier still to come (`csyncs`).
+    ///
+    /// The value is not specified.
+    #[verifier::external_body]
+    pub fn read_remote<K: ClusterProtocol>(&self, rank: u32, i: u32, th: &Thread<K>) -> (r: u32)
+        requires
+            self.shared(),  // OBL[dsm-shared: only a `__shared__` array has an instance in every block]
+            rank < th@.launch.cdim,  // OBL[dsm-rank: the cluster has no block of that rank]
+            i < self.len(),  // OBL[bounds: read index out of bounds]
+            1 <= th@.cphase,  // OBL[dsm-started: remote load before the first cluster barrier (the other blocks may not have started)]
+            th@.cphase < th@.kernel.csyncs(th@.launch.cluster()),  // OBL[dsm-exited: remote load with no cluster barrier promised after it (the block that owns the memory may have exited)]
+            th@.kernel.rd_remote(
+                th@.launch,
+                th@.cphase,
+                th@.bphase,
+                th@.wphase,
+                th@.tid,
+                rank as nat,
+                self.id(),
+                i as int,
+            ),  // OBL[conformance: remote load outside the declared footprint of the current phase]
+        opens_invariants none
+    {
+        unimplemented!()
+    }
+
+    /// Write cell `i`. Conformance: the cell is in the thread's write footprint for its
+    /// current phases.
+    #[verifier::external_body]
+    pub fn write<K: Protocol>(&self, i: u32, v: u32, th: &Thread<K>)
+        requires
+            i < self.len(),  // OBL[bounds: write index out of bounds]
+            th@.may_write(self.id(), i as int),  // OBL[conformance: write outside the declared footprint of the current phase]
+        opens_invariants none
+    {
+        unimplemented!()
+    }
+}
+
+// =====================================================================================
+// 6. Host side: allocation and launch
+// =====================================================================================
+// None of the functions below is declared `opens_invariants none`, so Verus rejects a call
+// of any of them from kernel code (`Kernel::body` and whatever it calls).
+
+/// The device as the host sees it. A launch borrows it exclusively.
+#[verifier::external_body]
+pub struct Device {
+    _private: (),
+}
+
+impl Device {
+    /// Identities of the buffers allocated through this handle.
+    pub uninterp spec fn allocated(&self) -> Set<nat>;
+
+    #[verifier::external_body]
+    pub fn new() -> (d: Device)
+        ensures
+            d.allocated() == Set::<nat>::empty(),
+    {
+        unimplemented!()
+    }
+
+    /// Allocate a global buffer. Buffer identities are unique: the new one differs from every
+    /// buffer this handle allocated before.
+    #[verifier::external_body]
+    pub fn alloc(&mut self, len: u32) -> (b: Buf)
+        ensures
+            b.len() == len,
+            !b.shared(),
+            !old(self).allocated().contains(b.id()),
+            final(self).allocated() == old(self).allocated().insert(b.id()),
+    {
+        unimplemented!()
+    }
+
+    /// Declare a `__shared__` array of `len` cells: every block of a launch gets its own
+    /// instance.
+    #[verifier::external_body]
+    pub fn alloc_shared(&mut self, len: u32) -> (b: Buf)
+        ensures
+            b.len() == len,
+            b.shared(),
+            !old(self).allocated().contains(b.id()),
+            final(self).allocated() == old(self).allocated().insert(b.id()),
+    {
+        unimplemented!()
+    }
+}
+
+/// Every buffer that the footprints of `k` mention, for a launch of `gdim` blocks of `bdim`
+/// threads in clusters of `cdim` blocks, is in `bufs`.
+pub open spec fn footprint_within<K: Protocol>(k: K, gdim: nat, cdim: nat, bdim: nat, bufs: Set<nat>) -> bool {
+    forall|l: Launch, cp: nat, bp: nat, wp: nat, t: nat, buf: nat, i: int|
+        #![trigger k.wr(l, cp, bp, wp, t, buf, i)]
+        #![trigger k.rd(l, cp, bp, wp, t, buf, i)]
+        l.wf() && l.gdim == gdim && l.cdim == cdim && l.bdim == bdim && k.pre(l) && t < bdim && (k.wr(
+            l,
+            cp,
+            bp,
+            wp,
+            t,
+            buf,
+            i,
+        ) || k.rd(l, cp, bp, wp, t, buf, i)) ==> bufs.contains(buf)
+}
+
+/// The same for the load footprint of distributed shared memory.
+pub open spec fn remote_footprint_within<K: ClusterProtocol>(k: K, gdim: nat, cdim: nat, bdim: nat, bufs: Set<nat>) -> bool {
+    forall|l: Launch, cp: nat, bp: nat, wp: nat, t: nat, rank: nat, buf: nat, i: int|
+        #![trigger k.rd_remote(l, cp, bp, wp, t, rank, buf, i)]
+        l.wf() && l.gdim == gdim && l.cdim == cdim && l.bdim == bdim && k.pre(l) && t < bdim && k.rd_remote(
+            l,
+            cp,
+            bp,
+            wp,
+            t,
+            rank,
+            buf,
+            i,
+        ) ==> bufs.contains(buf)
+}
+
+/// `k<<<1, bdim>>>(..)`: launch ONE block of `bdim` threads running `k.body`.
+///
+/// The launch rules are the ONLY way a kernel body runs: only here are `Thread` handles
+/// created, one per thread, each in the entry state `at_entry(*k)` with its own `tid < bdim`.
+/// A launch
+///  - shares `k` between its threads, so `K: Sync` (no single-threaded interior mutability);
+///  - borrows the device exclusively and may touch only buffers of that device, so no other
+///    launch overlaps it;
+///  - cannot be issued by kernel code (see `Kernel::body`).
+#[verifier::external_body]
+pub fn launch<K: Kernel + Sync>(dev: &mut Device, k: &K, bdim: u32)
+    requires
+        0 < bdim <= 1024,  // OBL[launch: illegal block size]
+        forall|l: Launch| l.gdim == 1 && l.bidx == 0 && l.bdim == bdim && l.cdim == 1 ==> #[trigger] k.pre(l),  // OBL[launch-contract: the launch does not satisfy the kernel's precondition]
+        footprint_within(*k, 1, 1, bdim as nat, old(dev).allocated()),  // OBL[launch-buffers: the footprint mentions a buffer that this device did not allocate]
+    ensures
+        final(dev).allocated() == old(dev).allocated(),
+{
+    unimplemented!()
+}
+
+/// `k<<<gdim, bdim>>>(..)`: launch a grid of `gdim` blocks of `bdim` threads, without cluster
+/// dimensions (every block is a cluster of its own). All blocks run concurrently, so the
+/// kernel must also satisfy the two-block obligation (`GridProtocol`).
+#[verifier::external_body]
+pub fn launch_grid<K: Kernel + GridProtocol + Sync>(dev: &mut Device, k: &K, gdim: u32, bdim: u32)
+    requires
+        0 < gdim,  // OBL[launch: illegal grid size]
+        0 < bdim <= 1024,  // OBL[launch: illegal block size]
+        forall|l: Launch| l.gdim == gdim && l.bidx < gdim && l.bdim == bdim && l.cdim == 1 ==> #[trigger] k.pre(l),  // OBL[launch-contract: the launch does not satisfy the kernel's precondition]
+        footprint_within(*k, gdim as nat, 1, bdim as nat, old(dev).allocated()),  // OBL[launch-buffers: the footprint mentions a buffer that this device did not allocate]
+    ensures
+        final(dev).allocated() == old(dev).allocated(),
+{
+    unimplemented!()
+}
+
+/// `k<<<gdim, bdim>>>(..)` of a kernel with `__cluster_dims__(cdim, 1, 1)`: launch a grid of
+/// `gdim` blocks of `bdim` threads in clusters of `cdim` consecutive blocks (block `b` has
+/// rank `b % cdim` in cluster `b / cdim`). The blocks of a cluster can synchronise
+/// (`Thread::cluster_sync`) and load from each other's `__shared__` arrays
+/// (`Buf::read_remote`), so the kernel must satisfy the obligations of `ClusterProtocol`.
+/// CUDA requires the grid size to be a multiple of the cluster size. The largest cluster
+/// that a device supports is not modelled.
+#[verifier::external_body]
+pub fn launch_cluster<K: Kernel + ClusterProtocol + Sync>(dev: &mut Device, k: &K, gdim: u32, cdim: u32, bdim: u32)
+    requires
+        0 < gdim,  // OBL[launch: illegal grid size]
+        0 < cdim && gdim % cdim == 0,  // OBL[launch: the grid size is not a multiple of the cluster size]
+        0 < bdim <= 1024,  // OBL[launch: illegal block size]
+        forall|l: Launch| l.gdim == gdim && l.bidx < gdim && l.bdim == bdim && l.cdim == cdim ==> #[trigger] k.pre(l),  // OBL[launch-contract: the launch does not satisfy the kernel's precondition]
+        footprint_within(*k, gdim as nat, cdim as nat, bdim as nat, old(dev).allocated()),  // OBL[launch-buffers: the footprint mentions a buffer that this device did not allocate]
+        remote_footprint_within(*k, gdim as nat, cdim as nat, bdim as nat, old(dev).allocated()),  // OBL[launch-buffers: the footprint mentions a buffer that this device did not allocate]
+    ensures
+        final(dev).allocated() == old(dev).allocated(),
+{
+    unimplemented!()
+}
+
+} // verus!

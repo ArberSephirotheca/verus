@@ -1,0 +1,11 @@
+# Reproductions of the independent review (findings/) that the patched Verus still accepts,
+# and why. Everything else in findings/ must be rejected. check.sh compares.
+C01_labeled_block_false_positive.rs                 correct: a labeled block is not a loop (it was wrongly rejected before)
+C01b_labeled_block_in_helper_false_positive.rs      correct: same, in a helper
+F04a_drop_impl_outside_macro.rs                     outside the kernel profile: an unchecked Drop impl is invisible in VIR; needs --no-external-by-default
+F04b_drop_impl_external_attr.rs                     outside the kernel profile: needs --no-cheating (then the external impl is rejected)
+F04c_drop_impl_outside_macro__no_cheating.rs        outside the kernel profile: needs --no-external-by-default as well
+F10g_role_on_external_fn_ignored.rs                 a role on a function outside verus! is ignored, with a Verus warning
+F06_cross_crate/cratea.rs                           a library crate (correctly accepted)
+F06_cross_crate/crateb.rs                           outside the kernel profile: crate A must be checked with --no-cheating, which rejects its termination opt-out
+F06_cross_crate/cratec.rs                           a library crate (correctly accepted)
