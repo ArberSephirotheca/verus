@@ -3,6 +3,8 @@
 //!
 //!   gpu-kernel expand FILE.rs          print FILE with every `kernel fn` expanded
 //!   gpu-kernel emit-protocol FILE.rs   print the inferred protocols as JSON
+//!   gpu-kernel emit-cuda FILE.rs       print every kernel as CUDA C (the twin given to
+//!                                      the original faial-subgroup)
 //!
 //! Exit status: 0, or 1 if a kernel was rejected, or 2 for a usage or parse error.
 
@@ -56,8 +58,10 @@ fn parts(path: &str, src: &str) -> Result<Vec<Part>, String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() != 3 || !["expand", "emit-protocol"].contains(&args[1].as_str()) {
-        eprintln!("usage: gpu-kernel expand FILE.rs\n       gpu-kernel emit-protocol FILE.rs");
+    if args.len() != 3 || !["expand", "emit-protocol", "emit-cuda"].contains(&args[1].as_str()) {
+        eprintln!(
+            "usage: gpu-kernel expand FILE.rs\n       gpu-kernel emit-protocol FILE.rs\n       gpu-kernel emit-cuda FILE.rs"
+        );
         return ExitCode::from(2);
     }
     let (cmd, path) = (args[1].as_str(), args[2].as_str());
@@ -97,6 +101,28 @@ fn main() -> ExitCode {
                 }
             }
             print!("{}", out);
+        }
+        "emit-cuda" => {
+            let mut first = true;
+            for part in parts {
+                if let Part::Verus(items) = part {
+                    for k in verus_gpu_kernel::parse_items(&items) {
+                        match k.and_then(|k| verus_gpu_kernel::cuda::emit(&k)) {
+                            Ok(text) => {
+                                if !first {
+                                    println!();
+                                }
+                                first = false;
+                                print!("{}", text);
+                            }
+                            Err(errors) => {
+                                failed = true;
+                                report(path, &errors);
+                            }
+                        }
+                    }
+                }
+            }
         }
         _ => {
             let mut kernels = Vec::new();

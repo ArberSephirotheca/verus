@@ -9,14 +9,14 @@ use vstd::prelude::*;
 
 verus! {
 
-kernel fn saxpy(a: u32, x: &Buf, y: &Buf) //~ ERROR[race-free]
+kernel fn saxpy(a: u32, x: &Buf, y: &Buf)
     requires
         grid_dim() == 1,
         block_dim() <= x.len(),
         block_dim() + 1 <= y.len(),
 {
     let i = thread_idx();
-    y[i] = a.wrapping_mul(x[i]).wrapping_add(y[i + 1]);
+    y[i] = a.wrapping_mul(x[i]).wrapping_add(y[i + 1]); //~ ERROR[msg:data race: the store at line 19 and the load at line 19 can touch the same cell of `y`]
 }
 
 } // verus!

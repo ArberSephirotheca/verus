@@ -8,7 +8,7 @@ use vstd::prelude::*;
 
 verus! {
 
-kernel fn mm_ids(ids: &Buf) //~ ERROR[race-free]
+kernel fn mm_ids(ids: &Buf)
     requires
         grid_dim() == 1,
         block_dim() == 32,
@@ -16,7 +16,7 @@ kernel fn mm_ids(ids: &Buf) //~ ERROR[race-free]
 {
     let shared = shared_buf(16);
     if thread_idx() % 2 == 0 {
-        shared[thread_idx() / 2] = thread_idx();
+        shared[thread_idx() / 2] = thread_idx(); //~ ERROR[msg:data race: the store at line 19 and the load at line 23 can touch the same cell of `shared`]
     }
     let head = shfl(thread_idx(), 0);
     if thread_idx() < 16 {

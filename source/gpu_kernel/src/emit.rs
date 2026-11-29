@@ -299,10 +299,15 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
     );
 
     let body = &inferred.body;
-    // The race obligations are reported at the kernel's name.
+    // The race obligations: one lemma per pair of accesses (check.rs), used by the two
+    // obligations of the model. What is left of the obligations themselves is reported at
+    // the kernel's name.
+    let proofs = crate::check::generate(kernel, proto);
+    let (lemmas, race_body, grid_body) = (proofs.lemmas, proofs.race_body, proofs.grid_body);
     let race_proofs = crate::infer::respan(
         quote! {
             proof fn race_free(&self, l: Launch, t1: nat, cp1: nat, bp1: nat, wp1: nat, t2: nat, cp2: nat, bp2: nat, wp2: nat, buf: nat, i: int) {
+                #race_body
             }
         },
         name.span(),
@@ -310,6 +315,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
     let grid_proofs = crate::infer::respan(
         quote! {
             proof fn grid_free(&self, l1: Launch, t1: nat, cp1: nat, bp1: nat, wp1: nat, l2: Launch, t2: nat, cp2: nat, bp2: nat, wp2: nat, buf: nat, i: int) {
+                #grid_body
             }
         },
         name.span(),
@@ -332,6 +338,8 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             }
 
             #(#site_fns)*
+
+            #lemmas
 
             #(#sched_fns)*
 

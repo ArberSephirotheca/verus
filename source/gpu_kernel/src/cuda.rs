@@ -1,0 +1,474 @@
+//! The kernel printed as CUDA C (`gpu-kernel emit-cuda`): the *twin* that the original
+//! faial-subgroup is run on, so that its verdict and its protocol can be compared with the
+//! port's (gpu/rfcs/0004-conformance.md).
+//!
+//! The printing is syntax-directed, statement by statement. It does not go through the
+//! inference: the twin must say what the kernel says, not what the port concluded about it.
+//! A construct that has no faithful C form here is an error, and the kernel has no twin.
+//!
+//! Types are kept: a `u32` is an `unsigned int`. Rust's checked `+` and C's wrapping `+`
+//! differ only where the Rust kernel would not verify; a clause of the launch contract is
+//! printed as an `__assume` over 64-bit values, so that it means in C what it means in
+//! the specification.
+
+use crate::kernel::{Error, Kernel, ParamKind};
+use proc_macro2::Span;
+use verus_syn::spanned::Spanned;
+use verus_syn::{BinOp, Block, Expr, Lit, Pat, RangeLimits, Stmt, Type, UnOp};
+
+struct Printer<'k> {
+    kernel: &'k Kernel,
+    errors: Vec<Error>,
+    uses_reduce: bool,
+}
+
+fn c_type(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "u8" => "unsigned char",
+        "u16" => "unsigned short",
+        "u32" => "unsigned int",
+        "u64" | "usize" => "unsigned long",
+        "i32" => "int",
+        "i64" | "isize" => "long",
+        "bool" => "bool",
+        "f32" => "float",
+        "f64" => "double",
+        _ => return None,
+    })
+}
+
+fn type_name(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Path(p) if p.qself.is_none() => p.path.get_ident().map(|i| i.to_string()),
+        Type::Paren(p) => type_name(&p.elem),
+        _ => None,
+    }
+}
+
+fn ident_of(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Path(p) if p.qself.is_none() => p.path.get_ident().map(|i| i.to_string()),
+        Expr::Paren(p) => ident_of(&p.expr),
+        _ => None,
+    }
+}
+
+fn bin_text(op: &BinOp) -> Option<&'static str> {
+    Some(match op {
+        BinOp::Add(_) => "+",
+        BinOp::Sub(_) => "-",
+        BinOp::Mul(_) => "*",
+        BinOp::Div(_) => "/",
+        BinOp::Rem(_) => "%",
+        BinOp::And(_) => "&&",
+        BinOp::Or(_) => "||",
+        BinOp::BitXor(_) => "^",
+        BinOp::BitAnd(_) => "&",
+        BinOp::BitOr(_) => "|",
+        BinOp::Shl(_) => "<<",
+        BinOp::Shr(_) => ">>",
+        BinOp::Eq(_) => "==",
+        BinOp::Lt(_) => "<",
+        BinOp::Le(_) => "<=",
+        BinOp::Ne(_) => "!=",
+        BinOp::Ge(_) => ">=",
+        BinOp::Gt(_) => ">",
+        _ => return None,
+    })
+}
+
+fn assign_text(op: &BinOp) -> Option<&'static str> {
+    Some(match op {
+        BinOp::AddAssign(_) => "+=",
+        BinOp::SubAssign(_) => "-=",
+        BinOp::MulAssign(_) => "*=",
+        BinOp::DivAssign(_) => "/=",
+        BinOp::RemAssign(_) => "%=",
+        BinOp::BitXorAssign(_) => "^=",
+        BinOp::BitAndAssign(_) => "&=",
+        BinOp::BitOrAssign(_) => "|=",
+        BinOp::ShlAssign(_) => "<<=",
+        BinOp::ShrAssign(_) => ">>=",
+        _ => return None,
+    })
+}
+
+impl Printer<'_> {
+    fn no(&mut self, span: Span, what: &str) -> String {
+        self.errors.push(Error::new(span, format!("no CUDA form for {}", what)));
+        "0".to_string()
+    }
+
+    fn query(name: &str) -> Option<&'static str> {
+        Some(match name {
+            "thread_idx" => "threadIdx.x",
+            "block_idx" => "blockIdx.x",
+            "block_dim" => "blockDim.x",
+            "grid_dim" => "gridDim.x",
+            _ => return None,
+        })
+    }
+
+    /// An expression of the body.
+    fn expr(&mut self, e: &Expr) -> String {
+        match e {
+            Expr::Lit(l) => match &l.lit {
+                Lit::Int(i) => i.base10_digits().to_string(),
+                Lit::Bool(b) => if b.value { "true" } else { "false" }.to_string(),
+                _ => self.no(e.span(), "this literal"),
+            },
+            Expr::Paren(p) => format!("({})", self.expr(&p.expr)),
+            Expr::Group(g) => self.expr(&g.expr),
+            Expr::Path(_) => match ident_of(e) {
+                Some(n) => n,
+                None => self.no(e.span(), "a path"),
+            },
+            Expr::Unary(u) => match u.op {
+                UnOp::Not(_) => format!("!{}", self.operand(&u.expr)),
+                UnOp::Neg(_) => format!("-{}", self.operand(&u.expr)),
+                _ => self.no(e.span(), "this unary operator"),
+            },
+            Expr::Binary(b) => match bin_text(&b.op) {
+                Some(op) => format!("{} {} {}", self.operand(&b.left), op, self.operand(&b.right)),
+                None => self.no(e.span(), "this operator"),
+            },
+            Expr::Cast(c) => match type_name(&c.ty).as_deref().and_then(c_type) {
+                Some(t) => format!("({}){}", t, self.operand(&c.expr)),
+                None => self.no(c.ty.span(), "a cast to this type"),
+            },
+            Expr::Index(ix) => format!("{}[{}]", self.operand(&ix.expr), self.expr(&ix.index)),
+            Expr::Call(c) => {
+                let name = ident_of(&c.func);
+                let args: Vec<String> = c.args.iter().map(|a| self.expr(a)).collect();
+                match name.as_deref() {
+                    Some(q) if Self::query(q).is_some() && args.is_empty() => {
+                        Self::query(q).unwrap().to_string()
+                    }
+                    Some("sync_threads") if args.is_empty() => "__syncthreads()".to_string(),
+                    Some("sync_warp") if args.is_empty() => "__syncwarp()".to_string(),
+                    Some("shfl") if args.len() == 2 => {
+                        format!("__shfl_sync(0xffffffffu, {}, {})", args[0], args[1])
+                    }
+                    Some("shfl_xor") if args.len() == 2 => {
+                        format!("__shfl_xor_sync(0xffffffffu, {}, {})", args[0], args[1])
+                    }
+                    Some("reduce_sum") if args.len() == 1 => {
+                        self.uses_reduce = true;
+                        format!("warp_reduce_sum({})", args[0])
+                    }
+                    _ => self.no(e.span(), "a call of this function"),
+                }
+            }
+            Expr::MethodCall(m) => {
+                let op = match m.method.to_string().as_str() {
+                    "wrapping_add" => "+",
+                    "wrapping_sub" => "-",
+                    "wrapping_mul" => "*",
+                    _ => return self.no(m.method.span(), "this method"),
+                };
+                if m.args.len() != 1 {
+                    return self.no(m.span(), "this method call");
+                }
+                format!("({} {} {})", self.operand(&m.receiver), op, self.operand(&m.args[0]))
+            }
+            Expr::If(i) => {
+                // a conditional value: `if c { a } else { b }` with one expression in each arm
+                let single = |b: &Block| match b.stmts.as_slice() {
+                    [Stmt::Expr(e, None)] => Some(e.clone()),
+                    _ => None,
+                };
+                let els = match &i.else_branch {
+                    Some((_, e)) => match &**e {
+                        Expr::Block(b) => single(&b.block),
+                        _ => None,
+                    },
+                    None => None,
+                };
+                match (single(&i.then_branch), els) {
+                    (Some(a), Some(b)) => {
+                        format!(
+                            "({} ? {} : {})",
+                            self.operand(&i.cond),
+                            self.operand(&a),
+                            self.operand(&b)
+                        )
+                    }
+                    _ => self.no(e.span(), "this conditional value"),
+                }
+            }
+            _ => self.no(e.span(), "this expression"),
+        }
+    }
+
+    /// An expression as the operand of an operator: parenthesised unless it is atomic.
+    fn operand(&mut self, e: &Expr) -> String {
+        let text = self.expr(e);
+        match e {
+            Expr::Lit(_)
+            | Expr::Path(_)
+            | Expr::Paren(_)
+            | Expr::Index(_)
+            | Expr::Call(_)
+            | Expr::MethodCall(_)
+            | Expr::If(_) => text,
+            _ => format!("({})", text),
+        }
+    }
+
+    /// A clause of the launch contract, over 64-bit values so that sums do not wrap.
+    /// `None` if it says something C cannot (the length of a buffer).
+    fn contract(&mut self, e: &Expr) -> Option<String> {
+        Some(match e {
+            Expr::Lit(l) => match &l.lit {
+                Lit::Int(i) => format!("{}ul", i.base10_digits()),
+                Lit::Bool(b) => if b.value { "true" } else { "false" }.to_string(),
+                _ => return None,
+            },
+            Expr::Paren(p) => format!("({})", self.contract(&p.expr)?),
+            Expr::Group(g) => self.contract(&g.expr)?,
+            Expr::Path(p) => {
+                if let Some(n) = ident_of(e) {
+                    match self.kernel.params.iter().find(|q| q.name == n).map(|q| &q.kind) {
+                        Some(ParamKind::Scalar(Some(crate::sym::Ty::Bool))) => n,
+                        Some(ParamKind::Scalar(Some(_))) => format!("(unsigned long){}", n),
+                        _ => return None,
+                    }
+                } else {
+                    // `u32::MAX` and its relatives
+                    let segs: Vec<String> =
+                        p.path.segments.iter().map(|s| s.ident.to_string()).collect();
+                    match segs.iter().map(|s| s.as_str()).collect::<Vec<_>>().as_slice() {
+                        ["u8", "MAX"] => "255ul".to_string(),
+                        ["u16", "MAX"] => "65535ul".to_string(),
+                        ["u32", "MAX"] => "4294967295ul".to_string(),
+                        _ => return None,
+                    }
+                }
+            }
+            Expr::Unary(u) => match u.op {
+                UnOp::Not(_) => format!("!({})", self.contract(&u.expr)?),
+                _ => return None,
+            },
+            Expr::Binary(b) => {
+                let op = match &b.op {
+                    BinOp::Add(_)
+                    | BinOp::Mul(_)
+                    | BinOp::Div(_)
+                    | BinOp::Rem(_)
+                    | BinOp::And(_)
+                    | BinOp::Or(_)
+                    | BinOp::Eq(_)
+                    | BinOp::Lt(_)
+                    | BinOp::Le(_)
+                    | BinOp::Ne(_)
+                    | BinOp::Ge(_)
+                    | BinOp::Gt(_) => bin_text(&b.op)?,
+                    // a difference can be negative in a specification and cannot in C
+                    _ => return None,
+                };
+                format!("({} {} {})", self.contract(&b.left)?, op, self.contract(&b.right)?)
+            }
+            Expr::Call(c) => {
+                let name = ident_of(&c.func)?;
+                if !c.args.is_empty() || name == "thread_idx" {
+                    return None;
+                }
+                format!("(unsigned long){}", Self::query(&name)?)
+            }
+            _ => return None,
+        })
+    }
+
+    fn block(&mut self, b: &Block, indent: usize, out: &mut String) {
+        for stmt in &b.stmts {
+            self.stmt(stmt, indent, out);
+        }
+    }
+
+    fn line(indent: usize, text: &str, out: &mut String) {
+        for _ in 0..indent {
+            out.push_str("  ");
+        }
+        out.push_str(text);
+        out.push('\n');
+    }
+
+    fn stmt(&mut self, stmt: &Stmt, indent: usize, out: &mut String) {
+        match stmt {
+            Stmt::Local(local) => {
+                if local.ghost.is_some() || local.tracked.is_some() {
+                    return;
+                }
+                let (name, ty) = match &local.pat {
+                    Pat::Ident(p) => (Some(p.ident.to_string()), None),
+                    Pat::Type(pt) => match &*pt.pat {
+                        Pat::Ident(p) => (Some(p.ident.to_string()), type_name(&pt.ty)),
+                        _ => (None, None),
+                    },
+                    _ => (None, None),
+                };
+                let Some(name) = name else {
+                    self.no(local.pat.span(), "this pattern");
+                    return;
+                };
+                let ty = match ty {
+                    Some(t) => match c_type(&t) {
+                        Some(c) => c,
+                        None => {
+                            self.no(local.pat.span(), "this type");
+                            return;
+                        }
+                    },
+                    None => "unsigned int",
+                };
+                match &local.init {
+                    Some(init) => {
+                        let value = self.expr(&init.expr);
+                        Self::line(indent, &format!("{} {} = {};", ty, name, value), out);
+                    }
+                    None => Self::line(indent, &format!("{} {};", ty, name), out),
+                }
+            }
+            Stmt::Expr(e, _) => self.stmt_expr(e, indent, out),
+            Stmt::Item(i) => {
+                self.no(i.span(), "an item in the body");
+            }
+            Stmt::Macro(m) => {
+                self.no(m.span(), "a macro in the body");
+            }
+        }
+    }
+
+    fn stmt_expr(&mut self, e: &Expr, indent: usize, out: &mut String) {
+        match e {
+            Expr::Assign(a) => {
+                let (l, r) = (self.expr(&a.left), self.expr(&a.right));
+                Self::line(indent, &format!("{} = {};", l, r), out);
+            }
+            Expr::Binary(b) if assign_text(&b.op).is_some() => {
+                let (l, r) = (self.expr(&b.left), self.expr(&b.right));
+                Self::line(indent, &format!("{} {} {};", l, assign_text(&b.op).unwrap(), r), out);
+            }
+            Expr::If(i) => {
+                let cond = self.expr(&i.cond);
+                Self::line(indent, &format!("if ({}) {{", cond), out);
+                self.block(&i.then_branch, indent + 1, out);
+                let mut els = i.else_branch.as_ref().map(|(_, e)| &**e);
+                // `else if` chains
+                while let Some(Expr::If(next)) = els {
+                    let cond = self.expr(&next.cond);
+                    Self::line(indent, &format!("}} else if ({}) {{", cond), out);
+                    self.block(&next.then_branch, indent + 1, out);
+                    els = next.else_branch.as_ref().map(|(_, e)| &**e);
+                }
+                if let Some(Expr::Block(b)) = els {
+                    Self::line(indent, "} else {", out);
+                    self.block(&b.block, indent + 1, out);
+                } else if let Some(other) = els {
+                    self.no(other.span(), "this `else`");
+                }
+                Self::line(indent, "}", out);
+            }
+            Expr::ForLoop(f) => {
+                let var = match &*f.pat {
+                    Pat::Ident(p) => p.ident.to_string(),
+                    other => {
+                        self.no(other.span(), "this loop variable");
+                        return;
+                    }
+                };
+                let mut range: &Expr = &f.expr;
+                while let Expr::Paren(p) = range {
+                    range = &p.expr;
+                }
+                let Expr::Range(r) = range else {
+                    self.no(f.expr.span(), "a loop over anything but `lo..hi`");
+                    return;
+                };
+                let (Some(lo), Some(hi), RangeLimits::HalfOpen(_)) = (&r.start, &r.end, &r.limits)
+                else {
+                    self.no(r.span(), "a loop over anything but `lo..hi`");
+                    return;
+                };
+                let (lo, hi) = (self.expr(lo), self.expr(hi));
+                Self::line(
+                    indent,
+                    &format!("for (unsigned int {v} = {lo}; {v} < {hi}; {v}++) {{", v = var),
+                    out,
+                );
+                self.block(&f.body, indent + 1, out);
+                Self::line(indent, "}", out);
+            }
+            Expr::While(w) => {
+                let cond = self.expr(&w.cond);
+                Self::line(indent, &format!("while ({}) {{", cond), out);
+                self.block(&w.body, indent + 1, out);
+                Self::line(indent, "}", out);
+            }
+            Expr::Block(b) => {
+                Self::line(indent, "{", out);
+                self.block(&b.block, indent + 1, out);
+                Self::line(indent, "}", out);
+            }
+            // specification code has no counterpart
+            Expr::Assert(_) | Expr::Assume(_) | Expr::AssertForall(_) | Expr::RevealHide(_) => {}
+            Expr::Unary(u) if matches!(u.op, UnOp::Proof(_)) => {}
+            Expr::Call(_) => {
+                let text = self.expr(e);
+                Self::line(indent, &format!("{};", text), out);
+            }
+            other => {
+                self.no(other.span(), "this statement");
+            }
+        }
+    }
+}
+
+/// The kernel as a CUDA C translation unit.
+pub fn emit(kernel: &Kernel) -> Result<String, Vec<Error>> {
+    let mut p = Printer { kernel, errors: Vec::new(), uses_reduce: false };
+    let mut params: Vec<String> = Vec::new();
+    for param in &kernel.params {
+        match &param.kind {
+            ParamKind::Buf => params.push(format!("unsigned int *{}", param.name)),
+            ParamKind::Scalar(_) => match type_name(&param.ty).as_deref().and_then(c_type) {
+                Some(t) => params.push(format!("{} {}", t, param.name)),
+                None => {
+                    p.no(param.ty.span(), "a parameter of this type");
+                }
+            },
+        }
+    }
+    let mut body = String::new();
+    // launches are one-dimensional
+    Printer::line(1, "__assume(blockDim.y == 1 && blockDim.z == 1);", &mut body);
+    Printer::line(1, "__assume(gridDim.y == 1 && gridDim.z == 1);", &mut body);
+    for clause in &kernel.requires {
+        match p.contract(clause) {
+            Some(text) => Printer::line(1, &format!("__assume({});", text), &mut body),
+            None => {
+                let text = crate::fmt::pretty(quote::ToTokens::to_token_stream(clause));
+                Printer::line(
+                    1,
+                    &format!("// not a fact about the launch in C: {}", text.trim()),
+                    &mut body,
+                );
+            }
+        }
+    }
+    for s in &kernel.shared {
+        Printer::line(1, &format!("__shared__ unsigned int {}[{}];", s.name, s.len), &mut body);
+    }
+    p.block(&kernel.body, 1, &mut body);
+    if !p.errors.is_empty() {
+        return Err(p.errors);
+    }
+    let mut out = String::new();
+    if p.uses_reduce {
+        out.push_str("__device__ unsigned int warp_reduce_sum(unsigned int value);\n\n");
+    }
+    out.push_str(&format!("__global__ void {}({}) {{\n", kernel.name, params.join(", ")));
+    out.push_str(&body);
+    out.push_str("}\n");
+    Ok(out)
+}

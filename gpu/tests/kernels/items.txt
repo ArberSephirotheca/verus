@@ -8,6 +8,11 @@ KB3      rejected block/out_of_bounds.rs
 KB4      rejected block/host_breaks_contract.rs
 KB5      rejected block/indirect_write.rs
 KB6      verifies block/indirect_read.rs
+KB7      verifies block/row_ownership.rs
+KB8      rejected block/racy_row_overlap.rs
+# ---- grid: several blocks, no barrier between them
+KG1      verifies grid/saxpy.rs
+KG2      rejected grid/racy_no_block_offset.rs
 # ---- barrier: sync_threads in straight-line code, under uniform branches, in counted loops
 KS1      verifies barrier/cav21.rs
 KS2      rejected barrier/racy_cav21.rs

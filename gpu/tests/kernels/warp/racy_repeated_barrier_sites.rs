@@ -19,7 +19,7 @@ use vstd::prelude::*;
 
 verus! {
 
-kernel fn repeated_barrier_sites(iterations: u32, output: &Buf) //~ ERROR[race-free]
+kernel fn repeated_barrier_sites(iterations: u32, output: &Buf)
     requires
         grid_dim() == 1,
         block_dim() <= 32,
@@ -35,7 +35,7 @@ kernel fn repeated_barrier_sites(iterations: u32, output: &Buf) //~ ERROR[race-f
         let previous = row_state[0];
         value = reduce_sum(previous.wrapping_add(thread_idx()));
         if thread_idx() == 0 {
-            row_state[0] = value;
+            row_state[0] = value; //~ ERROR[msg:data race: the store at line 38 and the load at line 35 can touch the same cell of `row_state`]
         }
         sync_threads();
     }
