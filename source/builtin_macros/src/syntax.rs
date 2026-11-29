@@ -5846,8 +5846,18 @@ pub(crate) fn rewrite_items(
     use_spec_traits: bool,
 ) -> proc_macro::TokenStream {
     let stream = rejoin_tokens(stream);
+    // GPU kernels (`kernel fn`) are expanded into ordinary items first; see source/gpu_kernel.
+    let stream: proc_macro::TokenStream = verus_gpu_kernel::preprocess(stream.into()).into();
     let mut items: Items = parse_macro_input!(stream as Items);
-    rewrite_items_inner(&mut items.items, erase_ghost, use_spec_traits)
+    let (expanded, kernel_errors) =
+        verus_gpu_kernel::expand_items(std::mem::take(&mut items.items));
+    items.items = expanded;
+    let mut out = rewrite_items_inner(&mut items.items, erase_ghost, use_spec_traits);
+    for e in kernel_errors {
+        let msg = e.msg;
+        out.extend(proc_macro::TokenStream::from(quote_spanned!(e.span => compile_error!(#msg);)));
+    }
+    out
 }
 
 pub(crate) fn rewrite_items_inner(

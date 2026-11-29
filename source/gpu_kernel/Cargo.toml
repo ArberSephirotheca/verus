@@ -1,0 +1,23 @@
+[package]
+name = "verus_gpu_kernel"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+description = "Verus for GPU: the kernel syntax (`kernel fn`), its expansion, and the inference ported from faial-subgroup"
+publish = false
+
+[lib]
+name = "verus_gpu_kernel"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gpu-kernel"
+path = "src/bin/gpu-kernel.rs"
+
+[dependencies]
+proc-macro2 = { workspace = true, features = ["span-locations"] }
+quote = { workspace = true }
+verus_syn = { workspace = true, features = ["full", "visit", "visit-mut", "extra-traits", "parsing", "printing", "clone-impls"] }
+
+[lints]
+workspace = true

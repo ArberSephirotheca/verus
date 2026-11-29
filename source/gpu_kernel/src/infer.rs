@@ -1,0 +1,1713 @@
+//! The inference ported from faial-subgroup.
+//!
+//! One walk over the kernel body, in execution order, that does two things at once:
+//!
+//!  1. it works out the kernel's *protocol*: one `Site` per memory access (buffer, index,
+//!     the conditions and loop ranges it is under, the phases it happens in) and the block
+//!     and warp *schedules* (the barriers, collectives and uniform guards every thread
+//!     executes, in order);
+//!  2. it rewrites the body into calls of the GPU model (`gpu/lib/gpu.rs`): accesses become
+//!     `Buf::read` / `Buf::write`, guards around barriers are declared uniform, counted loops
+//!     get the invariant that ties the thread's phase to the loop counter.
+//!
+//! Nothing here is trusted: the model checks every access against the footprint built from
+//! the sites and every barrier against the schedule (see gpu/DESIGN.md, rule 1).
+//!
+//! Correspondence with faial-subgroup (gpu/rfcs/0003):
+//!   protocol extraction        -> `Walker::site`, the environment and the path
+//!   wellformed.ml              -> `Walker::if_expr`, `Walker::for_loop`: code around a
+//!                                 barrier must be under uniform guards
+//!   aligned.ml, phasesplit.ml  -> the counters: a phase is the number of barriers executed,
+//!                                 inside a barrier loop `entry + (v - lo) * per_iteration`
+
+use crate::kernel::{Error, Kernel, ParamKind};
+use crate::sym::{self, CmpOp, Names, Sym, Ty, WrapOp, add, cmp, int, ite, mul, not, simp, sub};
+use proc_macro2::Span;
+use quote::format_ident;
+use std::collections::{HashMap, HashSet};
+use verus_syn::spanned::Spanned;
+use verus_syn::visit::{self, Visit};
+use verus_syn::visit_mut::{self, VisitMut};
+use verus_syn::{
+    BinOp, Block, Expr, ExprBinary, Ident, Lit, Pat, RangeLimits, Stmt, Type, UnOp, parse_quote,
+    parse_quote_spanned,
+};
+
+/// The name of the thread handle in the expansion.
+pub const TH: &str = "th__";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Level {
+    Block,
+    Warp,
+}
+
+/// A synchronisation event of the model.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ev {
+    /// `sync_threads()`
+    Sync,
+    /// `sync_warp()`
+    WarpSync,
+    Shfl,
+    ShflXor,
+    Reduce,
+}
+
+impl Ev {
+    pub fn level(self) -> Level {
+        match self {
+            Ev::Sync => Level::Block,
+            _ => Level::Warp,
+        }
+    }
+
+    /// The constructor of the model's event type.
+    pub fn model(self) -> &'static str {
+        match self {
+            Ev::Sync => "BlockEv::Sync",
+            Ev::WarpSync => "WarpEv::Sync",
+            Ev::Shfl => "WarpEv::Shfl",
+            Ev::ShflXor => "WarpEv::ShflXor",
+            Ev::Reduce => "WarpEv::Reduce",
+        }
+    }
+
+    pub fn json(self) -> &'static str {
+        match self {
+            Ev::Sync => "sync",
+            Ev::WarpSync => "warp-sync",
+            Ev::Shfl => "shfl",
+            Ev::ShflXor => "shfl-xor",
+            Ev::Reduce => "reduce",
+        }
+    }
+}
+
+/// The schedule of one level, as the structure of the code around its events.
+#[derive(Clone, Debug)]
+pub enum Sched {
+    Ev(Ev),
+    /// A branch that contains events of this level. `guarded`: the guard itself is an event
+    /// of this level (it is not when the branch was declared uniform at a coarser level).
+    If {
+        cond: Sym,
+        guarded: bool,
+        then: Vec<Sched>,
+        els: Vec<Sched>,
+    },
+    /// A counted loop that contains events of this level. `per_iter` is the number of events
+    /// of one iteration, the guard included if `guarded`; it is a literal.
+    Loop {
+        binder: usize,
+        lo: Sym,
+        trips: Sym,
+        guarded: bool,
+        per_iter: i128,
+        body: Vec<Sched>,
+    },
+}
+
+/// Number of events in a schedule.
+pub fn sched_len(items: &[Sched]) -> Sym {
+    let mut n = int(0);
+    for it in items {
+        n = add(n, item_len(it));
+    }
+    n
+}
+
+pub fn item_len(it: &Sched) -> Sym {
+    match it {
+        Sched::Ev(_) => int(1),
+        Sched::If { cond, guarded, then, els } => {
+            add(int(*guarded as i128), ite(cond.clone(), sched_len(then), sched_len(els)))
+        }
+        Sched::Loop { trips, guarded, per_iter, .. } => {
+            add(mul(trips.clone(), int(*per_iter)), int(*guarded as i128))
+        }
+    }
+}
+
+/// The variable of a counted loop: `lo <= v < hi`. A bound the inference does not know is
+/// `None`.
+#[derive(Clone, Debug)]
+pub struct Binder {
+    /// Name in the generated specification functions.
+    pub name: String,
+    /// Name in the kernel body.
+    pub exec: Ident,
+    pub ty: Ty,
+    pub lo: Option<Sym>,
+    pub hi: Option<Sym>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Read,
+    Write,
+}
+
+/// One memory access of the body.
+#[derive(Clone, Debug)]
+pub struct Site {
+    pub id: usize,
+    pub mode: Mode,
+    pub buf: String,
+    /// `None`: the index is not a value the inference knows; the site is any cell.
+    pub index: Option<Sym>,
+    /// Conditions on the path (those the inference knows).
+    pub guards: Vec<Sym>,
+    /// The loop variables the site depends on, outermost first.
+    pub binders: Vec<usize>,
+    /// Block phase and warp phase of the access.
+    pub bp: Sym,
+    pub wp: Sym,
+    pub span: Span,
+}
+
+impl Site {
+    pub fn fn_name(&self) -> String {
+        format!("{}_{}", if self.mode == Mode::Write { "wr" } else { "rd" }, self.id)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Protocol {
+    pub binders: Vec<Binder>,
+    pub sites: Vec<Site>,
+    pub block: Vec<Sched>,
+    pub warp: Vec<Sched>,
+}
+
+// ---------------------------------------------------------------------------------------
+// Syntactic scans
+// ---------------------------------------------------------------------------------------
+
+fn call_name(func: &Expr) -> Option<String> {
+    match func {
+        Expr::Path(p) if p.qself.is_none() => p.path.get_ident().map(|i| i.to_string()),
+        Expr::Paren(p) => call_name(&p.expr),
+        _ => None,
+    }
+}
+
+fn event_of(name: &str) -> Option<Ev> {
+    Some(match name {
+        "sync_threads" => Ev::Sync,
+        "sync_warp" => Ev::WarpSync,
+        "shfl" => Ev::Shfl,
+        "shfl_xor" => Ev::ShflXor,
+        "reduce_sum" => Ev::Reduce,
+        _ => return None,
+    })
+}
+
+/// Which levels have an event somewhere in a piece of code.
+#[derive(Default, Clone, Copy)]
+struct Levels {
+    block: bool,
+    warp: bool,
+}
+
+impl Levels {
+    fn any(self) -> bool {
+        self.block || self.warp
+    }
+
+    /// The level whose group must agree on a guard around this code.
+    fn coarsest(self) -> Level {
+        if self.block { Level::Block } else { Level::Warp }
+    }
+
+    fn of_expr(e: &Expr) -> Levels {
+        let mut l = Levels::default();
+        l.visit_expr(e);
+        l
+    }
+
+    fn of_block(b: &Block) -> Levels {
+        let mut l = Levels::default();
+        l.visit_block(b);
+        l
+    }
+}
+
+impl<'ast> Visit<'ast> for Levels {
+    fn visit_expr_call(&mut self, c: &'ast verus_syn::ExprCall) {
+        if let Some(ev) = call_name(&c.func).as_deref().and_then(event_of) {
+            match ev.level() {
+                Level::Block => self.block = true,
+                Level::Warp => self.warp = true,
+            }
+        }
+        visit::visit_expr_call(self, c);
+    }
+}
+
+fn is_assign_op(op: &BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::AddAssign(_)
+            | BinOp::SubAssign(_)
+            | BinOp::MulAssign(_)
+            | BinOp::DivAssign(_)
+            | BinOp::RemAssign(_)
+            | BinOp::BitXorAssign(_)
+            | BinOp::BitAndAssign(_)
+            | BinOp::BitOrAssign(_)
+            | BinOp::ShlAssign(_)
+            | BinOp::ShrAssign(_)
+    )
+}
+
+fn local_name(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Path(p) if p.qself.is_none() => p.path.get_ident().map(|i| i.to_string()),
+        Expr::Paren(p) => local_name(&p.expr),
+        _ => None,
+    }
+}
+
+/// The locals a piece of code may assign.
+#[derive(Default)]
+struct Assigned(HashSet<String>);
+
+impl<'ast> Visit<'ast> for Assigned {
+    fn visit_expr_assign(&mut self, a: &'ast verus_syn::ExprAssign) {
+        if let Some(n) = local_name(&a.left) {
+            self.0.insert(n);
+        }
+        visit::visit_expr_assign(self, a);
+    }
+
+    fn visit_expr_binary(&mut self, b: &'ast ExprBinary) {
+        if is_assign_op(&b.op) {
+            if let Some(n) = local_name(&b.left) {
+                self.0.insert(n);
+            }
+        }
+        visit::visit_expr_binary(self, b);
+    }
+
+    fn visit_expr_reference(&mut self, r: &'ast verus_syn::ExprReference) {
+        if r.mutability.is_some() {
+            if let Some(n) = local_name(&r.expr) {
+                self.0.insert(n);
+            }
+        }
+        visit::visit_expr_reference(self, r);
+    }
+}
+
+/// The names a pattern binds.
+#[derive(Default)]
+struct Bound(Vec<String>);
+
+impl<'ast> Visit<'ast> for Bound {
+    fn visit_pat_ident(&mut self, p: &'ast verus_syn::PatIdent) {
+        self.0.push(p.ident.to_string());
+        visit::visit_pat_ident(self, p);
+    }
+}
+
+/// Rewrites the launch queries inside specification code (invariants, assertions, the
+/// launch contract), where they are not calls but values of the model.
+pub struct SpecQueries<'a> {
+    /// What `block_dim()`, `grid_dim()` and `block_idx()` are fields of.
+    pub launch: &'a str,
+    /// What `thread_idx()` is; `None` where there is no thread (the launch contract).
+    pub tid: Option<&'a str>,
+    pub errors: Vec<Error>,
+}
+
+impl VisitMut for SpecQueries<'_> {
+    fn visit_expr_mut(&mut self, e: &mut Expr) {
+        visit_mut::visit_expr_mut(self, e);
+        let Expr::Call(c) = e else { return };
+        let Some(name) = call_name(&c.func) else { return };
+        let field = match name.as_str() {
+            "block_dim" => "bdim",
+            "grid_dim" => "gdim",
+            "block_idx" => "bidx",
+            "thread_idx" => "",
+            _ => return,
+        };
+        if !c.args.is_empty() {
+            self.errors.push(Error::new(c.span(), format!("`{}()` takes no argument", name)));
+            return;
+        }
+        let text = if field.is_empty() {
+            match self.tid {
+                Some(t) => format!("({})", t),
+                None => {
+                    self.errors.push(Error::new(
+                        c.span(),
+                        "the launch contract holds for a whole block; it cannot mention `thread_idx()`",
+                    ));
+                    return;
+                }
+            }
+        } else {
+            format!("({}.{})", self.launch, field)
+        };
+        match verus_syn::parse_str::<Expr>(&text) {
+            Ok(new) => *e = new,
+            Err(err) => self.errors.push(Error::new(c.span(), format!("internal error: {}", err))),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The walk
+// ---------------------------------------------------------------------------------------
+
+#[derive(Clone, PartialEq, Debug)]
+struct Val {
+    sym: Sym,
+    ty: Ty,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum Slot {
+    /// A local; `None` when its value is not known.
+    Val(Option<Val>),
+    Buf,
+    LoopVar(usize, Ty),
+}
+
+type Env = Vec<HashMap<String, Slot>>;
+
+/// Block phase, position in the block schedule, warp phase, position in the warp schedule.
+#[derive(Clone, Debug)]
+struct Counters {
+    bp: Sym,
+    bpc: Sym,
+    wp: Sym,
+    wpc: Sym,
+}
+
+impl Counters {
+    fn zero() -> Counters {
+        Counters { bp: int(0), bpc: int(0), wp: int(0), wpc: int(0) }
+    }
+}
+
+#[derive(Clone)]
+struct Walker<'k> {
+    kernel: &'k Kernel,
+    proto: Protocol,
+    env: Env,
+    /// Known conditions on the way here.
+    path: Vec<Sym>,
+    /// Enclosing counted loops, outermost first.
+    active: Vec<usize>,
+    c: Counters,
+    /// The schedules being collected for the innermost enclosing branch or loop.
+    block_sched: Vec<Sched>,
+    warp_sched: Vec<Sched>,
+    errors: Vec<Error>,
+    /// Depth of enclosing `while` loops: no event may occur there.
+    in_while: usize,
+    fresh: usize,
+}
+
+fn uniform(s: &Sym, level: Level) -> bool {
+    match level {
+        Level::Block => !s.mentions(&|x| matches!(x, Sym::Tid | Sym::Warp)),
+        Level::Warp => !s.mentions(&|x| matches!(x, Sym::Tid)),
+    }
+}
+
+/// Give every token of `ts` the span `span` (generated code is reported at the place of the
+/// kernel it was generated for).
+pub fn respan(ts: proc_macro2::TokenStream, span: Span) -> proc_macro2::TokenStream {
+    ts.into_iter()
+        .map(|tt| match tt {
+            proc_macro2::TokenTree::Group(g) => {
+                let mut ng = proc_macro2::Group::new(g.delimiter(), respan(g.stream(), span));
+                ng.set_span(span);
+                proc_macro2::TokenTree::Group(ng)
+            }
+            mut other => {
+                other.set_span(span);
+                other
+            }
+        })
+        .collect()
+}
+
+fn parse_expr(text: &str, span: Span, errors: &mut Vec<Error>) -> Expr {
+    let parsed = text
+        .parse::<proc_macro2::TokenStream>()
+        .ok()
+        .map(|ts| respan(ts, span))
+        .map(verus_syn::parse2::<Expr>);
+    match parsed {
+        Some(Ok(e)) => e,
+        _ => match verus_syn::parse_str::<Expr>(text) {
+            Ok(e) => e,
+            Err(err) => {
+                errors.push(Error::new(
+                    span,
+                    format!("internal error: cannot parse generated `{}`: {}", text, err),
+                ));
+                parse_quote!(true)
+            }
+        },
+    }
+}
+
+impl<'k> Walker<'k> {
+    fn err(&mut self, span: Span, msg: impl Into<String>) {
+        self.errors.push(Error::new(span, msg));
+    }
+
+    fn unsupported(&mut self, span: Span, capability: &str, what: &str) {
+        self.errors.push(Error::unsupported(span, capability, what));
+    }
+
+    fn lookup(&self, name: &str) -> Option<&Slot> {
+        self.env.iter().rev().find_map(|scope| scope.get(name))
+    }
+
+    fn bind(&mut self, name: String, slot: Slot) {
+        self.env.last_mut().expect("scope").insert(name, slot);
+    }
+
+    fn kill(&mut self, names: &HashSet<String>) {
+        for scope in self.env.iter_mut() {
+            for (k, slot) in scope.iter_mut() {
+                if names.contains(k) {
+                    if let Slot::Val(v) = slot {
+                        *v = None;
+                    }
+                }
+            }
+        }
+    }
+
+    fn assign(&mut self, name: &str, v: Option<Val>, span: Span) {
+        let mut problem = None;
+        for scope in self.env.iter_mut().rev() {
+            if let Some(slot) = scope.get_mut(name) {
+                match slot {
+                    Slot::Val(x) => *x = v,
+                    Slot::LoopVar(..) => {
+                        problem = Some("the variable of a counted loop cannot be assigned")
+                    }
+                    Slot::Buf => problem = Some("a buffer cannot be assigned"),
+                }
+                break;
+            }
+        }
+        if let Some(p) = problem {
+            self.err(span, p);
+        }
+    }
+
+    fn buffer_of(&self, e: &Expr) -> Option<String> {
+        let name = local_name(e)?;
+        match self.lookup(&name) {
+            Some(Slot::Buf) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Names for printing a value inside the kernel body.
+    fn body_text(&self, s: &Sym) -> String {
+        let binders = &self.proto.binders;
+        let var = |v: usize| binders[v].exec.to_string();
+        let launch = format!("{}@.launch", TH);
+        let tid = format!("{}@.tid", TH);
+        sym::verus(
+            s,
+            &Names { launch: &launch, tid: &tid, warp: None, var: &var, param_prefix: "self." },
+        )
+    }
+
+    fn lower_bound(&self, v: usize) -> Option<Sym> {
+        self.proto.binders.get(v).and_then(|b| b.lo.clone())
+    }
+
+    // ---- sites ------------------------------------------------------------------------
+
+    /// Record an access. Returns the site and the statement that shows the model where the
+    /// access is in the footprint (the values of the loop variables).
+    fn site(
+        &mut self,
+        mode: Mode,
+        buf: String,
+        index: Option<Val>,
+        span: Span,
+    ) -> (usize, Option<Stmt>) {
+        let index = index.filter(|v| v.ty != Ty::Bool).map(|v| v.sym);
+        let mut guards = self.path.clone();
+        // The loop variables the site depends on, directly or through the range of another.
+        let mut used: Vec<usize> = Vec::new();
+        let note = |s: &Sym, used: &mut Vec<usize>| {
+            for v in s.vars() {
+                if !used.contains(&v) {
+                    used.push(v);
+                }
+            }
+        };
+        if let Some(ix) = &index {
+            note(ix, &mut used);
+        }
+        for g in &guards {
+            note(g, &mut used);
+        }
+        note(&self.c.bp, &mut used);
+        note(&self.c.wp, &mut used);
+        // A loop the site does not depend on still has to execute at least once.
+        for &b in self.active.iter().rev() {
+            let binder = &self.proto.binders[b];
+            if used.contains(&b) {
+                if let Some(lo) = &binder.lo {
+                    note(lo, &mut used);
+                }
+                if let Some(hi) = &binder.hi {
+                    note(hi, &mut used);
+                }
+            } else if let (Some(lo), Some(hi)) = (&binder.lo, &binder.hi) {
+                let nonempty = cmp(CmpOp::Lt, lo.clone(), hi.clone());
+                if nonempty != Sym::Bool(true) {
+                    note(&nonempty, &mut used);
+                    guards.push(nonempty);
+                }
+            }
+        }
+        let binders: Vec<usize> =
+            self.active.iter().copied().filter(|b| used.contains(b)).collect();
+        let id = self.proto.sites.len();
+        let site = Site {
+            id,
+            mode,
+            buf,
+            index,
+            guards,
+            binders: binders.clone(),
+            bp: self.c.bp.clone(),
+            wp: self.c.wp.clone(),
+            span,
+        };
+        let witness = if binders.is_empty() {
+            None
+        } else {
+            let at = Ident::new(&format!("{}_at", site.fn_name()), span);
+            let th = Ident::new(TH, span);
+            let vars: Vec<&Ident> = binders.iter().map(|b| &self.proto.binders[*b].exec).collect();
+            Some(parse_quote_spanned! {span=>
+                proof { assert(self.#at(#th@.launch, #th@.tid #(, #vars as int)*)); }
+            })
+        };
+        self.proto.sites.push(site);
+        (id, witness)
+    }
+
+    fn event(&mut self, ev: Ev, span: Span) {
+        if self.in_while > 0 {
+            self.unsupported(
+                span,
+                "while-barrier",
+                "a barrier or warp collective inside a `while` loop; use `for v in lo..hi`",
+            );
+            return;
+        }
+        match ev.level() {
+            Level::Block => {
+                self.block_sched.push(Sched::Ev(ev));
+                self.c.bpc = add(self.c.bpc.clone(), int(1));
+                if ev == Ev::Sync {
+                    self.c.bp = add(self.c.bp.clone(), int(1));
+                }
+            }
+            Level::Warp => {
+                self.warp_sched.push(Sched::Ev(ev));
+                self.c.wpc = add(self.c.wpc.clone(), int(1));
+                if ev == Ev::WarpSync {
+                    self.c.wp = add(self.c.wp.clone(), int(1));
+                }
+            }
+        }
+    }
+
+    // ---- statements -------------------------------------------------------------------
+
+    fn block(&mut self, b: &mut Block) {
+        self.env.push(HashMap::new());
+        for stmt in b.stmts.iter_mut() {
+            self.stmt(stmt);
+        }
+        self.env.pop();
+    }
+
+    fn stmt(&mut self, stmt: &mut Stmt) {
+        match stmt {
+            Stmt::Local(local) => {
+                let mut bound = Bound::default();
+                bound.visit_pat(&local.pat);
+                if local.ghost.is_some() || local.tracked.is_some() {
+                    if let Some(init) = &mut local.init {
+                        self.spec(&mut init.expr);
+                    }
+                    for n in bound.0 {
+                        self.bind(n, Slot::Val(None));
+                    }
+                    return;
+                }
+                let mut value = None;
+                if let Some(init) = &mut local.init {
+                    if let Some((_, div)) = &init.diverge {
+                        self.unsupported(div.span(), "early-exit", "`let ... else`");
+                    }
+                    value = self.expr(&mut init.expr);
+                }
+                for n in &bound.0 {
+                    if self.active.iter().any(|b| self.proto.binders[*b].exec == n) {
+                        self.err(
+                            local.pat.span(),
+                            format!(
+                                "`{}` is the variable of an enclosing loop; choose another name",
+                                n
+                            ),
+                        );
+                    }
+                }
+                // `let x = e;` or `let x: T = e;` keeps the value; any other pattern does not.
+                let (simple, declared): (bool, Option<&Type>) = match &local.pat {
+                    Pat::Ident(p) => (p.by_ref.is_none() && p.subpat.is_none(), None),
+                    Pat::Type(pt) => match &*pt.pat {
+                        Pat::Ident(p) => (p.by_ref.is_none() && p.subpat.is_none(), Some(&*pt.ty)),
+                        _ => (false, None),
+                    },
+                    _ => (false, None),
+                };
+                if simple && bound.0.len() == 1 {
+                    if let Some(ty) = declared {
+                        let declared = match ty {
+                            Type::Path(p) => {
+                                p.path.get_ident().and_then(|i| Ty::from_name(&i.to_string()))
+                            }
+                            _ => None,
+                        };
+                        value = match (value, declared) {
+                            (Some(v), Some(t)) if Ty::unify(v.ty, t).is_some() => {
+                                Some(Val { sym: v.sym, ty: t })
+                            }
+                            _ => None,
+                        };
+                    }
+                    self.bind(bound.0[0].clone(), Slot::Val(value));
+                } else {
+                    for n in bound.0 {
+                        self.bind(n, Slot::Val(None));
+                    }
+                }
+            }
+            Stmt::Expr(e, _) => {
+                self.expr(e);
+            }
+            Stmt::Item(item) => {
+                self.unsupported(item.span(), "nested-item", "an item inside a kernel body")
+            }
+            Stmt::Macro(_) => {}
+        }
+    }
+
+    /// Specification code inside the body: only the launch queries are rewritten.
+    fn spec(&mut self, e: &mut Expr) {
+        let launch = format!("{}@.launch", TH);
+        let tid = format!("{}@.tid", TH);
+        let mut q = SpecQueries { launch: &launch, tid: Some(&tid), errors: Vec::new() };
+        q.visit_expr_mut(e);
+        self.errors.append(&mut q.errors);
+    }
+
+    // ---- expressions ------------------------------------------------------------------
+
+    /// Lower `e` in place, record its accesses and events in evaluation order, and return its
+    /// value if the inference knows it.
+    fn expr(&mut self, e: &mut Expr) -> Option<Val> {
+        let span = e.span();
+        match e {
+            Expr::Lit(l) => match &l.lit {
+                Lit::Int(i) => {
+                    let ty =
+                        if i.suffix().is_empty() { Ty::Lit } else { Ty::from_name(i.suffix())? };
+                    Some(Val { sym: int(i.base10_parse::<i128>().ok()?), ty })
+                }
+                Lit::Bool(b) => Some(Val { sym: Sym::Bool(b.value), ty: Ty::Bool }),
+                _ => None,
+            },
+            Expr::Paren(p) => self.expr(&mut p.expr),
+            Expr::Group(g) => self.expr(&mut g.expr),
+            Expr::Path(_) => {
+                let name = local_name(e)?;
+                match self.lookup(&name)? {
+                    Slot::Val(v) => v.clone(),
+                    Slot::LoopVar(b, ty) => Some(Val { sym: Sym::Var(*b), ty: *ty }),
+                    Slot::Buf => None,
+                }
+            }
+            Expr::Unary(u) => match u.op {
+                UnOp::Not(_) => {
+                    let v = self.expr(&mut u.expr)?;
+                    if v.ty == Ty::Bool {
+                        Some(Val { sym: not(v.sym), ty: Ty::Bool })
+                    } else {
+                        None
+                    }
+                }
+                UnOp::Deref(_) | UnOp::Neg(_) => {
+                    self.expr(&mut u.expr);
+                    None
+                }
+                _ => {
+                    // `proof { .. }`, `forall`, `exists`, `choose`: specification code
+                    self.spec(e);
+                    None
+                }
+            },
+            Expr::Binary(b) => self.binary(b, span),
+            Expr::Cast(c) => {
+                let v = self.expr(&mut c.expr)?;
+                let to = match &*c.ty {
+                    Type::Path(p) => {
+                        p.path.get_ident().and_then(|i| Ty::from_name(&i.to_string()))?
+                    }
+                    _ => return None,
+                };
+                // a cast that cannot lose bits keeps the value
+                if to != Ty::Bool
+                    && v.ty != Ty::Bool
+                    && (v.ty == Ty::Lit || to.bits() >= v.ty.bits())
+                {
+                    Some(Val { sym: v.sym, ty: to })
+                } else {
+                    None
+                }
+            }
+            Expr::Index(ix) => {
+                let Some(buf) = self.buffer_of(&ix.expr) else {
+                    self.expr(&mut ix.expr);
+                    self.expr(&mut ix.index);
+                    return None;
+                };
+                let index = self.expr(&mut ix.index);
+                let (_, witness) = self.site(Mode::Read, buf.clone(), index, span);
+                let n = self.fresh;
+                self.fresh += 1;
+                let idx = Ident::new(&format!("idx__{}", n), span);
+                let (b, th) = (Ident::new(&buf, span), Ident::new(TH, span));
+                let index_expr = &ix.index;
+                *e = parse_quote_spanned! {span=> ({
+                    let #idx = #index_expr;
+                    #witness
+                    #b.read(#idx, #th)
+                })};
+                None
+            }
+            Expr::Assign(a) => {
+                if let Expr::Index(ix) = &mut *a.left {
+                    if let Some(buf) = self.buffer_of(&ix.expr) {
+                        let index = self.expr(&mut ix.index);
+                        self.expr(&mut a.right);
+                        let (_, witness) = self.site(Mode::Write, buf.clone(), index, span);
+                        let n = self.fresh;
+                        self.fresh += 1;
+                        let (idx, val) = (
+                            Ident::new(&format!("idx__{}", n), span),
+                            Ident::new(&format!("val__{}", n), span),
+                        );
+                        let (b, th) = (Ident::new(&buf, span), Ident::new(TH, span));
+                        let (index_expr, value_expr) = (&ix.index, &a.right);
+                        *e = parse_quote_spanned! {span=> {
+                            let #idx = #index_expr;
+                            let #val = #value_expr;
+                            #witness
+                            #b.write(#idx, #val, #th);
+                        }};
+                        return None;
+                    }
+                }
+                if let Some(name) = local_name(&a.left) {
+                    let v = self.expr(&mut a.right);
+                    self.assign(&name, v, span);
+                } else {
+                    self.expr(&mut a.left);
+                    self.expr(&mut a.right);
+                }
+                None
+            }
+            Expr::Call(_) => self.call(e, span),
+            Expr::MethodCall(m) => {
+                let recv = self.expr(&mut m.receiver);
+                let args: Vec<Option<Val>> = m.args.iter_mut().map(|a| self.expr(a)).collect();
+                let op = match m.method.to_string().as_str() {
+                    "wrapping_add" => WrapOp::Add,
+                    "wrapping_sub" => WrapOp::Sub,
+                    "wrapping_mul" => WrapOp::Mul,
+                    _ => return None,
+                };
+                if args.len() != 1 {
+                    return None;
+                }
+                let (a, b) = (recv?, args.into_iter().next()??);
+                let ty = Ty::unify(a.ty, b.ty)?;
+                if ty == Ty::Bool || ty == Ty::Lit {
+                    return None;
+                }
+                Some(Val { sym: Sym::Wrap(op, ty, Box::new(a.sym), Box::new(b.sym)), ty })
+            }
+            Expr::If(_) => {
+                self.if_expr(e);
+                None
+            }
+            Expr::Block(b) => {
+                if let Some(l) = &b.label {
+                    self.unsupported(l.span(), "early-exit", "a labelled block");
+                }
+                self.block(&mut b.block);
+                None
+            }
+            Expr::ForLoop(_) => {
+                self.for_loop(e);
+                None
+            }
+            Expr::While(_) => {
+                self.while_loop(e);
+                None
+            }
+            Expr::Reference(r) => {
+                if r.mutability.is_some() {
+                    if let Some(name) = local_name(&r.expr) {
+                        self.assign(&name, None, span);
+                    }
+                }
+                self.expr(&mut r.expr);
+                None
+            }
+            Expr::Field(f) => {
+                self.expr(&mut f.base);
+                None
+            }
+            Expr::Tuple(t) => {
+                for el in t.elems.iter_mut() {
+                    self.expr(el);
+                }
+                None
+            }
+            Expr::Array(a) => {
+                for el in a.elems.iter_mut() {
+                    self.expr(el);
+                }
+                None
+            }
+            Expr::Repeat(r) => {
+                self.expr(&mut r.expr);
+                None
+            }
+            Expr::Struct(s) => {
+                for f in s.fields.iter_mut() {
+                    self.expr(&mut f.expr);
+                }
+                if let Some(rest) = &mut s.rest {
+                    self.expr(rest);
+                }
+                None
+            }
+            Expr::Assert(_) | Expr::Assume(_) | Expr::AssertForall(_) | Expr::RevealHide(_) => {
+                self.spec(e);
+                None
+            }
+            Expr::Macro(_) => None,
+            Expr::Return(_) => {
+                self.unsupported(span, "early-exit", "`return`");
+                None
+            }
+            Expr::Break(_) | Expr::Continue(_) => {
+                self.unsupported(span, "early-exit", "`break` and `continue`");
+                None
+            }
+            Expr::Loop(_) => {
+                self.unsupported(span, "general-loop", "`loop`; use `for v in lo..hi` or `while`");
+                None
+            }
+            Expr::Closure(_) => {
+                self.unsupported(span, "closure", "a closure");
+                None
+            }
+            Expr::Match(_) => {
+                self.unsupported(span, "match", "`match`");
+                None
+            }
+            Expr::Let(_) => {
+                self.unsupported(span, "match", "`if let`");
+                None
+            }
+            _ => {
+                self.unsupported(span, "expression", "this form of expression");
+                None
+            }
+        }
+    }
+
+    fn binary(&mut self, b: &mut ExprBinary, span: Span) -> Option<Val> {
+        match &b.op {
+            BinOp::And(_) | BinOp::Or(_) => {
+                let is_and = matches!(b.op, BinOp::And(_));
+                let l = self.expr(&mut b.left).filter(|v| v.ty == Ty::Bool);
+                if Levels::of_expr(&b.right).any() {
+                    self.unsupported(
+                        b.right.span(),
+                        "conditional-event",
+                        "a barrier or warp collective on the right of `&&` or `||`; use `if`",
+                    );
+                }
+                // the right operand runs only when the left one allows it
+                let pushed = match &l {
+                    Some(v) => {
+                        self.path.push(if is_and { v.sym.clone() } else { not(v.sym.clone()) });
+                        true
+                    }
+                    None => false,
+                };
+                let r = self.expr(&mut b.right).filter(|v| v.ty == Ty::Bool);
+                if pushed {
+                    self.path.pop();
+                }
+                let (l, r) = (l?, r?);
+                let s = if is_and {
+                    Sym::And(Box::new(l.sym), Box::new(r.sym))
+                } else {
+                    Sym::Or(Box::new(l.sym), Box::new(r.sym))
+                };
+                Some(Val { sym: simp(s), ty: Ty::Bool })
+            }
+            BinOp::Add(_) | BinOp::Sub(_) | BinOp::Mul(_) | BinOp::Div(_) | BinOp::Rem(_) => {
+                let l = self.expr(&mut b.left);
+                let r = self.expr(&mut b.right);
+                let (l, r) = (l?, r?);
+                let ty = Ty::unify(l.ty, r.ty)?;
+                if ty == Ty::Bool {
+                    return None;
+                }
+                let s = match &b.op {
+                    BinOp::Add(_) => add(l.sym, r.sym),
+                    BinOp::Sub(_) => sub(l.sym, r.sym),
+                    BinOp::Mul(_) => mul(l.sym, r.sym),
+                    BinOp::Div(_) => {
+                        if l.sym == Sym::Tid && r.sym == Sym::Int(32) {
+                            Sym::Warp
+                        } else {
+                            simp(Sym::Div(Box::new(l.sym), Box::new(r.sym)))
+                        }
+                    }
+                    _ => simp(Sym::Mod(Box::new(l.sym), Box::new(r.sym))),
+                };
+                Some(Val { sym: s, ty })
+            }
+            BinOp::Lt(_)
+            | BinOp::Le(_)
+            | BinOp::Gt(_)
+            | BinOp::Ge(_)
+            | BinOp::Eq(_)
+            | BinOp::Ne(_) => {
+                let l = self.expr(&mut b.left);
+                let r = self.expr(&mut b.right);
+                let (l, r) = (l?, r?);
+                Ty::unify(l.ty, r.ty)?;
+                let op = match &b.op {
+                    BinOp::Lt(_) => CmpOp::Lt,
+                    BinOp::Le(_) => CmpOp::Le,
+                    BinOp::Gt(_) => CmpOp::Gt,
+                    BinOp::Ge(_) => CmpOp::Ge,
+                    BinOp::Eq(_) => CmpOp::Eq,
+                    _ => CmpOp::Ne,
+                };
+                if l.ty == Ty::Bool && !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                    return None;
+                }
+                let s = if l.ty == Ty::Bool {
+                    // booleans: keep the comparison as it is written
+                    Sym::Cmp(op, Box::new(l.sym), Box::new(r.sym))
+                } else {
+                    cmp(op, l.sym, r.sym)
+                };
+                Some(Val { sym: s, ty: Ty::Bool })
+            }
+            BinOp::Shr(_) => {
+                let l = self.expr(&mut b.left);
+                let r = self.expr(&mut b.right);
+                let (l, r) = (l?, r?);
+                let k = r.sym.as_int()?;
+                if l.ty == Ty::Bool || !(0..64).contains(&k) {
+                    return None;
+                }
+                Some(Val {
+                    sym: simp(Sym::Div(Box::new(l.sym), Box::new(int(1i128 << k)))),
+                    ty: l.ty,
+                })
+            }
+            op if is_assign_op(op) => {
+                if let Expr::Index(ix) = &*b.left {
+                    if self.buffer_of(&ix.expr).is_some() {
+                        self.unsupported(
+                            span,
+                            "compound-store",
+                            "a compound assignment to a buffer cell; write `b[i] = b[i] + v`",
+                        );
+                        return None;
+                    }
+                }
+                let Some(name) = local_name(&b.left) else {
+                    self.expr(&mut b.left);
+                    self.expr(&mut b.right);
+                    return None;
+                };
+                let old = match self.lookup(&name) {
+                    Some(Slot::Val(v)) => v.clone(),
+                    _ => None,
+                };
+                let r = self.expr(&mut b.right);
+                let new = match (old, r, op) {
+                    (Some(o), Some(r), BinOp::AddAssign(_)) => Ty::unify(o.ty, r.ty)
+                        .filter(|t| *t != Ty::Bool)
+                        .map(|ty| Val { sym: add(o.sym, r.sym), ty }),
+                    (Some(o), Some(r), BinOp::SubAssign(_)) => Ty::unify(o.ty, r.ty)
+                        .filter(|t| *t != Ty::Bool)
+                        .map(|ty| Val { sym: sub(o.sym, r.sym), ty }),
+                    (Some(o), Some(r), BinOp::MulAssign(_)) => Ty::unify(o.ty, r.ty)
+                        .filter(|t| *t != Ty::Bool)
+                        .map(|ty| Val { sym: mul(o.sym, r.sym), ty }),
+                    _ => None,
+                };
+                self.assign(&name, new, span);
+                None
+            }
+            _ => {
+                self.expr(&mut b.left);
+                self.expr(&mut b.right);
+                None
+            }
+        }
+    }
+
+    fn call(&mut self, e: &mut Expr, span: Span) -> Option<Val> {
+        let Expr::Call(c) = e else { return None };
+        let name = call_name(&c.func);
+        // a local of the same name hides the built-in
+        let builtin = name.as_deref().filter(|n| self.lookup(n).is_none());
+        let th = Ident::new(TH, span);
+        let arity = |n: usize, c: &verus_syn::ExprCall, errors: &mut Vec<Error>| {
+            if c.args.len() != n {
+                errors.push(Error::new(
+                    c.span(),
+                    format!("this takes {} argument{}", n, if n == 1 { "" } else { "s" }),
+                ));
+                false
+            } else {
+                true
+            }
+        };
+        match builtin {
+            Some(q @ ("thread_idx" | "block_idx" | "block_dim" | "grid_dim")) => {
+                if !arity(0, c, &mut self.errors) {
+                    return None;
+                }
+                let (method, s) = match q {
+                    "thread_idx" => ("thread_idx", Sym::Tid),
+                    "block_idx" => ("block_idx", Sym::Bidx),
+                    "block_dim" => ("block_dim", Sym::Bdim),
+                    _ => ("grid_dim", Sym::Gdim),
+                };
+                let method = Ident::new(method, span);
+                *e = parse_quote_spanned! {span=> #th.#method()};
+                Some(Val { sym: s, ty: Ty::U32 })
+            }
+            Some(q @ ("sync_threads" | "sync_warp" | "shfl" | "shfl_xor" | "reduce_sum")) => {
+                let ev = event_of(q).expect("event");
+                let n = match ev {
+                    Ev::Sync | Ev::WarpSync => 0,
+                    Ev::Reduce => 1,
+                    Ev::Shfl | Ev::ShflXor => 2,
+                };
+                if !arity(n, c, &mut self.errors) {
+                    return None;
+                }
+                for a in c.args.iter_mut() {
+                    self.expr(a);
+                }
+                self.event(ev, span);
+                let method = Ident::new(q, span);
+                let args = c.args.iter();
+                *e = parse_quote_spanned! {span=> #th.#method(#(#args),*)};
+                None
+            }
+            Some("shared_buf") => {
+                self.err(span, "a shared array is declared at the top of the kernel body: `let NAME = shared_buf(LEN);`");
+                None
+            }
+            _ => {
+                for a in c.args.iter_mut() {
+                    self.expr(a);
+                }
+                None
+            }
+        }
+    }
+
+    fn merge_env(a: Env, b: Env, cond: Option<&Sym>) -> Env {
+        a.into_iter()
+            .zip(b)
+            .map(|(sa, sb)| {
+                sa.into_iter()
+                    .map(|(k, va)| {
+                        let merged = match (va, sb.get(&k)) {
+                            (x, Some(y)) if x == *y => x,
+                            (Slot::Val(Some(x)), Some(Slot::Val(Some(y)))) => match cond {
+                                Some(c) if x.ty == y.ty => Slot::Val(Some(Val {
+                                    sym: ite(c.clone(), x.sym, y.sym.clone()),
+                                    ty: x.ty,
+                                })),
+                                _ => Slot::Val(None),
+                            },
+                            (Slot::Val(_), _) => Slot::Val(None),
+                            (other, _) => other,
+                        };
+                        (k, merged)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn else_branch(&mut self, e: &mut Expr) {
+        match e {
+            Expr::Block(b) => self.block(&mut b.block),
+            Expr::If(_) => self.if_expr(e),
+            other => {
+                self.expr(other);
+            }
+        }
+    }
+
+    fn if_expr(&mut self, e: &mut Expr) {
+        let Expr::If(i) = e else { return };
+        if let Expr::Let(l) = &*i.cond {
+            self.unsupported(l.span(), "match", "`if let`");
+            return;
+        }
+        let cond_span = i.cond.span();
+        let cond = self.expr(&mut i.cond).filter(|v| v.ty == Ty::Bool).map(|v| v.sym);
+        let mut levels = Levels::of_block(&i.then_branch);
+        if let Some((_, els)) = &i.else_branch {
+            let l = Levels::of_expr(els);
+            levels.block |= l.block;
+            levels.warp |= l.warp;
+        }
+        let base_env = self.env.clone();
+
+        if !levels.any() {
+            if let Some(c) = &cond {
+                self.path.push(c.clone());
+            }
+            self.block(&mut i.then_branch);
+            if cond.is_some() {
+                self.path.pop();
+            }
+            let env_then = std::mem::replace(&mut self.env, base_env);
+            if let Some(c) = &cond {
+                self.path.push(not(c.clone()));
+            }
+            if let Some((_, els)) = &mut i.else_branch {
+                self.else_branch(els);
+            }
+            if cond.is_some() {
+                self.path.pop();
+            }
+            let env_else = std::mem::take(&mut self.env);
+            self.env = Self::merge_env(env_then, env_else, cond.as_ref());
+            return;
+        }
+
+        // The branch encloses a barrier or a collective: its guard must be uniform.
+        let level = levels.coarsest();
+        let group = if level == Level::Block { "block" } else { "warp" };
+        let Some(c) = cond else {
+            self.err(
+                cond_span,
+                format!(
+                    "this branch contains a barrier or a warp collective, so every thread of the {} must take it the same way; the value of its condition is not known to the kernel inference (it depends on memory or on a variable assigned in a loop)",
+                    group
+                ),
+            );
+            return;
+        };
+        if !uniform(&c, level) {
+            self.err(
+                cond_span,
+                format!(
+                    "this branch contains a barrier or a warp collective, so every thread of the {} must take it the same way; its condition depends on the thread index",
+                    group
+                ),
+            );
+            return;
+        }
+        if self.in_while > 0 {
+            self.unsupported(
+                cond_span,
+                "while-barrier",
+                "a barrier or warp collective inside a `while` loop; use `for v in lo..hi`",
+            );
+            return;
+        }
+        let th = Ident::new(TH, cond_span);
+        let declare = Ident::new(
+            if level == Level::Block { "uniform_block" } else { "uniform_warp" },
+            cond_span,
+        );
+        let old = &i.cond;
+        let wrapped: Expr = parse_quote_spanned! {cond_span=> #th.#declare(#old)};
+        *i.cond = wrapped;
+        match level {
+            Level::Block => self.c.bpc = add(self.c.bpc.clone(), int(1)),
+            Level::Warp => self.c.wpc = add(self.c.wpc.clone(), int(1)),
+        }
+        let outer_block = std::mem::take(&mut self.block_sched);
+        let outer_warp = std::mem::take(&mut self.warp_sched);
+        let base_c = self.c.clone();
+
+        self.path.push(c.clone());
+        self.block(&mut i.then_branch);
+        self.path.pop();
+        let then_block = std::mem::take(&mut self.block_sched);
+        let then_warp = std::mem::take(&mut self.warp_sched);
+        let env_then = std::mem::replace(&mut self.env, base_env);
+        let c_then = std::mem::replace(&mut self.c, base_c);
+
+        self.path.push(not(c.clone()));
+        if let Some((_, els)) = &mut i.else_branch {
+            self.else_branch(els);
+        }
+        self.path.pop();
+        let else_block = std::mem::replace(&mut self.block_sched, outer_block);
+        let else_warp = std::mem::replace(&mut self.warp_sched, outer_warp);
+        let env_else = std::mem::take(&mut self.env);
+        let c_else = self.c.clone();
+
+        if levels.block {
+            self.block_sched.push(Sched::If {
+                cond: c.clone(),
+                guarded: level == Level::Block,
+                then: then_block,
+                els: else_block,
+            });
+        }
+        if levels.warp {
+            self.warp_sched.push(Sched::If {
+                cond: c.clone(),
+                guarded: level == Level::Warp,
+                then: then_warp,
+                els: else_warp,
+            });
+        }
+        let join = |a: Sym, b: Sym| if a == b { a } else { ite(c.clone(), a, b) };
+        self.c = Counters {
+            bp: join(c_then.bp, c_else.bp),
+            bpc: join(c_then.bpc, c_else.bpc),
+            wp: join(c_then.wp, c_else.wp),
+            wpc: join(c_then.wpc, c_else.wpc),
+        };
+        self.env = Self::merge_env(env_then, env_else, Some(&c));
+    }
+
+    /// Number of iterations of `lo..hi`, and whether the bound must be clamped at run time
+    /// (when `lo <= hi` is not evident).
+    fn trips(&self, lo: &Sym, hi: &Sym) -> (Sym, bool) {
+        let le = cmp(CmpOp::Le, lo.clone(), hi.clone());
+        let lower = |v: usize| self.lower_bound(v);
+        if le == Sym::Bool(true) {
+            (sub(hi.clone(), lo.clone()), false)
+        } else if lo.as_int() == Some(0) && sym::nonneg(hi, &lower) {
+            (hi.clone(), false)
+        } else {
+            (ite(le, sub(hi.clone(), lo.clone()), int(0)), true)
+        }
+    }
+
+    fn for_loop(&mut self, e: &mut Expr) {
+        let Expr::ForLoop(f) = e else { return };
+        let span = f.for_token.span();
+        if let Some(l) = &f.label {
+            self.unsupported(l.span(), "early-exit", "a labelled loop");
+        }
+        if let Some(n) = &f.expr_name {
+            self.unsupported(n.0.span(), "iterator-name", "a named iterator (`for x in it: ..`)");
+        }
+        if f.invariant_except_break.is_some() || f.ensures.is_some() {
+            self.unsupported(
+                span,
+                "loop-ensures",
+                "`invariant_except_break` and `ensures` on a counted loop",
+            );
+        }
+        let var = match &*f.pat {
+            Pat::Ident(p) if p.by_ref.is_none() && p.subpat.is_none() && p.mutability.is_none() => {
+                p.ident.clone()
+            }
+            other => {
+                self.err(
+                    other.span(),
+                    "the variable of a counted loop is a plain name: `for v in lo..hi`",
+                );
+                return;
+            }
+        };
+        if self.active.iter().any(|b| self.proto.binders[*b].exec == var) {
+            self.err(
+                var.span(),
+                format!(
+                    "`{}` is already the variable of an enclosing loop; choose another name",
+                    var
+                ),
+            );
+            return;
+        }
+        // `lo..hi`, possibly in parentheses
+        let mut range_expr: &mut Expr = &mut f.expr;
+        while let Expr::Paren(p) = range_expr {
+            range_expr = &mut p.expr;
+        }
+        let Expr::Range(range) = range_expr else {
+            self.unsupported(
+                f.expr.span(),
+                "stride",
+                "a counted loop over anything but `lo..hi` (step 1)",
+            );
+            return;
+        };
+        let (Some(start), Some(end), RangeLimits::HalfOpen(_)) =
+            (&mut range.start, &mut range.end, &range.limits)
+        else {
+            self.unsupported(
+                range.span(),
+                "stride",
+                "a counted loop over anything but `lo..hi` (step 1)",
+            );
+            return;
+        };
+        let lo = self.expr(start).filter(|v| v.ty != Ty::Bool);
+        let hi = self.expr(end).filter(|v| v.ty != Ty::Bool);
+        let (lo_expr, hi_expr) = ((**start).clone(), (**end).clone());
+        let ty = match (&lo, &hi) {
+            (Some(a), Some(b)) => Ty::unify(a.ty, b.ty).unwrap_or(Ty::Lit),
+            (Some(a), None) | (None, Some(a)) => a.ty,
+            (None, None) => Ty::Lit,
+        };
+        let (lo_sym, hi_sym) = (lo.map(|v| v.sym), hi.map(|v| v.sym));
+
+        let levels = Levels::of_block(&f.body);
+        let mut assigned = Assigned::default();
+        assigned.visit_block(&f.body);
+        self.kill(&assigned.0);
+
+        // a name for the variable in specification functions, distinct from their parameters
+        let reserved = ["l", "cp", "bp", "wp", "tid", "buf", "i", "k", "warp", "self"];
+        let mut name = var.to_string();
+        if reserved.contains(&name.as_str()) || self.proto.binders.iter().any(|b| b.name == name) {
+            name = format!("{}_{}", name, self.proto.binders.len());
+        }
+        let binder = Binder { name, exec: var.clone(), ty, lo: lo_sym.clone(), hi: hi_sym.clone() };
+
+        let mut clamp = true;
+        let mut head: Option<Counters> = None;
+        let level = if levels.any() { Some(levels.coarsest()) } else { None };
+
+        if let Some(level) = level {
+            let group = if level == Level::Block { "block" } else { "warp" };
+            let (Some(lo_s), Some(hi_s)) = (&lo_sym, &hi_sym) else {
+                self.err(
+                    f.expr.span(),
+                    format!(
+                        "this loop contains a barrier or a warp collective, so every thread of the {} must run it the same number of times; its bounds are not known to the kernel inference",
+                        group
+                    ),
+                );
+                return;
+            };
+            if !uniform(lo_s, level) || !uniform(hi_s, level) {
+                self.err(
+                    f.expr.span(),
+                    format!(
+                        "this loop contains a barrier or a warp collective, so every thread of the {} must run it the same number of times; its bounds depend on the thread index",
+                        group
+                    ),
+                );
+                return;
+            }
+            if self.in_while > 0 {
+                self.unsupported(
+                    span,
+                    "while-barrier",
+                    "a barrier or warp collective inside a `while` loop",
+                );
+                return;
+            }
+            // How far does one iteration advance the counters? Measure it on a copy.
+            let mut dry = self.clone();
+            dry.c = Counters::zero();
+            dry.block_sched.clear();
+            dry.warp_sched.clear();
+            let b = dry.proto.binders.len();
+            dry.proto.binders.push(binder.clone());
+            dry.active.push(b);
+            dry.env.push(HashMap::from([(var.to_string(), Slot::LoopVar(b, ty))]));
+            let mut body_copy = f.body.clone();
+            dry.block(&mut body_copy);
+            if dry.errors.len() > self.errors.len() {
+                self.errors = dry.errors;
+                return;
+            }
+            let deltas =
+                [dry.c.bp.as_int(), dry.c.bpc.as_int(), dry.c.wp.as_int(), dry.c.wpc.as_int()];
+            let [Some(d_bp), Some(d_bpc), Some(d_wp), Some(d_wpc)] = deltas else {
+                self.unsupported(
+                    span,
+                    "nested-barrier-loops",
+                    "a loop whose iterations do not all execute the same, literal, number of barriers and collectives (for example a barrier loop nested in it with a bound that is not a literal)",
+                );
+                return;
+            };
+            let (trips, c) = self.trips(lo_s, hi_s);
+            clamp = c;
+            let guard_b = (level == Level::Block) as i128;
+            let guard_w = (level == Level::Warp) as i128;
+            let (per_b, per_w) = (d_bpc + guard_b, d_wpc + guard_w);
+
+            let b = self.proto.binders.len();
+            self.proto.binders.push(binder);
+            let iter = sub(Sym::Var(b), lo_s.clone());
+            let entry = self.c.clone();
+            let at_head = Counters {
+                bp: add(entry.bp.clone(), mul(iter.clone(), int(d_bp))),
+                bpc: add(entry.bpc.clone(), mul(iter.clone(), int(per_b))),
+                wp: add(entry.wp.clone(), mul(iter.clone(), int(d_wp))),
+                wpc: add(entry.wpc.clone(), mul(iter.clone(), int(per_w))),
+            };
+            self.c = Counters {
+                bpc: add(at_head.bpc.clone(), int(guard_b)),
+                wpc: add(at_head.wpc.clone(), int(guard_w)),
+                ..at_head.clone()
+            };
+            head = Some(at_head);
+            let outer_block = std::mem::take(&mut self.block_sched);
+            let outer_warp = std::mem::take(&mut self.warp_sched);
+            self.active.push(b);
+            self.env.push(HashMap::from([(var.to_string(), Slot::LoopVar(b, ty))]));
+            self.block(&mut f.body);
+            self.env.pop();
+            self.active.pop();
+            let body_block = std::mem::replace(&mut self.block_sched, outer_block);
+            let body_warp = std::mem::replace(&mut self.warp_sched, outer_warp);
+            if levels.block {
+                self.block_sched.push(Sched::Loop {
+                    binder: b,
+                    lo: lo_s.clone(),
+                    trips: trips.clone(),
+                    guarded: level == Level::Block,
+                    per_iter: per_b,
+                    body: body_block,
+                });
+            }
+            if levels.warp {
+                self.warp_sched.push(Sched::Loop {
+                    binder: b,
+                    lo: lo_s.clone(),
+                    trips: trips.clone(),
+                    guarded: level == Level::Warp,
+                    per_iter: per_w,
+                    body: body_warp,
+                });
+            }
+            self.c = Counters {
+                bp: add(entry.bp, mul(trips.clone(), int(d_bp))),
+                bpc: add(add(entry.bpc, mul(trips.clone(), int(per_b))), int(guard_b)),
+                wp: add(entry.wp, mul(trips.clone(), int(d_wp))),
+                wpc: add(add(entry.wpc, mul(trips, int(per_w))), int(guard_w)),
+            };
+        } else {
+            if let (Some(lo_s), Some(hi_s)) = (&lo_sym, &hi_sym) {
+                clamp = self.trips(lo_s, hi_s).1;
+            }
+            let b = self.proto.binders.len();
+            self.proto.binders.push(binder);
+            self.active.push(b);
+            self.env.push(HashMap::from([(var.to_string(), Slot::LoopVar(b, ty))]));
+            self.block(&mut f.body);
+            self.env.pop();
+            self.active.pop();
+        }
+        self.kill(&assigned.0);
+
+        // The lowered loop.
+        let th = Ident::new(TH, span);
+        let (v_lo, v_hi) = (format_ident!("{}__lo", var), format_ident!("{}__hi", var));
+        let hi_init: Expr = if clamp {
+            parse_quote_spanned! {span=> {
+                let h__ = #hi_expr;
+                if h__ < #v_lo { #v_lo } else { h__ }
+            }}
+        } else {
+            hi_expr
+        };
+        let cond: Expr = match level {
+            None => parse_quote_spanned! {span=> #var < #v_hi },
+            Some(Level::Block) => parse_quote_spanned! {span=> #th.uniform_block(#var < #v_hi)},
+            Some(Level::Warp) => parse_quote_spanned! {span=> #th.uniform_warp(#var < #v_hi)},
+        };
+        let mut invariants: Vec<Expr> =
+            vec![parse_quote_spanned! {span=> #v_lo <= #var && #var <= #v_hi }];
+        if let Some(h) = &head {
+            let text = format!(
+                "{th}@ == (State {{ bphase: ({}) as nat, bpc: ({}) as nat, wphase: ({}) as nat, wpc: ({}) as nat, ..old({th})@ }})",
+                self.body_text(&h.bp),
+                self.body_text(&h.bpc),
+                self.body_text(&h.wp),
+                self.body_text(&h.wpc),
+                th = TH
+            );
+            invariants.push(parse_expr(&text, span, &mut self.errors));
+        }
+        if let Some(inv) = &mut f.invariant {
+            for mut user in inv.exprs.exprs.iter().cloned() {
+                self.spec(&mut user);
+                invariants.push(user);
+            }
+        }
+        let body = &f.body;
+        *e = parse_quote_spanned! {span=> {
+            let #v_lo = #lo_expr;
+            let #v_hi = #hi_init;
+            let mut #var = #v_lo;
+            while #cond
+                invariant
+                    #(#invariants,)*
+                decreases #v_hi - #var,
+            {
+                #body
+                #var = #var + 1;
+            }
+        }};
+    }
+
+    fn while_loop(&mut self, e: &mut Expr) {
+        let Expr::While(w) = e else { return };
+        let span = w.while_token.span();
+        if let Some(l) = &w.label {
+            self.unsupported(l.span(), "early-exit", "a labelled loop");
+        }
+        let mut levels = Levels::of_expr(&w.cond);
+        let lb = Levels::of_block(&w.body);
+        levels.block |= lb.block;
+        levels.warp |= lb.warp;
+        if levels.any() {
+            self.unsupported(
+                span,
+                "while-barrier",
+                "a barrier or warp collective inside a `while` loop; use `for v in lo..hi`",
+            );
+            return;
+        }
+        let mut assigned = Assigned::default();
+        assigned.visit_expr(&w.cond);
+        assigned.visit_block(&w.body);
+        self.kill(&assigned.0);
+        self.in_while += 1;
+        // A condition the inference knows is over values the loop does not change, so it
+        // holds throughout the body.
+        let cond = self.expr(&mut w.cond).filter(|v| v.ty == Ty::Bool).map(|v| v.sym);
+        if let Some(c) = &cond {
+            self.path.push(c.clone());
+        }
+        self.block(&mut w.body);
+        if cond.is_some() {
+            self.path.pop();
+        }
+        self.in_while -= 1;
+        self.kill(&assigned.0);
+        let mut clauses: Vec<&mut Expr> = Vec::new();
+        if let Some(c) = &mut w.invariant {
+            clauses.extend(c.exprs.exprs.iter_mut());
+        }
+        if let Some(c) = &mut w.invariant_except_break {
+            clauses.extend(c.exprs.exprs.iter_mut());
+        }
+        if let Some(c) = &mut w.invariant_ensures {
+            clauses.extend(c.exprs.exprs.iter_mut());
+        }
+        if let Some(c) = &mut w.ensures {
+            clauses.extend(c.exprs.exprs.iter_mut());
+        }
+        if let Some(c) = &mut w.decreases {
+            clauses.extend(c.exprs.exprs.iter_mut());
+        }
+        let launch = format!("{}@.launch", TH);
+        let tid = format!("{}@.tid", TH);
+        let mut q = SpecQueries { launch: &launch, tid: Some(&tid), errors: Vec::new() };
+        for c in clauses {
+            q.visit_expr_mut(c);
+        }
+        self.errors.append(&mut q.errors);
+    }
+}
+
+/// The result of the inference: the protocol and the body rewritten against the model.
+pub struct Inferred {
+    pub protocol: Protocol,
+    pub body: Block,
+}
+
+pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
+    let mut scope: HashMap<String, Slot> = HashMap::new();
+    for p in &kernel.params {
+        let slot = match &p.kind {
+            ParamKind::Buf => Slot::Buf,
+            ParamKind::Scalar(Some(Ty::Bool)) => {
+                Slot::Val(Some(Val { sym: Sym::Flag(p.name.to_string()), ty: Ty::Bool }))
+            }
+            ParamKind::Scalar(Some(ty)) => {
+                Slot::Val(Some(Val { sym: Sym::Param(p.name.to_string()), ty: *ty }))
+            }
+            ParamKind::Scalar(None) => Slot::Val(None),
+        };
+        scope.insert(p.name.to_string(), slot);
+    }
+    for s in &kernel.shared {
+        scope.insert(s.name.to_string(), Slot::Buf);
+    }
+    let mut w = Walker {
+        kernel,
+        proto: Protocol::default(),
+        env: vec![scope],
+        path: Vec::new(),
+        active: Vec::new(),
+        c: Counters::zero(),
+        block_sched: Vec::new(),
+        warp_sched: Vec::new(),
+        errors: Vec::new(),
+        in_while: 0,
+        fresh: 0,
+    };
+    let mut body = kernel.body.clone();
+    w.block(&mut body);
+    let _ = w.kernel;
+    if !w.errors.is_empty() {
+        return Err(w.errors);
+    }
+    w.proto.block = std::mem::take(&mut w.block_sched);
+    w.proto.warp = std::mem::take(&mut w.warp_sched);
+    Ok(Inferred { protocol: w.proto, body })
+}
