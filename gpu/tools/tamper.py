@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Nothing generated is trusted (gpu/DESIGN.md, rule 1): check it by lying.
+
+The expansion of a `kernel fn` contains what the port inferred: footprints, schedules, phases,
+race proofs. A wrong inference must not be able to make a wrong kernel verify. This script
+plays the wrong inference. For each experiment it expands a kernel (`gpu-kernel expand`),
+edits the expansion the way a faulty or dishonest inference would, consistently enough to
+hide the kernel's defect from the race proofs, and runs Verus on the result. Every experiment
+must be REJECTED, at an obligation of the trusted model (`gpu/lib/gpu.rs`), not at a
+generated race lemma.
+
+usage: tamper.py            run every experiment; exit 0 iff every one is rejected as expected
+
+An edit is a pair of substrings of the printed expansion; if one no longer occurs (the
+printer or the expansion changed) the experiment fails loudly and has to be updated.
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import check  # noqa: E402
+import harness  # noqa: E402
+
+REPO = harness.REPO
+KERNELS = os.path.join(REPO, "gpu", "tests", "kernels")
+GPU_KERNEL = os.environ.get("GPU_KERNEL", os.path.join(REPO, "source", "target-verus", "release", "gpu-kernel"))
+
+# (name, case, what the lie is, [(old, new, how many occurrences or None for all)], obligation that must reject it)
+EXPERIMENTS = [
+    (
+        "load-declared-elsewhere",
+        "block/racy_saxpy.rs",
+        "the load of y[i + 1] is declared, in its footprint and in its race lemma, as a load of y[i]",
+        [
+            ("buf == self.y.id() && i == ((tid as int) + 1int)", "buf == self.y.id() && i == (tid as int)", 1),
+            ("(t1 as int) == ((t2 as int) + 1int)", "(t1 as int) == (t2 as int)", None),
+        ],
+        "conformance",
+    ),
+    (
+        "load-left-out",
+        "block/racy_saxpy.rs",
+        "the load of y[i + 1] is left out of the read footprint, and its race lemma is made vacuous",
+        [
+            (" || self.rd_1(l, cp, bp, wp, tid, buf, i)", "", 1),
+            ("(t1 as int) == ((t2 as int) + 1int)", "false", None),
+        ],
+        "conformance",
+    ),
+    (
+        "phase-moved",
+        "barrier/racy_uniform_if.rs",
+        "the barrier under `if n > 4` is declared as always executed: every phase and length that depends on it",
+        [
+            ("(if ((self.n as int) > 4int) { 1int } else { 0int })", "1int", None),
+        ],
+        "conformance",
+    ),
+    (
+        "schedule-too-long",
+        "barrier/cav21.rs",
+        "the block schedule is declared one event longer than what the body executes",
+        [
+            ("Seq::new((((3int * (self.n as int)) + 1int)) as nat", "Seq::new((((3int * (self.n as int)) + 2int)) as nat", 1),
+        ],
+        "barrier-uniformity",
+    ),
+    (
+        "barrier-not-in-schedule",
+        "barrier/cav21.rs",
+        "the block schedule declares the loop without its two barriers",
+        [
+            ("Seq::new((((3int * (self.n as int)) + 1int)) as nat", "Seq::new((((self.n as int)) + 1int) as nat", 1),
+        ],
+        "barrier-uniformity",
+    ),
+]
+
+
+def main():
+    work = harness.tmp_dir("tamper-")
+    bad = 0
+    try:
+        for name, case, what, edits, expected in EXPERIMENTS:
+            p = subprocess.run([GPU_KERNEL, "expand", os.path.join(KERNELS, case)], stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True)
+            if p.returncode != 0:
+                print("%-26s CANNOT EXPAND %s" % (name, case))
+                bad += 1
+                continue
+            # one line: an edit must not depend on where the printer breaks lines (the expansion
+            # contains no comments, and no string with consecutive spaces)
+            text = re.sub(r"\s+", " ", p.stdout)
+            stale = None
+            for old, new, count in edits:
+                n = text.count(old)
+                if n == 0 or (count is not None and n != count):
+                    stale = "edit does not apply (%d occurrences of %r)" % (n, old)
+                    break
+                text = text.replace(old, new)
+            if stale:
+                print("%-26s STALE: %s" % (name, stale))
+                bad += 1
+                continue
+            path = os.path.join(work, name.replace("-", "_") + ".rs")
+            with open(path, "w") as f:
+                f.write(text)
+            ok, summary, found, _vir, _raw, _rc = check.run_verus(path, check.Sources(path))
+            tags = sorted(set(f[2] for f in found))
+            race = any("data race" in f[3] for f in found)
+            if ok:
+                verdict = "ACCEPTED"   # a lie made a wrong expansion verify: a hole
+            elif expected in tags and not race:
+                verdict = "rejected"
+            else:
+                verdict = "UNEXPECTED"
+            if verdict != "rejected":
+                bad += 1
+            print("%-26s %-10s %-28s by: %s" % (name, verdict, case, ", ".join(tags) or summary))
+            print("%-26s   lie: %s" % ("", what))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        try:
+            os.rmdir(os.path.join(HERE, ".tmp"))
+        except OSError:
+            pass
+    print("---- %d experiments, %d not rejected as expected" % (len(EXPERIMENTS), bad))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -95,9 +95,9 @@ is exported for reading and not compared yet.
 
 | Tier | When | What |
 |---|---|---|
-| fast (`gpu/ci/fast.sh`, about 2 minutes) | every change | unit tests of `gpu_kernel`; self-test of the event evaluator; every kernel-syntax case (verdict and blamed obligation); `conform.py check`: twins up to date, verdict classes and protocol events against the **recorded** reference |
+| fast (`gpu/ci/fast.sh`, about 4 minutes) | every change | unit tests of `gpu_kernel`; self-test of the event evaluator; every kernel-syntax case (verdict and blamed obligation); `conform.py check`: twins up to date, verdict classes and protocol events against the **recorded** reference; `tamper.py`: expansions edited the way a wrong inference would be are rejected by the model; the example under `gpu/examples` verifies |
 | full (`gpu/ci/full.sh`) | nightly, and before a rebase is accepted | fast tier; `conform.py verify-record`: the reference is run again and compared with the record; the 121 hand-encoded kernels; the participation tests; the audit reproductions |
-| latest-Verus | nightly | rebase the branch on upstream `main` in a scratch worktree, build, full tier. Not scripted yet |
+| latest-Verus (`gpu/ci/latest-verus.sh`) | nightly | fetch upstream `main`, rebase a copy of the branch on it in a scratch worktree, build, full tier; the branch itself is not touched |
 
 The fast tier needs no OCaml: what the reference said is in the tree, with the commit that
 said it. Nothing is hosted: the tiers are scripts, to be wired to whatever runs them.

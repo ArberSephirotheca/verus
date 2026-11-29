@@ -6,6 +6,9 @@
 #   3. every kernel-syntax case: verdict and blamed obligation (gpu/tests/kernels/run.sh)
 #   4. conformance against the RECORDED reference: twins up to date, verdict classes,
 #      protocol events (gpu/tools/conform.py check)
+#   5. expansions edited the way a wrong inference would be are rejected by the model
+#      (gpu/tools/tamper.py)
+#   6. the end-to-end example (host code and kernels) verifies
 #
 # Needs this tree's Verus (cd source && source ../tools/activate && vargo build --release);
 # it must be rebuilt after a change under source/, since the kernel syntax is part of `verus!`.
@@ -33,5 +36,11 @@ gpu/tests/kernels/run.sh | tail -1
 
 step "conformance against the recorded reference (conform.py check)"
 python3 gpu/tools/conform.py check | tail -1
+
+step "nothing generated is trusted (tamper.py)"
+python3 gpu/tools/tamper.py | tail -1
+
+step "the end-to-end example (gpu/examples)"
+python3 gpu/tools/check.py EX1 verifies gpu/examples/engine_slice.rs
 
 echo; echo "fast tier: OK"
