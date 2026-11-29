@@ -5,9 +5,11 @@
 //! equality of their indices, and the distinctness of the two threads; the query must be
 //! unsatisfiable (`drf/lib/symbexp.ml`). Here the same query is a lemma per pair,
 //!
-//!     proof fn race_A_B(&self, l, t1, t2, <loop variables of A>, <loop variables of B>)
-//!         requires <A's conditions for t1>, <B's conditions for t2>, same cell, same phase
-//!         ensures false
+//! ```text
+//! proof fn race_A_B(&self, l, t1, t2, <loop variables of A>, <loop variables of B>)
+//!     requires <A's conditions for t1>, <B's conditions for t2>, same cell, same phase
+//!     ensures false
+//! ```
 //!
 //! and the model's obligations `race_free` (two threads of a block) and `grid_free` (two
 //! blocks) are proved by calling the lemmas of all pairs. A pair whose conditions multiply or
