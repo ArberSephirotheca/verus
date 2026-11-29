@@ -9,7 +9,7 @@ capability (DESIGN rule 2); those are the *not yet* rows.
 
 | Capability | What | Cases |
 |---|---|---|
-| `block` | one block: stores and loads at indices over the thread index, parameters and loop variables; branches; counted loops `for v in lo..hi`; a local that a counted loop advances by a fixed amount (`base += block_dim()`); `x & (2^k - 1)`; `while` loops without barriers; an early exit at the top of the body; an index the inference does not know (a loaded value) counts as any cell | `block/`, `faial/` |
+| `block` | one block: stores and loads at indices over the thread index, parameters and loop variables; branches; counted loops `for v in lo..hi`; a local that a counted loop advances by a fixed amount (`base += block_dim()`); conditional values (`if c { a } else { b }`); `x & (2^k - 1)`; `while` loops without barriers; an early exit at the top of the body; an index the inference does not know (a loaded value) counts as any cell | `block/`, `faial/` |
 | `grid` | several blocks: the obligation between two blocks is proved for every pair of accesses to a buffer that is not a shared array | `grid/` |
 | `stride` | `for v in (lo..hi).step_by(s)`; indices that are digit strings in a mixed radix (`blockIdx.x * blockDim.x + threadIdx.x`, `row * stride + col`, `lo + k * step`) | `stride/`, `block/row_ownership.rs` |
 | `barrier` | `sync_threads()` in straight-line code, under a block-uniform branch, in a counted loop with block-uniform bounds whose iterations execute a literal number of barriers | `barrier/` |
@@ -18,7 +18,7 @@ capability (DESIGN rule 2); those are the *not yet* rows.
 | `host` | every kernel has `NAME::launch`; a host call that does not meet the contract is rejected at the call, with the clause it fails | `host/`, `gpu/examples/engine_slice.rs` |
 
 The cases under `faial/` are kernels after faial-subgroup's own examples (`examples/drf`),
-under the same names.
+under the same names. `BENCHMARK.md` maps the items of the paper's benchmark to cases.
 
 ## Not yet (rejected by name)
 

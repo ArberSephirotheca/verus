@@ -35,6 +35,8 @@ KS8      rejected barrier/data_guarded_barrier.rs
 KS9      rejected barrier/loop_tid_bound.rs
 KS10     rejected barrier/early_exit_before_barrier.rs
 KS11     verifies barrier/uniform_early_exit.rs
+KS12     rejected barrier/convergent_if.rs
+KS13     rejected barrier/racy_single_buffer.rs
 # ---- warp: sync_warp and the warp collectives
 KW1      verifies warp/repeated_barrier.rs
 KW2      verifies warp/repeated_syncwarp.rs
@@ -45,6 +47,14 @@ KW6      verifies warp/fig1_fixed.rs
 KW7      rejected warp/tid_guarded_syncwarp.rs
 KW8      rejected warp/racy_repeated_barrier_sites.rs
 KW9      verifies warp/shuffle_reduction.rs
+KW10     rejected warp/shuffle_syncwarp_two_warps.rs
+KW11     rejected warp/fig5_lane_loops.rs
+KW12     rejected warp/dup_site_syncwarp.rs
+KW13     rejected warp/racy_syncwarp_tree.rs
+KW14     verifies warp/per_warp_broadcast.rs
+KW15     rejected warp/reduce_result_index.rs
+KW16     rejected warp/aligned_guard.rs
+KW17     rejected warp/fig4_memory_guard.rs
 # ---- faial: kernels after faial-subgroup's own examples (examples/drf), same names
 KF1      verifies faial/one_write_per_thread.rs
 KF2      rejected faial/loop1.rs

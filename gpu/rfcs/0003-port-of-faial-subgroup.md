@@ -55,6 +55,8 @@ and records the guard as an event. For a counted loop that contains events it fi
 on a copy, how far one iteration advances each counter; inside the loop the counters are then
 `at entry + (v - lo) * per_iteration`, which is also the loop invariant it writes.
 
+`if c { a } else { b }` as a value is known when `c`, `a` and `b` are.
+
 A local that a counted loop advances by the same amount in every iteration (`base +=
 block_dim();` once, at the top level of the body) is known inside the loop as `start + (v -
 lo) * step`, and the expansion writes that as a loop invariant. `x & (2^k - 1)` is known as
@@ -110,17 +112,19 @@ A lemma that fails is a potential race. It is reported at the store with both ac
 ## State
 
 Measured on 2026-11-29 by `gpu/tools/conform.py check` against faial-subgroup `3b41f9c1`
-(RFC 0004: its `faial-drf` and its `faial-sync`), on the 60 cases of `gpu/tests/kernels`
-(19 of them written after the reference's own examples):
+(RFC 0004: its `faial-drf` and its `faial-sync`), on the 70 cases of `gpu/tests/kernels`
+(19 written after the reference's own examples, 32 covering items of the paper's benchmark;
+`BENCHMARK.md`):
 
-- **Protocols.** On every case for which both sides produce a protocol (51 cases,
-  131 concrete launches, 6,584 access events) the port's sites give
-  exactly the events of the reference's protocol.
-- **Verdicts.** 52 agree. 4 differ and are classified in `DISAGREEMENTS.md`: two about
+- **Protocols.** On every case for which both sides produce a protocol (56 cases, 138
+  concrete launches, 7,557 access events) the port's sites give exactly the events of the
+  reference's protocol.
+- **Verdicts.** 61 agree. 5 differ and are classified in `DISAGREEMENTS.md`: two about
   stores of the same literal (the reference takes them as harmless; the model, like
-  Condition 1 as the paper states it, does not), two where the reference knows that threads
-  load the same value and the port does not (an index, and the guard of a barrier). 4 are
-  constructs the port rejects by name.
+  Condition 1 as the paper states it, does not); two where the reference knows that threads
+  load the same value and the port does not (an index, and the guard of a barrier); one
+  where the reference accepts the paper's Figure 5 (a reduction in loops whose bounds depend
+  on the lane) and the port rejects it. 4 are constructs the port rejects by name.
 
 The comparison has already paid for itself: on `faial/racy_mutation` the verdicts agreed
 and the events did not; the port had lost a branch condition (a literal assigned in a branch

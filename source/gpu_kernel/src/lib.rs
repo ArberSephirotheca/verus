@@ -358,6 +358,30 @@ mod tests {
     }
 
     #[test]
+    fn a_conditional_value_is_known() {
+        let a = analysed(
+            "kernel fn k(n: u32, y: &Buf) {
+                let i = thread_idx();
+                let j = if i < n { i } else { i + n };
+                y[j] = 1;
+            }",
+        );
+        let store = &a.inferred.protocol.sites[0];
+        assert_eq!(
+            text(&a, store.index.as_ref().unwrap()),
+            "(if ((tid as int) < (n as int)) { (tid as int) } else { ((n as int) + (tid as int)) })"
+        );
+        // and a loop bound that depends on the lane is seen as such (WarpDRF, Figure 5)
+        let r = rejection(
+            "kernel fn k(out: &Buf) {
+                let bound = if thread_idx() < 16 { 2 } else { 4 };
+                for i in 0..bound { out[i] = reduce_sum(1); }
+            }",
+        );
+        assert!(r.contains("its bounds depend on the thread index"), "{}", r);
+    }
+
+    #[test]
     fn a_step_makes_the_iteration_count_the_loop_variable() {
         let a = analysed(
             "kernel fn k(n: u32, a: &Buf) {
