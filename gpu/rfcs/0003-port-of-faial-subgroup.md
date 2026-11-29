@@ -1,7 +1,8 @@
 # RFC 0003: porting faial-subgroup into Verus
 
 Status: draft. The order "inference first, then the check" was agreed on 2026-11-29; the
-technical choices below were made while the maintainer was away and are for review.
+technical choices below were made and implemented while the maintainer was away and are for
+review. A first version of both steps exists; see *State*.
 
 ## Two steps
 
@@ -15,15 +16,13 @@ Checking a kernel has two steps.
 Against the model in `gpu/lib/gpu.rs`, step 1 used to be written by hand (footprints,
 schedules, phase invariants) and step 2 was left to Verus's default automation.
 
-- **Step 1 is ported first.** The expansion of `kernel fn` infers what was written by hand.
-  The model keeps checking it: every access must lie in the inferred footprint, every barrier
-  must be the next event of the inferred schedule. So the ported inference is not trusted.
-- **Step 2 is ported second**, as a proof method and not as a verdict: the expansion writes
-  the proof of the model's race obligation the way Faial builds its query (one case per pair
-  of accesses, flat arithmetic facts). Verus still checks that proof, so this is not trusted
-  either. It is needed because Faial's queries are in a fragment its solver decides without
-  help, while the model's obligation in general form is not: Verus switches non-linear
-  arithmetic off by default, and strides and block offsets are non-linear.
+- **Step 1** is the expansion of `kernel fn` (`source/gpu_kernel/src/infer.rs`). The model
+  keeps checking what it infers: every access must lie in the inferred footprint, every
+  barrier must be the next event of the inferred schedule. So the ported inference is not
+  trusted.
+- **Step 2** is ported as a proof method, not as a verdict (`source/gpu_kernel/src/check.rs`):
+  the expansion writes the proof of the model's race obligations the way Faial builds its
+  queries. Verus checks that proof, so this is not trusted either.
 
 ## What maps to what
 
@@ -32,58 +31,106 @@ schedules, phase invariants) and step 2 was left to Verus's default automation.
 | C and WGSL front ends, pointer model (`inference/`, `imp/`; about 20,000 lines) | source to protocol | Not ported. `kernel fn` is the front end; Rust kernels have no pointer arithmetic or casts between views |
 | Protocol (the MAP kernel) | accesses under conditions and loops, barriers | `infer.rs`: one *site* per access: buffer, index, the conditions on the path, the enclosing loop variables with their ranges |
 | `wellformed.ml` | separates code with barriers from code without; case-splits conditionals around barriers | `infer.rs`: a branch or loop that encloses a barrier or collective must have a uniform guard; it becomes an event of the block or warp schedule |
-| `aligned.ml` | rotates barrier loops so that one iteration is one phase | Not a transformation here. A phase is the number of barriers executed, so a site in a barrier loop has phase `base + iteration * barriers_per_iteration + offset`; the end of one iteration and the start of the next get the same number without rotating anything |
+| `aligned.ml` | rotates barrier loops so that one iteration is one phase | Not a transformation here. A phase is the number of barriers executed, so a site in a barrier loop has phase `at entry + (v - lo) * barriers per iteration + offset`; the end of one iteration and the start of the next get the same number without rotating anything |
 | `phasesplit.ml`, `locsplit.ml`, `flatacc.ml` | one fragment per phase and array, flattened to (condition, access) | Sites are already flat: each carries its phase expression and its buffer |
-| `symbexp.ml`, `solve_drf.ml` | two-thread query per phase and array | Step 2: the generated proofs of `race_free` and `grid_free` |
+| `symbexp.ml`, `solve_drf.ml` | one two-thread query per phase and array; the solver's default strategy | `check.rs`: one lemma per pair of accesses; products are handled by proofs, see below |
+| `delinearize.ml` | rewrites a flattened index into a tuple | `check.rs`: the same idea as a checked proof ("indices are digit strings") |
 | subgroup collection, uniformity, events | warp-level participation and warp phases | The participation pass (structure) plus the inferred warp schedule and warp phases |
 | launch contracts, evidence | assumptions as files | Not needed: the contract is the kernel's `requires`, checked at the launch |
 
 ## The inference in one page
 
-The body is walked once, in order, with a symbolic state:
+The body is walked once, in execution order, with a symbolic state:
 
 - an **environment** mapping each local to a value over the parameters, the launch and the
-  enclosing loop variables, or to *unknown* (a value read from memory, or a variable
-  assigned inside a loop);
-- the **path**: the conditions and loop ranges entered so far;
+  enclosing loop variables, or to *unknown* (a value loaded from memory, a variable assigned
+  inside a loop, anything the walk does not understand);
+- the **path**: the conditions entered so far;
 - the **counters**: block phase, warp phase and the positions in the block and warp
-  schedules, as expressions over the enclosing barrier loops' variables.
+  schedules, as expressions over the variables of the enclosing barrier loops.
 
 At an access it records a site. At a barrier or collective it records a schedule event and
 advances the counters. At a branch or loop that contains events it requires a uniform guard
-and records the guard as an event. For a counted loop that contains events it first measures
-how far one iteration advances each counter; inside the loop the counters are then
-`at entry + (v - lo) * per_iteration`.
+and records the guard as an event. For a counted loop that contains events it first measures,
+on a copy, how far one iteration advances each counter; inside the loop the counters are then
+`at entry + (v - lo) * per_iteration`, which is also the loop invariant it writes.
 
 What is unknown is over-approximated, as in Faial: an unknown index means any cell of the
-buffer; an unknown condition is dropped from the path. An unknown guard around a barrier is
-an error.
+buffer; an unknown condition is dropped from the path. An unknown or thread-dependent guard
+around a barrier is an error at the guard.
 
-## Capabilities
+Integers are mathematical: Verus proves that executable arithmetic does not overflow, so an
+executable expression and the same expression over `int` have the same value. Operations
+that wrap are explicit (`wrapping_add`).
 
-Each capability has cases under `gpu/tests/kernels/<capability>/`. Anything else is rejected
-with an error naming what is missing.
+## The check in one page
 
-| Capability | State |
-|---|---|
-| `block`: one block, no barrier | inference |
-| `grid`: several blocks | inference; proof of the two-block obligation is step 2 |
-| `barrier`: `sync_threads` in straight-line code, uniform branches, counted loops | inference |
-| `warp`: `sync_warp`, collectives | inference |
-| `nested-barrier-loops`: a barrier loop inside a barrier loop whose trip count is not a literal | rejected (non-linear phase numbers; see Open) |
-| `stride`: counted loops with a step, multiplicative steps | rejected for now |
-| `cluster`, `mma` | in the model, not in the syntax |
-| early exit, `while` around a barrier, kernel functions calling kernel functions | rejected |
-| atomics | not modelled |
+For every store `A` and every access `B` to the same buffer there is a lemma
+
+```
+proof fn race_A_B(&self, l, t1, t2, <loop variables of A>, <loop variables of B>)
+    requires <A's conditions for thread t1>, <B's conditions for thread t2>,
+             the two indices are equal, the two phases are concurrent
+    ensures false
+```
+
+and the same between two blocks (`grid_A_B`, without phases, for buffers that are not shared
+arrays). `race_free` and `grid_free` follow from the lemmas of all pairs. Two stores share
+one lemma for both orders of the threads.
+
+When the conditions of a pair multiply or divide two unknowns, Verus's default solver mode
+is not enough: it does not reason about products. Two things are done:
+
+- **Indices as digit strings.** `blockIdx.x * blockDim.x + threadIdx.x`, `row * stride +
+  col`, `lo + k * step` are numbers in a mixed radix whose digits the launch or a loop
+  bounds. The expansion looks for a radix made of values both threads share (`blockDim.x`,
+  `gridDim.x`, parameters), splits both indices by it, shows each remainder is a digit string
+  below the radix, and concludes that quotients and digits are equal, by two small lemmas
+  that are proved once per kernel (`radix__`: quotient and remainder are unique; `digit__`:
+  a digit followed by a digit string is a digit string). The bounds of the digits are taken
+  from what is known without arithmetic: `threadIdx.x < blockDim.x`, `blockIdx.x <
+  gridDim.x`, loop ranges, conditions on the path.
+- **Non-linear arithmetic for the rest.** The final step of such a lemma is given to the
+  solver with non-linear arithmetic on, over the flat facts of the query plus the equalities
+  just derived.
+
+Faial itself leaves products to its solver's default strategy for bounded non-linear integer
+problems, which Verus's single solver context cannot use. On the grid-stride loop the raw
+non-linear query ran out of resources after 47 seconds; with the digit proof the kernel
+verifies in under two.
+
+A lemma that fails is a potential race. It is reported at the store with both accesses named.
+
+## State
+
+Measured on 2026-11-29 by `gpu/tools/conform.py check` against faial-subgroup `3b41f9c1`
+(RFC 0004), on the 37 cases of `gpu/tests/kernels`:
+
+- **Protocols.** On every case for which both sides produce a protocol (29 cases, 1 to 3
+  concrete launches each, 4,368 access events in all) the port's sites give exactly the
+  events of the reference's protocol.
+- **Verdicts.** 31 agree; 3 differ and are classified in `DISAGREEMENTS.md` (one about
+  stores of the same literal, two where the port checks participation at the block barrier
+  and the reference's ordinary route does not); 3 are constructs the port rejects by name.
+
+Capabilities: `gpu/tests/kernels/CAPABILITIES.md`.
 
 ## Open
 
 1. **Integer phases or structural phases.** The model numbers phases by counting barriers.
    Faial identifies a phase by the values of the enclosing barrier loops' variables. With
    integers, a barrier loop nested in a barrier loop of symbolic length gives a product of
-   two variables in the phase number. Either the proofs supply the needed uniqueness lemma,
-   or the model changes to structural phases. The second touches the trusted model.
-2. **Unknown values.** A fact about a value read from memory can only come from the host's
-   contract (for example "the row pointers are increasing"). The syntax has no place for it
-   yet.
-3. **How the port is measured**: RFC 0004.
+   two variables in the phase number and in the schedule positions; the port rejects that
+   shape (`nested-barrier-loops`). Supporting it means either proofs about such products
+   everywhere a phase is used, or structural phases in the model. The second touches the
+   trusted model.
+2. **Unknown values.** A fact about a value loaded from memory can only come from the host's
+   contract (for example "the row pointers are increasing") or from the model's rule that a
+   cell nobody stores to has one value for all threads. The syntax has no place for either
+   yet; today a loaded index is any cell and a loaded guard around a barrier is an error.
+3. **Stores of the same value.** The reference does not count two stores of one literal as a
+   conflict; the model does. See `DISAGREEMENTS.md`, KG2.
+4. **The digit proofs are a heuristic for finding a proof**, like Faial's delinearisation
+   strategies. When they find none and the solver's non-linear mode fails, a race-free kernel
+   is reported as racy. The kernel author can then help with a `proof { }` block, but there
+   is no way yet to supply a hint to a race lemma itself.

@@ -1,6 +1,7 @@
 # RFC 0004: measuring the port against the original
 
-Status: draft, for review.
+Status: draft, implemented (`gpu/tools/conform.py`, `oracle.py`, `events.py`, `gpu/ci/`), for
+review.
 
 ## The idea
 
@@ -11,46 +12,60 @@ reproduced against the real service, "unsupported" always an explicit error.
 
 ## A case
 
-A case is one kernel in the kernel syntax, `gpu/tests/kernels/<capability>/<name>.rs`, with
-a header:
+A case is one kernel in the kernel syntax, `gpu/tests/kernels/<capability>/<name>.rs`, listed
+in `items.txt` with the verdict Verus must give. Next to it the tools keep two files:
 
-```rust
-//@ launch: --block-dim 64 --grid-dim 1
-//@ expect: drf
+| File | What | Written by |
+|---|---|---|
+| `<name>.cu` | **the twin**: the same kernel as CUDA C. Printed statement by statement (`gpu-kernel emit-cuda`); it does not go through the inference. A clause of the launch contract becomes an `__assume` over 64-bit values; a clause about a buffer's length has no C form and becomes a comment | `conform.py record` |
+| `<name>.expect.json` | **the record**: the commit and flags of the reference, its verdict class, and the access events of its protocol on a few concrete launches | `conform.py record` |
+
+Directives in the case file:
+
+```
+//@ oracle: --subgroup-size=32 --block-dim=32      flags for the reference
+//@ events: --block-dim 4 --grid-dim 2 --param n=5 a launch to compare the protocols on
 ```
 
-From it the tools produce:
-
-1. **The CUDA twin**: `gpu-kernel emit-cuda` prints the same kernel as CUDA C. Printing is
-   syntax-directed, statement by statement; it does not go through the inference.
-2. **The reference verdict**: the pinned faial-subgroup on the twin (`drf`, `racy`,
-   `unsupported`).
-3. **The reference protocol**: `faial-drf --export-protocol` on the twin.
-4. **Our verdict**: Verus on the kernel (`verifies`, or `rejected` with the obligation that
-   failed, or `unsupported` with the capability).
-5. **Our protocol**: `gpu-kernel emit-protocol`, the inferred sites and schedules.
+Without `//@ oracle:` the reference runs with `--all-dims --all-levels`: every launch shape
+the twin's `__assume`s allow, threads of one block and blocks of one grid, which is what the
+port proves. The warp cases use the flags of the reference's own tests. Without `//@ events:`
+there are three small launches with every scalar parameter set to one small value.
 
 ## What is compared
 
-**Verdicts.** `drf` must verify. `racy` must be rejected at a race obligation.
-`unsupported` by us is allowed only for a capability the suite lists as not yet supported.
-The header's `expect` is a copy of the reference verdict, written by the tool that ran the
-reference (`gpu/tools/oracle.py --record`), never by hand.
+**Verdicts**, in classes:
 
-**Protocols, by execution.** Both protocols are run on a few small concrete launches
+| Class | Reference | Port |
+|---|---|---|
+| `drf` | proved race free (on the subgroup route: and complete participation) | Verus verifies the kernel |
+| `racy` | a data race was found | a pair of accesses is reported as a data race |
+| `nonuniform` | memory is race free and participation fails | a barrier or collective under a guard that is not uniform |
+| `unsupported` | the tool declined the kernel | the kernel syntax rejects a construct by name |
+| `no-accesses` | the kernel has no memory access: nothing was checked | (not a class of the port) |
+| `other` | (not a class of the reference) | only obligations the reference does not have fail: bounds, the launch contract at a host call, overflow, a zero step |
+| `error` | time-out, vacuous precondition, front-end failure | |
+
+The two agree when the classes are equal, when the port's is `other` (it checks more), or
+when the reference's is `no-accesses`. `unsupported` on the port's side is reported as such
+and allowed for a capability that `CAPABILITIES.md` lists as not there yet. Anything else is
+a disagreement.
+
+**Protocols, by execution.** Both protocols are run on the recorded launches
 (`gpu/tools/events.py`): every thread's accesses are enumerated as events
-`(block, thread, block phase, buffer, index, read|write)`. The two event sets must be equal.
-This compares what the inference concluded with what the original's inference concluded,
-without comparing formulas textually. A case with unknown values is compared on the events
-whose index both sides know.
-
-The comparison of protocols is what makes a step of the port checkable on its own: the
-inference can be validated before any race proof exists.
+`(block, thread, block phase, buffer, index, read|write)`; an index the protocol does not
+know is `?`. The two event sets must be equal. This compares what the port's inference
+concluded with what the original's concluded, without comparing formulas textually, and it
+makes the inference checkable before any race proof exists.
 
 ## Protocol format of the port
 
-`gpu-kernel emit-protocol` writes JSON. Expressions use the node shapes of faial-subgroup's
-`faial-protocol` export (`documentation/protocol-json.md` there), so one evaluator reads both.
+`gpu-kernel emit-protocol` writes JSON, format `verus-gpu-protocol` version 1. Expressions
+use the node shapes of faial-subgroup's `faial-protocol` export
+(`documentation/protocol-json.md` there), with these differences: arithmetic is over
+mathematical integers (no `signed` field, no `convert` node; `div` and `mod` are Euclidean),
+and wrapping operations are `{"kind": "call", "name": "wrapping_add" | "wrapping_sub" |
+"wrapping_mul", "bits": N, "args": [..]}`.
 
 ```json
 { "format": "verus-gpu-protocol", "version": 1,
@@ -68,28 +83,42 @@ inference can be validated before any race proof exists.
     "block_events": SCHED, "warp_events": SCHED } ] }
 ```
 
-`index: null` means any cell. A binder ranges over `lower <= name < upper`. Variables are
-`{ "kind": "var", "var": { "name": N, "var_kind": K } }` with `var_kind` one of
-`kernel-parameter`, `gpu-runtime` (`threadIdx.x`, `blockIdx.x`, `blockDim.x`, `gridDim.x`),
-`loop-variable`. `SCHED` is a list of `{ "kind": "sync" | "warp-sync" | "shfl" | "shfl-xor" |
-"reduce" }`, `{ "kind": "if", "cond": BEXP, "then": SCHED, "else": SCHED }` and
-`{ "kind": "loop", "var": N, "lower": NEXP, "upper": NEXP, "body": SCHED }`.
+`index: null` means any cell. A binder ranges over `lower <= name < upper`; for the
+iteration count of a loop with a step, `upper` is a value the count stays below and the
+guard says which iterations exist. Variables are `{ "kind": "var", "var": { "name": N,
+"var_kind": K } }` with `K` one of `kernel-parameter`, `gpu-runtime` (`threadIdx.x`,
+`blockIdx.x`, `blockDim.x`, `gridDim.x`), `loop-variable`. `SCHED` is a list of events
+(`sync`, `warp-sync`, `shfl`, `shfl-xor`, `reduce`), branches (`if`) and loops (`loop`); it
+is exported for reading and not compared yet.
 
 ## Tiers
 
 | Tier | When | What |
 |---|---|---|
-| fast (`gpu/ci/fast.sh`) | every change | unit tests of `gpu_kernel`; every kernel-syntax case: our verdict against the recorded `expect`, our protocol against the recorded reference events |
-| full (`gpu/ci/full.sh`) | nightly, and before a rebase is accepted | fast tier; re-run the reference and compare with what is recorded; the 121 hand-encoded kernels; the participation tests; the audit reproductions |
-| latest-Verus | nightly | rebase the branch on upstream `main` in a scratch worktree, build, full tier |
+| fast (`gpu/ci/fast.sh`, about 2 minutes) | every change | unit tests of `gpu_kernel`; self-test of the event evaluator; every kernel-syntax case (verdict and blamed obligation); `conform.py check`: twins up to date, verdict classes and protocol events against the **recorded** reference |
+| full (`gpu/ci/full.sh`) | nightly, and before a rebase is accepted | fast tier; `conform.py verify-record`: the reference is run again and compared with the record; the 121 hand-encoded kernels; the participation tests; the audit reproductions |
+| latest-Verus | nightly | rebase the branch on upstream `main` in a scratch worktree, build, full tier. Not scripted yet |
 
-The fast tier does not need OCaml: reference verdicts and events are recorded in the tree
-(`*.expect.json` next to each case) with the commit of the reference that produced them.
+The fast tier needs no OCaml: what the reference said is in the tree, with the commit that
+said it. Nothing is hosted: the tiers are scripts, to be wired to whatever runs them.
 
 ## Disagreements
 
-When the port and the reference disagree, the case stays as it is and an entry goes into
-`gpu/tests/kernels/DISAGREEMENTS.md`: the case, both results, and a classification: bug in
-the port, bug in the reference, or intended difference (with the reason, for example Rust's
-checked arithmetic against C's wrap-around). Only the maintainer closes an entry as
-"intended".
+When the port and the reference disagree, the case stays as it is and a row goes into
+`gpu/tests/kernels/DISAGREEMENTS.md`: the case, both results, and a proposed classification:
+bug in the port, bug or limitation of the reference, or intended difference with its reason.
+`conform.py check` reports a listed disagreement as `LISTED` and fails on an unlisted one.
+Only the maintainer closes a row as intended.
+
+## Limits of this measurement
+
+- The cases were written for the port, in its syntax, and printed as CUDA; none of the
+  reference's own 439 examples has been brought over. Agreement on 37 cases says the port
+  and the reference agree where the port's author thought to look.
+- The twin is the port's own printing of the kernel. A mistake in the printer that changes
+  the kernel's meaning would make the comparison meaningless for that case; the twins are
+  short and are kept in the tree to be read.
+- The events are compared on small launches only, and only block phases; warp phases and
+  the schedules are not compared.
+- The reference's ordinary route does not check participation at the block barrier, so on
+  that question there is nothing to measure against.
