@@ -694,12 +694,19 @@ impl<'k> Walker<'k> {
 
     // ---- statements -------------------------------------------------------------------
 
-    fn block(&mut self, b: &mut Block) {
+    /// Walk a block. Its value, if it ends in an expression whose value is known.
+    fn block(&mut self, b: &mut Block) -> Option<Val> {
         self.env.push(HashMap::new());
-        for stmt in b.stmts.iter_mut() {
-            self.stmt(stmt);
+        let mut value = None;
+        let n = b.stmts.len();
+        for (i, stmt) in b.stmts.iter_mut().enumerate() {
+            match stmt {
+                Stmt::Expr(e, None) if i + 1 == n => value = self.expr(e),
+                other => self.stmt(other),
+            }
         }
         self.env.pop();
+        value
     }
 
     fn stmt(&mut self, stmt: &mut Stmt) {
@@ -970,16 +977,12 @@ impl<'k> Walker<'k> {
                 }
                 Some(Val { sym: Sym::Wrap(op, ty, Box::new(a.sym), Box::new(b.sym)), ty })
             }
-            Expr::If(_) => {
-                self.if_expr(e);
-                None
-            }
+            Expr::If(_) => self.if_expr(e),
             Expr::Block(b) => {
                 if let Some(l) = &b.label {
                     self.unsupported(l.span(), "early-exit", "a labelled block");
                 }
-                self.block(&mut b.block);
-                None
+                self.block(&mut b.block)
             }
             Expr::ForLoop(_) => {
                 self.for_loop(e);
@@ -1296,21 +1299,20 @@ impl<'k> Walker<'k> {
             .collect()
     }
 
-    fn else_branch(&mut self, e: &mut Expr) {
+    fn else_branch(&mut self, e: &mut Expr) -> Option<Val> {
         match e {
             Expr::Block(b) => self.block(&mut b.block),
             Expr::If(_) => self.if_expr(e),
-            other => {
-                self.expr(other);
-            }
+            other => self.expr(other),
         }
     }
 
-    fn if_expr(&mut self, e: &mut Expr) {
-        let Expr::If(i) = e else { return };
+    /// A branch. Its value, if it has one the inference knows: `if c { a } else { b }`.
+    fn if_expr(&mut self, e: &mut Expr) -> Option<Val> {
+        let Expr::If(i) = e else { return None };
         if let Expr::Let(l) = &*i.cond {
             self.unsupported(l.span(), "match", "`if let`");
-            return;
+            return None;
         }
         let cond_span = i.cond.span();
         let cond = self.expr(&mut i.cond).filter(|v| v.ty == Ty::Bool).map(|v| v.sym);
@@ -1326,7 +1328,7 @@ impl<'k> Walker<'k> {
             if let Some(c) = &cond {
                 self.path.push(c.clone());
             }
-            self.block(&mut i.then_branch);
+            let v_then = self.block(&mut i.then_branch);
             if cond.is_some() {
                 self.path.pop();
             }
@@ -1334,15 +1336,23 @@ impl<'k> Walker<'k> {
             if let Some(c) = &cond {
                 self.path.push(not(c.clone()));
             }
-            if let Some((_, els)) = &mut i.else_branch {
-                self.else_branch(els);
-            }
+            let v_else = match &mut i.else_branch {
+                Some((_, els)) => self.else_branch(els),
+                None => None,
+            };
             if cond.is_some() {
                 self.path.pop();
             }
             let env_else = std::mem::take(&mut self.env);
             self.env = Self::merge_env(env_then, env_else, cond.as_ref());
-            return;
+            // the value of the whole: the one or the other
+            return match (cond, v_then, v_else) {
+                (Some(c), Some(a), Some(b)) => {
+                    let ty = Ty::unify(a.ty, b.ty)?;
+                    Some(Val { sym: ite(c, a.sym, b.sym), ty })
+                }
+                _ => None,
+            };
         }
 
         // The branch encloses a barrier or a collective: its guard must be uniform.
@@ -1356,7 +1366,7 @@ impl<'k> Walker<'k> {
                     group
                 ),
             );
-            return;
+            return None;
         };
         if !uniform(&c, level) {
             self.err(
@@ -1366,7 +1376,7 @@ impl<'k> Walker<'k> {
                     group
                 ),
             );
-            return;
+            return None;
         }
         if self.in_while > 0 {
             self.unsupported(
@@ -1374,7 +1384,7 @@ impl<'k> Walker<'k> {
                 "while-barrier",
                 "a barrier or warp collective inside a `while` loop; use `for v in lo..hi`",
             );
-            return;
+            return None;
         }
         let th = Ident::new(TH, cond_span);
         let declare = Ident::new(
@@ -1434,6 +1444,7 @@ impl<'k> Walker<'k> {
             wpc: join(c_then.wpc, c_else.wpc),
         };
         self.env = Self::merge_env(env_then, env_else, Some(&c));
+        None
     }
 
     /// Number of iterations of `lo..hi`, and whether the bound must be clamped at run time

@@ -28,6 +28,8 @@ race proof: they are inferred by a port of faial-subgroup and then checked by Ve
 | `AGENTS.md` | how to work on this tree: rules, commands, how to add a case |
 | `tests/kernels/CAPABILITIES.md` | what the kernel syntax supports today |
 | `tests/kernels/DISAGREEMENTS.md` | where the port and the original faial-subgroup differ |
+| `tests/kernels/BENCHMARK.md` | the paper's benchmark, item by item, in the kernel syntax |
+| `examples/engine_slice.rs` | host code and two kernels, verified in one run |
 
 Try it:
 

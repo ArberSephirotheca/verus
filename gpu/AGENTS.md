@@ -89,7 +89,7 @@ python3 gpu/tools/conform.py check  [ID ...]
 | `gpu/lib/gpu.rs` | the trusted model |
 | `source/gpu_kernel/` | kernel syntax: expansion and inference (untrusted) |
 | `gpu/tests/model/` | kernels written by hand against the model (regression for the model and the pass) |
-| `gpu/tests/kernels/` | kernels in the kernel syntax, by capability, each with its CUDA twin and the reference's record; `CAPABILITIES.md`, `DISAGREEMENTS.md` |
+| `gpu/tests/kernels/` | kernels in the kernel syntax, by capability, each with its CUDA twin and the reference's record; `CAPABILITIES.md`, `DISAGREEMENTS.md`, `BENCHMARK.md` |
 | `gpu/tools/` | `harness.py`, `check.py` (Verus on one case), `oracle.py` (the reference on a twin), `events.py` (protocols executed on a launch), `conform.py` (the comparison), `tamper.py` (wrong expansions must be rejected) |
 | `gpu/examples/` | host code and kernels together |
 | `gpu/ci/` | the tiers |
