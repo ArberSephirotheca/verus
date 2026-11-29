@@ -1,0 +1,113 @@
+# Verus for GPU: design
+
+Status: living document. It describes the boundaries and the rules that must keep holding.
+Decisions and their reasons are in `rfcs/`; how to work on this tree is in `AGENTS.md`.
+
+## What this is
+
+An extension of Verus in which GPU kernels and the host code that launches them are written
+in one language and verified in one run. A kernel is written per thread, as in CUDA:
+
+```rust
+verus! {
+
+kernel fn saxpy(n: u32, a: u32, x: &Buf, y: &Buf)
+    requires
+        n <= x.len(),
+        n <= y.len(),
+        grid_dim() * block_dim() <= u32::MAX,
+{
+    let i = block_idx() * block_dim() + thread_idx();
+    if i < n {
+        y[i] = a.wrapping_mul(x[i]).wrapping_add(y[i]);
+    }
+}
+
+fn host(dev: &mut Device, x: &Buf, y: &Buf)
+    requires /* x and y belong to dev, are distinct, and hold 1000 cells */
+{
+    saxpy::launch(dev, 4, 256, 1000, 3, x, y);   // the kernel's `requires` is checked here
+}
+
+} // verus!
+```
+
+What is proved about a kernel is the WarpDRF contract: no data race under the phase rule
+(Condition 1) and complete participation in every barrier and warp collective (Condition 2),
+plus memory safety of every access. By the WarpDRF theorem the kernel then behaves like its
+sequential reference execution. What is proved about the host is whatever its own
+specifications say, including the precondition of every launch.
+
+## The pieces
+
+| Piece | Where | Trusted |
+|---|---|---|
+| Verus | `source/` (upstream) | yes |
+| Participation pass (Condition 2) and the kernel profile | `source/vir/src/warp_participation.rs` and the attribute plumbing | yes |
+| GPU model: launches, phases, footprints, schedules, launch rules | `gpu/lib/gpu.rs` | yes |
+| Kernel syntax: `kernel fn`, expanded by `verus!` | `source/gpu_kernel` (called from `source/builtin_macros`) | no |
+| Inference ported from faial-subgroup (inside the expansion) | `source/gpu_kernel` | no |
+| Kernels and host code | user crates, `gpu/tests` | no |
+| The original faial-subgroup | outside this tree, pinned commit | reference only |
+
+## How a kernel is checked
+
+```
+kernel fn  --verus! (gpu_kernel::expand)-->  struct K + impl Protocol for K + impl Kernel for K
+                                             + K::launch                      (ordinary Verus items)
+           --Verus-->  participation pass   (Condition 2, structural part)
+                       verification         (bounds, conformance of every access to the inferred
+                                             footprint, schedules, race freedom, launch contracts)
+```
+
+The expansion contains everything that used to be written by hand against the model: the
+footprint of every access with the phases it happens in, the block and warp schedules, the
+loop invariants that tie the thread's phase to the loop counters, and the proofs of the race
+obligations. It is derived from the kernel body by the inference ported from faial-subgroup
+(`rfcs/0003`).
+
+## Rules that must keep holding
+
+1. **Nothing generated is trusted.** An expansion uses only what a kernel author could have
+   written by hand under the kernel profile (`--no-cheating --no-external-by-default`, kernel
+   module `#[verus::untrusted]`, `#[forbid(unsafe_code)]`). A wrong inference can make a
+   correct kernel fail to verify. It cannot make a racy kernel verify: a footprint that is too
+   small fails at the access, one that is too large fails the race obligation, a wrong
+   schedule or phase fails at the barrier.
+2. **Unsupported means rejected.** A construct the expansion does not handle is an error that
+   names the missing capability. It is never dropped, and the program is never changed to
+   make it fit. Making a footprint larger than necessary is allowed; that is precision, not
+   meaning.
+3. **The original is the reference.** Expected results of conformance cases come from running
+   the pinned faial-subgroup, never from what someone thinks it would say. A disagreement is
+   classified (our bug, its bug, intended difference with a reason) and recorded; a case is
+   never edited to make a disagreement disappear.
+4. **One run for host and device.** A launch is an ordinary call. Its precondition is the
+   kernel's `requires`; no contract is written twice.
+5. **Stay on the latest Verus.** This branch is rebased on upstream `main`. Changes to
+   upstream files are kept small and listed below, so a rebase is cheap.
+
+## Changes to upstream files
+
+- Participation pass: `source/vir/src/{ast,ast_to_sst_crate,ast_to_sst_func,context,lib,well_formed}.rs`,
+  `source/rust_verify/src/{attributes,automatic_derive,external,rust_to_vir,rust_to_vir_func}.rs`.
+- Kernel syntax: `source/builtin_macros/src/syntax.rs` (one call before the items of a
+  `verus!` block are rewritten), `source/builtin_macros/Cargo.toml`, `source/Cargo.toml`.
+- The parser (`dependencies/syn`) is unchanged: `kernel fn` is recognised on the token stream.
+
+## What a kernel can use today
+
+See `rfcs/0002` for the syntax and `gpu/tests/kernels/CAPABILITIES.md` for the list that the
+conformance suite enforces. In short: one-dimensional launches; `u32` buffers; `if`, counted
+`for` loops and barrier-free `while` loops; `sync_threads`, `sync_warp` and the warp
+collectives under uniform control.
+
+## Not there yet
+
+- A backend: verified kernels are not yet compiled to PTX by this tree (experiments exist).
+- A launch postcondition: the host learns nothing about what a kernel wrote.
+- Typed buffers, floats as data with meaning, two- and three-dimensional launches.
+- Kernel functions calling kernel functions; early exits; `while` loops around barriers.
+- Clusters and tensor cores in the kernel syntax (the model has them).
+- Atomics (waiting for a theory).
+- A mechanised proof of the model against the WarpDRF semantics.
