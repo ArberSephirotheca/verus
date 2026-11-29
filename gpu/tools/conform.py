@@ -190,7 +190,7 @@ def reference_class(verdict):
 def sync_verdict(cu, flags):
     """faial-sync on the twin: "attended" (every thread reaches every block barrier),
     "divergent", or "error: ..."."""
-    root = os.environ.get("FAIAL_SUBGROUP", oracle.DEFAULT_ROOT)
+    root = oracle.reference_root()
     exe = os.path.join(root, "_build", "default", "barrier_div", "bin", "check.exe")
     env, problem = oracle.environment()
     if problem or not os.path.isfile(exe):

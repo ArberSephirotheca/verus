@@ -22,7 +22,8 @@ How the tool is run. One run:
     _build/default/drf/bin/main.exe --json FAIAL_FLAGS [--export-protocol OUT.json] KERNEL.cu
 in the environment of ~/.local/share/faial-toolchain/env.sh (if that file exists), with cu-to-json on
 PATH (~/.local/bin is added if cu-to-json is found nowhere else). The checkout is --faial, else
-$FAIAL_SUBGROUP, else `faial-subgroup` next to this repository. OUT.json is removed first, so a file
+$FAIAL_SUBGROUP, else the line FAIAL_SUBGROUP=DIR of gpu/local.env (a file of this machine, not
+tracked), else `faial-subgroup` next to this repository. OUT.json is removed first, so a file
 that is there afterwards is from this run. --timeout is a wall-clock limit of this script (default
 600 s); the tool's own solver timeout is its flag -t MILLISECONDS.
 
@@ -63,8 +64,9 @@ import signal
 import subprocess
 import sys
 
-DEFAULT_ROOT = os.path.normpath(
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "faial-subgroup"))
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_ROOT = os.path.normpath(os.path.join(HERE, "..", "..", "..", "faial-subgroup"))
+LOCAL_ENV = os.path.join(os.path.dirname(HERE), "local.env")
 ENV_SH = os.path.expanduser("~/.local/share/faial-toolchain/env.sh")
 LOCAL_BIN = os.path.expanduser("~/.local/bin")
 DEFAULT_TIMEOUT = 600
@@ -186,9 +188,31 @@ def binary_identity(exe, env, root):
     return identity
 
 
+def local_setting(key):
+    """A setting of this machine: the environment variable, else the line KEY=VALUE of
+    gpu/local.env, else None."""
+    value = os.environ.get(key)
+    if value:
+        return value
+    try:
+        with open(LOCAL_ENV) as f:
+            for line in f:
+                name, eq, value = line.strip().partition("=")
+                if eq and name.strip() == key and value.strip():
+                    return value.strip()
+    except OSError:
+        pass
+    return None
+
+
+def reference_root(explicit=None):
+    """The faial-subgroup checkout that is the reference."""
+    return explicit or local_setting("FAIAL_SUBGROUP") or DEFAULT_ROOT
+
+
 def run(kernel, flags, export=None, timeout=DEFAULT_TIMEOUT, root=None):
     """Run faial-drf on `kernel` -> (the object to print, whether the tool ran)."""
-    root = root or os.environ.get("FAIAL_SUBGROUP") or DEFAULT_ROOT
+    root = reference_root(root)
     exe = os.path.join(root, "_build", "default", "drf", "bin", "main.exe")
     result = {"verdict": "error", "exit": None, "commit": git(root, "rev-parse", "HEAD"),
               "flags": list(flags), "detail": "", "kernels": [],
@@ -264,7 +288,7 @@ def main(argv=None):
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, metavar="SECONDS",
                         help="wall-clock limit for the tool (default %(default)s)")
     parser.add_argument("--faial", metavar="DIR", help="the faial-subgroup checkout (default: "
-                        "$FAIAL_SUBGROUP, else " + DEFAULT_ROOT + ")")
+                        "$FAIAL_SUBGROUP, else FAIAL_SUBGROUP in gpu/local.env, else " + DEFAULT_ROOT + ")")
     parser.add_argument("--self-test", action="store_true", help="check the classification rules and exit")
     args = parser.parse_args(argv)
     if args.self_test:

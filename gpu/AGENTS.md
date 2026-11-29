@@ -70,6 +70,11 @@ python3 gpu/tools/conform.py record [ID ...]     # needs faial-subgroup and its 
 python3 gpu/tools/conform.py check  [ID ...]
 ```
 
+Where the reference is: a checkout of faial-subgroup at the commit the records name, built
+(`dune build`). The tools look in `$FAIAL_SUBGROUP`, then in the line `FAIAL_SUBGROUP=DIR` of
+`gpu/local.env`, then in `faial-subgroup` next to this repository. `gpu/local.env` and
+`gpu/notes/` (working notes) belong to one machine and are not tracked.
+
 ## Adding a case
 
 1. Write the kernel under `gpu/tests/kernels/<capability>/`, add it to `items.txt`.
