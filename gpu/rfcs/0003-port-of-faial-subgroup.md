@@ -119,7 +119,8 @@ Measured on 2026-11-29 by `gpu/tools/conform.py check` against faial-subgroup `3
 - **Protocols.** On every case for which both sides produce a protocol (56 cases, 138
   concrete launches, 7,557 access events) the port's sites give exactly the events of the
   reference's protocol.
-- **Verdicts.** 61 agree. 5 differ and are classified in `DISAGREEMENTS.md`: two about
+- **Verdicts.** 61 agree. 5 differ and are classified in `DISAGREEMENTS.md` (the
+  classification was confirmed by the maintainer on 2026-11-29): two about
   stores of the same literal (the reference takes them as harmless; the model, like
   Condition 1 as the paper states it, does not); two where the reference knows that threads
   load the same value and the port does not (an index, and the guard of a barrier); one
@@ -148,8 +149,11 @@ Capabilities: `gpu/tests/kernels/CAPABILITIES.md`.
    contract (for example "the row pointers are increasing") or from the model's rule that a
    cell nobody stores to has one value for all threads. The syntax has no place for either
    yet; today a loaded index is any cell and a loaded guard around a barrier is an error.
+   Decided on 2026-11-29: the model is to relate the values that threads of different warps
+   and blocks load from one cell, and the syntax is to use it. Not done yet.
 3. **Stores of the same value.** The reference does not count two stores of one literal as a
-   conflict; the model does. See `DISAGREEMENTS.md`, KG2.
+   conflict; the model does. Decided on 2026-11-29: the model keeps Condition 1 as the paper
+   states it, and the difference is intended (`DISAGREEMENTS.md`, KG2 and KF2).
 4. **The digit proofs are a heuristic for finding a proof**, like Faial's delinearisation
    strategies. When they find none and the solver's non-linear mode fails, a race-free kernel
    is reported as racy. The kernel author can then help with a `proof { }` block, but there
