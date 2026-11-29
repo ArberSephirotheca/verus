@@ -1,0 +1,132 @@
+{
+ "case": "stride/grid_stride.rs",
+ "reference": {
+  "commit": "3b41f9c13b88cb878ef7d1a1b76820eb87797494",
+  "flags": [
+   "--all-dims",
+   "--all-levels"
+  ],
+  "class": "drf",
+  "kernels": [
+   {
+    "name": "fill",
+    "status": "drf"
+   }
+  ]
+ },
+ "launches": [
+  {
+   "launch": {
+    "block_dim": 4,
+    "grid_dim": 2,
+    "params": {
+     "n": 5
+    }
+   },
+   "events": [
+    [
+     0,
+     0,
+     0,
+     "a",
+     0,
+     "write"
+    ],
+    [
+     0,
+     1,
+     0,
+     "a",
+     1,
+     "write"
+    ],
+    [
+     0,
+     2,
+     0,
+     "a",
+     2,
+     "write"
+    ],
+    [
+     0,
+     3,
+     0,
+     "a",
+     3,
+     "write"
+    ],
+    [
+     1,
+     0,
+     0,
+     "a",
+     4,
+     "write"
+    ]
+   ]
+  },
+  {
+   "launch": {
+    "block_dim": 3,
+    "grid_dim": 1,
+    "params": {
+     "n": 2
+    }
+   },
+   "events": [
+    [
+     0,
+     0,
+     0,
+     "a",
+     0,
+     "write"
+    ],
+    [
+     0,
+     1,
+     0,
+     "a",
+     1,
+     "write"
+    ]
+   ]
+  },
+  {
+   "launch": {
+    "block_dim": 34,
+    "grid_dim": 1,
+    "params": {
+     "n": 3
+    }
+   },
+   "events": [
+    [
+     0,
+     0,
+     0,
+     "a",
+     0,
+     "write"
+    ],
+    [
+     0,
+     1,
+     0,
+     "a",
+     1,
+     "write"
+    ],
+    [
+     0,
+     2,
+     0,
+     "a",
+     2,
+     "write"
+    ]
+   ]
+  }
+ ]
+}

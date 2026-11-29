@@ -1,0 +1,27 @@
+{
+ "case": "warp/tid_guarded_syncwarp.rs",
+ "reference": {
+  "commit": "3b41f9c13b88cb878ef7d1a1b76820eb87797494",
+  "flags": [
+   "--subgroup-size=32",
+   "--block-dim=32"
+  ],
+  "class": "nonuniform",
+  "kernels": [
+   {
+    "name": "guarded_syncwarp",
+    "status": "not_drf (mem_drf: drf, subgroup_uniformity: undefined_behavior): incomplete participation, not a data race"
+   }
+  ]
+ },
+ "launches": [
+  {
+   "launch": {
+    "block_dim": 32,
+    "grid_dim": 1,
+    "params": {}
+   },
+   "events": []
+  }
+ ]
+}

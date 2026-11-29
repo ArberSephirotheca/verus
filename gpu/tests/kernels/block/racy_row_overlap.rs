@@ -20,7 +20,7 @@ kernel fn fill_rows(stride: u32, m: &Buf)
                     thread_idx() < block_dim(),
             ;
         }
-        m[thread_idx() * stride + j] = j; //~ ERROR[msg:data race: the store at line 23 and the store at line 23 can touch the same cell of `m`]
+        m[thread_idx() * stride + j] = j; //~ ERROR[msg:can touch the same cell of `m` from two threads in the same phase]
     }
 }
 

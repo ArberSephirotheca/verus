@@ -9,7 +9,7 @@ kernel fn fill(y: &Buf)
     requires
         block_dim() <= y.len(),
 {
-    y[thread_idx()] = 1; //~ ERROR[msg:data race between blocks: the store at line 12 and the store at line 12 can touch the same cell of `y`]
+    y[thread_idx()] = 1; //~ ERROR[msg:can touch the same cell of `y` from two blocks]
 }
 
 } // verus!

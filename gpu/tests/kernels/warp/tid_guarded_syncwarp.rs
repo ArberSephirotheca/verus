@@ -1,5 +1,6 @@
 // CUDA: a warp barrier that only some lanes reach.
 //   __global__ void guarded_syncwarp() { if (threadIdx.x < 16) { __syncwarp(); } }
+//@ oracle: --subgroup-size=32 --block-dim=32
 use crate::gpu::*;
 use vstd::prelude::*;
 

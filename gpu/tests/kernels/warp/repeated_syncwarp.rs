@@ -7,6 +7,7 @@
 //     }
 //     output[threadIdx.x] = value;
 //   }
+//@ oracle: --subgroup-size=32 --block-dim=32
 use crate::gpu::*;
 use vstd::prelude::*;
 

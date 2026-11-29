@@ -3,6 +3,7 @@
 //   int head = __shfl_sync(0xffffffff, threadIdx.x, 0);
 //   __syncwarp();
 //   if (threadIdx.x < 16) ids[threadIdx.x] = shared[threadIdx.x] + head;
+//@ oracle: --subgroup-size=32 --block-dim=32
 use crate::gpu::*;
 use vstd::prelude::*;
 

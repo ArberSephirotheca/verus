@@ -20,7 +20,7 @@ kernel fn cav21(n: u32, a: u32, x: &Buf, y: &Buf)
 {
     for r in 0..n {
         for i in 0..n {
-            y[thread_idx()] = a.wrapping_mul(x[thread_idx()]); //~ ERROR[msg:data race: the store at line 23 and the load at line 27 can touch the same cell of `y`]
+            y[thread_idx()] = a.wrapping_mul(x[thread_idx()]); //~ ERROR[msg:can touch the same cell of `y` from two threads in the same phase]
         }
         sync_threads();
         for j in 0..n {
