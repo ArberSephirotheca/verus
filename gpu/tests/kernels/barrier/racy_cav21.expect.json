@@ -12,7 +12,8 @@
     "name": "cav21",
     "status": "racy"
    }
-  ]
+  ],
+  "barrier_divergence": "attended"
  },
  "launches": [
   {

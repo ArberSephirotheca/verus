@@ -45,13 +45,16 @@ These are the commands the checks in `gpu/ci/` run.
 # build (after any change under source/: the kernel syntax is part of `verus!`)
 cd source && source ../tools/activate && vargo build --release
 
-# fast tier (about 2 minutes, no OCaml): unit tests of the expansion, every kernel-syntax
-# case, conformance against the recorded reference
+# fast tier (about 4 minutes, no OCaml): unit tests of the expansion, every kernel-syntax
+# case, conformance against the recorded reference, the tampering check, the example
 gpu/ci/fast.sh
 
 # full tier: fast tier + the reference run again + the 121 hand-encoded kernels
 #            + the participation tests and audit reproductions
 gpu/ci/full.sh
+
+# is the branch still fine on today's upstream Verus? (scratch worktree; the branch is not touched)
+gpu/ci/latest-verus.sh
 
 # one case (ID, expected verdict, file), in the kernel syntax or hand-encoded
 python3 gpu/tools/check.py KS1 verifies gpu/tests/kernels/barrier/cav21.rs
@@ -87,7 +90,8 @@ python3 gpu/tools/conform.py check  [ID ...]
 | `source/gpu_kernel/` | kernel syntax: expansion and inference (untrusted) |
 | `gpu/tests/model/` | kernels written by hand against the model (regression for the model and the pass) |
 | `gpu/tests/kernels/` | kernels in the kernel syntax, by capability, each with its CUDA twin and the reference's record; `CAPABILITIES.md`, `DISAGREEMENTS.md` |
-| `gpu/tools/` | `harness.py`, `check.py` (Verus on one case), `oracle.py` (the reference on a twin), `events.py` (protocols executed on a launch), `conform.py` (the comparison) |
+| `gpu/tools/` | `harness.py`, `check.py` (Verus on one case), `oracle.py` (the reference on a twin), `events.py` (protocols executed on a launch), `conform.py` (the comparison), `tamper.py` (wrong expansions must be rejected) |
+| `gpu/examples/` | host code and kernels together |
 | `gpu/ci/` | the tiers |
 
 ## Hand-over

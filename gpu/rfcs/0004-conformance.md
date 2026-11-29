@@ -34,13 +34,15 @@ there are three small launches with every scalar parameter set to one small valu
 
 ## What is compared
 
-**Verdicts**, in classes:
+**Verdicts**, in classes. The reference is two tools of faial-subgroup run on the same twin:
+`faial-drf` (memory; with `--subgroup-size` also participation in warp collectives) and
+`faial-sync` (barrier divergence: does every thread of a block reach every block barrier).
 
 | Class | Reference | Port |
 |---|---|---|
-| `drf` | proved race free (on the subgroup route: and complete participation) | Verus verifies the kernel |
-| `racy` | a data race was found | a pair of accesses is reported as a data race |
-| `nonuniform` | memory is race free and participation fails | a barrier or collective under a guard that is not uniform |
+| `drf` | `faial-drf` proved race freedom (on the subgroup route: and complete participation) and `faial-sync` found no divergence | Verus verifies the kernel |
+| `racy` | `faial-drf` found a data race | a pair of accesses is reported as a data race |
+| `nonuniform` | memory is race free and participation fails: in the subgroup report, or `faial-sync` found a divergence | a barrier or collective under a guard that is not uniform |
 | `unsupported` | the tool declined the kernel | the kernel syntax rejects a construct by name |
 | `no-accesses` | the kernel has no memory access: nothing was checked | (not a class of the port) |
 | `other` | (not a class of the reference) | only obligations the reference does not have fail: bounds, the launch contract at a host call, overflow, a zero step |
@@ -112,13 +114,14 @@ Only the maintainer closes a row as intended.
 
 ## Limits of this measurement
 
-- The cases were written for the port, in its syntax, and printed as CUDA; none of the
-  reference's own 439 examples has been brought over. Agreement on 37 cases says the port
-  and the reference agree where the port's author thought to look.
+- Of the 60 cases, 19 were written after the reference's own examples (`faial/`), the rest
+  for the port. The reference has 439 example files; most of them exercise its C front end
+  (pointers, records, templates, casts), which has no counterpart here. Agreement on these
+  cases says the port and the reference agree where someone thought to look.
 - The twin is the port's own printing of the kernel. A mistake in the printer that changes
   the kernel's meaning would make the comparison meaningless for that case; the twins are
   short and are kept in the tree to be read.
 - The events are compared on small launches only, and only block phases; warp phases and
   the schedules are not compared.
-- The reference's ordinary route does not check participation at the block barrier, so on
-  that question there is nothing to measure against.
+- Participation is compared as a verdict only (`faial-sync` says "divergent" or not); the
+  inferred schedules are not compared with anything of the reference.

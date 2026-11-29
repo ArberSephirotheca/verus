@@ -11,7 +11,8 @@
     "name": "k",
     "status": "drf"
    }
-  ]
+  ],
+  "barrier_divergence": "attended"
  },
  "launches": [
   {

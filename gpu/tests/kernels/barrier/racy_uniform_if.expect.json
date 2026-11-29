@@ -12,7 +12,8 @@
     "name": "relax",
     "status": "racy"
    }
-  ]
+  ],
+  "barrier_divergence": "attended"
  },
  "launches": [
   {

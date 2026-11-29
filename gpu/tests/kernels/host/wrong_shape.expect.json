@@ -12,7 +12,8 @@
     "name": "per_block",
     "status": "drf"
    }
-  ]
+  ],
+  "barrier_divergence": "attended"
  },
  "launches": [
   {

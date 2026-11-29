@@ -12,7 +12,8 @@
     "name": "fill",
     "status": "drf"
    }
-  ]
+  ],
+  "barrier_divergence": "attended"
  },
  "launches": [
   {

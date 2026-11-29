@@ -28,11 +28,16 @@ Directives in a case file (comments anywhere in FILE.rs):
                            lines give several launches (default: three small launches with every
                            scalar parameter set to the same small value)
 
+The reference is two tools of faial-subgroup, run on the same twin: faial-drf (memory; with
+--subgroup-size also participation in warp collectives; through oracle.py) and faial-sync
+(barrier divergence: does every thread of a block reach every block barrier).
+
 Verdict classes.
-  reference   drf          the tool proved data-race freedom (and, on its subgroup route,
-                           complete participation)
-              racy         it found a data race
-              nonuniform   memory is race free and participation fails
+  reference   drf          faial-drf proved data-race freedom (and, on its subgroup route,
+                           complete participation), and faial-sync found no divergence
+              racy         faial-drf found a data race
+              nonuniform   memory is race free and participation fails: in faial-drf's
+                           subgroup report, or because faial-sync found a divergence
               no-accesses  the kernel has no memory access; the tool has nothing to check
               unsupported  the tool declined the kernel
               error        anything else (time-out, vacuous precondition, front-end failure)
@@ -61,6 +66,7 @@ sys.path.insert(0, HERE)
 import check  # noqa: E402
 import events  # noqa: E402
 import harness  # noqa: E402
+import oracle  # noqa: E402
 
 REPO = harness.REPO
 KERNELS = os.path.join(REPO, "gpu", "tests", "kernels")
@@ -181,6 +187,32 @@ def reference_class(verdict):
     return "error"
 
 
+def sync_verdict(cu, flags):
+    """faial-sync on the twin: "attended" (every thread reaches every block barrier),
+    "divergent", or "error: ..."."""
+    root = os.environ.get("FAIAL_SUBGROUP", oracle.DEFAULT_ROOT)
+    exe = os.path.join(root, "_build", "default", "barrier_div", "bin", "check.exe")
+    env, problem = oracle.environment()
+    if problem or not os.path.isfile(exe):
+        return "error: " + (problem or "no faial-sync binary at " + exe)
+    # the launch shape of the memory run, as far as this tool has the flag
+    shape = [f for f in flags if f == "--all-dims" or f.startswith("--block-dim") or f.startswith("--grid-dim")]
+    try:
+        p = run([exe] + shape + [cu], env=env, timeout=600)
+    except subprocess.TimeoutExpired:
+        return "error: time limit"
+    return {0: "attended", 1: "divergent"}.get(p.returncode, "error: exit %d" % p.returncode)
+
+
+def with_sync(memory, sync):
+    """The reference's class from its two tools."""
+    if memory in ("drf", "no-accesses") and sync == "divergent":
+        return "nonuniform"
+    if memory == "drf" and sync != "attended":
+        return "error"
+    return memory
+
+
 def port_class(case):
     """What the port (Verus with the kernel syntax) says about the case."""
     src = check.Sources(case)
@@ -256,11 +288,13 @@ def record(case_items, dry=False):
         port_doc, _ = port_protocol(case)
         if not launches:
             launches = default_launches(port_doc, faial_doc, flags)
+        sync = sync_verdict(base + ".cu", flags)
         out["reference"] = {
             "commit": verdict.get("commit"),
             "flags": flags,
-            "class": reference_class(verdict),
+            "class": with_sync(reference_class(verdict), sync),
             "kernels": [{"name": k.get("name"), "status": k.get("status")} for k in verdict.get("kernels", [])],
+            "barrier_divergence": sync,
         }
         out["launches"] = []
         for launch in launches:

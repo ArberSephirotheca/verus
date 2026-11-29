@@ -12,7 +12,8 @@
     "name": "saxpy",
     "status": "drf"
    }
-  ]
+  ],
+  "barrier_divergence": "attended"
  },
  "launches": [
   {

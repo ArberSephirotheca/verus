@@ -12,7 +12,8 @@
     "name": "mm_ids",
     "status": "not_drf (mem_drf: not_drf, subgroup_uniformity: drf)"
    }
-  ]
+  ],
+  "barrier_divergence": "attended"
  },
  "launches": [
   {

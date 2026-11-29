@@ -6,13 +6,14 @@
    "--all-dims",
    "--all-levels"
   ],
-  "class": "drf",
+  "class": "nonuniform",
   "kernels": [
    {
     "name": "k",
     "status": "drf"
    }
-  ]
+  ],
+  "barrier_divergence": "divergent"
  },
  "launches": [
   {

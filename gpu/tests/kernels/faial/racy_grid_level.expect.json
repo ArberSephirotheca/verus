@@ -12,7 +12,8 @@
     "name": "saxpy",
     "status": "racy"
    }
-  ]
+  ],
+  "barrier_divergence": "attended"
  },
  "launches": [
   {

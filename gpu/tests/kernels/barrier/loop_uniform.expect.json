@@ -12,7 +12,8 @@
     "name": "k",
     "status": "zero-accesses"
    }
-  ]
+  ],
+  "barrier_divergence": "attended"
  },
  "launches": [
   {

@@ -110,22 +110,24 @@ A lemma that fails is a potential race. It is reported at the store with both ac
 ## State
 
 Measured on 2026-11-29 by `gpu/tools/conform.py check` against faial-subgroup `3b41f9c1`
-(RFC 0004), on the 56 cases of `gpu/tests/kernels` (19 of them written after the reference's
-own examples):
+(RFC 0004: its `faial-drf` and its `faial-sync`), on the 60 cases of `gpu/tests/kernels`
+(19 of them written after the reference's own examples):
 
-- **Protocols.** On every case for which both sides produce a protocol (47 cases, 121
-  concrete launches, 6,340 access events) the port's sites give exactly the events of the
-  reference's protocol.
-- **Verdicts.** 47 agree. 5 differ and are classified in `DISAGREEMENTS.md`: two about
-  stores of the same literal, two where the port checks participation at the block barrier
-  and the reference's ordinary route does not, one where the reference knows that two
-  threads load the same value and the port does not. 4 are constructs the port rejects by
-  name.
+- **Protocols.** On every case for which both sides produce a protocol (51 cases,
+  131 concrete launches, 6,584 access events) the port's sites give
+  exactly the events of the reference's protocol.
+- **Verdicts.** 52 agree. 4 differ and are classified in `DISAGREEMENTS.md`: two about
+  stores of the same literal (the reference takes them as harmless; the model, like
+  Condition 1 as the paper states it, does not), two where the reference knows that threads
+  load the same value and the port does not (an index, and the guard of a barrier). 4 are
+  constructs the port rejects by name.
 
-The comparison has already paid for itself once: on `faial/racy_mutation` the verdicts
-agreed and the events did not; the port had lost a branch condition (a literal assigned in a
-branch has no type of its own, and merging it with the declared type forgot the value). It is
-fixed and has a unit test.
+The comparison has already paid for itself: on `faial/racy_mutation` the verdicts agreed
+and the events did not; the port had lost a branch condition (a literal assigned in a branch
+has no type of its own, and merging it with the declared type forgot the value). It is fixed
+and has a unit test. It also corrected the record once: two cases first listed as "the
+reference does not check participation at the block barrier" agree with the reference's
+`faial-sync`, which had not been run.
 
 Capabilities: `gpu/tests/kernels/CAPABILITIES.md`.
 
