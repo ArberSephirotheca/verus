@@ -9,11 +9,14 @@ capability (DESIGN rule 2); those are the *not yet* rows.
 
 | Capability | What | Cases |
 |---|---|---|
-| `block` | one block: stores and loads at indices over the thread index, parameters and loop variables; branches; counted loops `for v in lo..hi`; `while` loops without barriers; an early exit at the top of the body; an index the inference does not know (a loaded value) counts as any cell | `block/` |
+| `block` | one block: stores and loads at indices over the thread index, parameters and loop variables; branches; counted loops `for v in lo..hi`; a local that a counted loop advances by a fixed amount (`base += block_dim()`); `x & (2^k - 1)`; `while` loops without barriers; an early exit at the top of the body; an index the inference does not know (a loaded value) counts as any cell | `block/`, `faial/` |
 | `grid` | several blocks: the obligation between two blocks is proved for every pair of accesses to a buffer that is not a shared array | `grid/` |
 | `stride` | `for v in (lo..hi).step_by(s)`; indices that are digit strings in a mixed radix (`blockIdx.x * blockDim.x + threadIdx.x`, `row * stride + col`, `lo + k * step`) | `stride/`, `block/row_ownership.rs` |
 | `barrier` | `sync_threads()` in straight-line code, under a block-uniform branch, in a counted loop with block-uniform bounds whose iterations execute a literal number of barriers | `barrier/` |
 | `warp` | `sync_warp()`, `shfl`, `shfl_xor`, `reduce_sum` under warp-uniform control; shared arrays (`shared_buf`) | `warp/` |
+
+The cases under `faial/` are kernels after faial-subgroup's own examples (`examples/drf`),
+under the same names.
 
 ## Not yet (rejected by name)
 
@@ -27,6 +30,14 @@ capability (DESIGN rule 2); those are the *not yet* rows.
 | `compound-store` | `b[i] += v` on a buffer cell |
 | `typed-buffers` | reference parameters other than `&Buf` (cells are `u32`) |
 | `generic-kernel`, `kernel-postcondition`, `nested-item`, `closure`, `match`, `general-loop`, `iterator-name`, `loop-ensures` | the corresponding Rust or Verus constructs inside a kernel |
+
+## Not yet (accepted, with a result that is weaker than the reference's)
+
+| What | Effect | Case |
+|---|---|---|
+| An index or a condition made of a value loaded from memory | the index is any cell, the condition is dropped: a kernel that is race free because two threads load the same value is reported as racy | `faial/read_congruence.rs` (DISAGREEMENTS, KF12) |
+| A local assigned in a loop in any other way than `x += step` once per iteration | unknown after the first assignment | |
+| Bit operations other than a mask of the form `2^k - 1`, shifts to the left, signed integers | unknown | |
 
 ## In the model, not in the syntax
 

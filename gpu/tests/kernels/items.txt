@@ -40,6 +40,26 @@ KW5      rejected warp/fig1_mm_ids.rs
 KW6      verifies warp/fig1_fixed.rs
 KW7      rejected warp/tid_guarded_syncwarp.rs
 KW8      rejected warp/racy_repeated_barrier_sites.rs
+# ---- faial: kernels after faial-subgroup's own examples (examples/drf), same names
+KF1      verifies faial/one_write_per_thread.rs
+KF2      rejected faial/loop1.rs
+KF3      rejected faial/racy_loop1.rs
+KF4      verifies faial/loop_aligned_1.rs
+KF5      rejected faial/racy_loop_sync.rs
+KF6      verifies faial/shared_mem.rs
+KF7      rejected faial/racy_shared_mem.rs
+KF8      rejected faial/racy_shared_block_only.rs
+KF9      rejected faial/racy_grid_level.rs
+KF10     rejected faial/racy_reduce.rs
+KF11     verifies faial/syncwarp_tree.rs
+KF12     rejected faial/read_congruence.rs
+KF13     verifies faial/and1_odd.rs
+KF14     rejected faial/racy_and1_even.rs
+KF15     verifies faial/cond_assign.rs
+KF16     verifies faial/ternary_guarded_read.rs
+KF17     verifies faial/loop_body_induct.rs
+KF18     rejected faial/racy_mutation.rs
+KF19     rejected faial/delin_gridstride.rs
 # ---- unsupported: rejected by name (DESIGN rule 2)
 KU1      rejected unsupported/while_barrier.rs
 KU2      rejected unsupported/early_return.rs
