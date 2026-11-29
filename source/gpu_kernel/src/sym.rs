@@ -513,6 +513,35 @@ pub fn nonlinear(s: &Sym) -> bool {
     })
 }
 
+/// The value as a polynomial: a constant plus integer multiples of products of *factors*.
+/// A factor is any value that is not itself a sum or a product (a sum inside a product stays
+/// one factor). `None` if the value is not an integer.
+pub fn polynomial(s: &Sym) -> Option<(i128, Vec<(i128, Vec<Sym>)>)> {
+    if s.is_bool() {
+        return None;
+    }
+    fn factors(s: &Sym, coeff: &mut i128, out: &mut Vec<Sym>) {
+        match s {
+            Sym::Int(k) => *coeff *= *k,
+            Sym::Mul(a, b) => {
+                factors(a, coeff, out);
+                factors(b, coeff, out);
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    let l = lin(s);
+    let mut terms = Vec::new();
+    for (atom, c) in l.terms {
+        let mut coeff = c;
+        let mut fs = Vec::new();
+        factors(&atom, &mut coeff, &mut fs);
+        fs.sort();
+        terms.push((coeff, fs));
+    }
+    Some((l.konst, terms))
+}
+
 /// `a - b` if it is a constant.
 pub fn const_diff(a: &Sym, b: &Sym) -> Option<i128> {
     lin(&Sym::Sub(Box::new(a.clone()), Box::new(b.clone()))).as_konst()

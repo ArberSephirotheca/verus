@@ -140,6 +140,9 @@ pub struct Binder {
     pub ty: Ty,
     pub lo: Option<Sym>,
     pub hi: Option<Sym>,
+    /// For a variable without an upper bound of its own (the iteration count of a loop
+    /// with a step): a value it stays below, for tools that enumerate it.
+    pub below: Option<Sym>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -374,6 +377,9 @@ enum Slot {
     Val(Option<Val>),
     Buf,
     LoopVar(usize, Ty),
+    /// The variable of a loop with a step: it cannot be assigned, and its value, if the
+    /// inference knows it, is `lo + k * step` for the iteration count `k`.
+    Fixed(Option<Val>),
 }
 
 type Env = Vec<HashMap<String, Slot>>;
@@ -493,7 +499,7 @@ impl<'k> Walker<'k> {
             if let Some(slot) = scope.get_mut(name) {
                 match slot {
                     Slot::Val(x) => *x = v,
-                    Slot::LoopVar(..) => {
+                    Slot::LoopVar(..) | Slot::Fixed(_) => {
                         problem = Some("the variable of a counted loop cannot be assigned")
                     }
                     Slot::Buf => problem = Some("a buffer cannot be assigned"),
@@ -746,7 +752,7 @@ impl<'k> Walker<'k> {
             Expr::Path(_) => {
                 let name = local_name(e)?;
                 match self.lookup(&name)? {
-                    Slot::Val(v) => v.clone(),
+                    Slot::Val(v) | Slot::Fixed(v) => v.clone(),
                     Slot::LoopVar(b, ty) => Some(Val { sym: Sym::Var(*b), ty: *ty }),
                     Slot::Buf => None,
                 }
@@ -1339,6 +1345,15 @@ impl<'k> Walker<'k> {
     }
 
     fn for_loop(&mut self, e: &mut Expr) {
+        if let Expr::ForLoop(f) = &*e {
+            let mut it: &Expr = &f.expr;
+            while let Expr::Paren(p) = it {
+                it = &p.expr;
+            }
+            if matches!(it, Expr::MethodCall(m) if m.method == "step_by") {
+                return self.stride_loop(e);
+            }
+        }
         let Expr::ForLoop(f) = e else { return };
         let span = f.for_token.span();
         if let Some(l) = &f.label {
@@ -1420,7 +1435,14 @@ impl<'k> Walker<'k> {
         if reserved.contains(&name.as_str()) || self.proto.binders.iter().any(|b| b.name == name) {
             name = format!("{}_{}", name, self.proto.binders.len());
         }
-        let binder = Binder { name, exec: var.clone(), ty, lo: lo_sym.clone(), hi: hi_sym.clone() };
+        let binder = Binder {
+            name,
+            exec: var.clone(),
+            ty,
+            lo: lo_sym.clone(),
+            hi: hi_sym.clone(),
+            below: None,
+        };
 
         let mut clamp = true;
         let mut head: Option<Counters> = None;
@@ -1599,6 +1621,204 @@ impl<'k> Walker<'k> {
             {
                 #body
                 #var = #var + 1;
+            }
+        }};
+    }
+
+    /// `for v in (lo..hi).step_by(step)`: `v` takes the values `lo`, `lo + step`, ... below
+    /// `hi`. The sites inside are indexed by the iteration count `k`: `v == lo + k * step`.
+    fn stride_loop(&mut self, e: &mut Expr) {
+        let Expr::ForLoop(f) = e else { return };
+        let span = f.for_token.span();
+        if let Some(l) = &f.label {
+            self.unsupported(l.span(), "early-exit", "a labelled loop");
+        }
+        if let Some(n) = &f.expr_name {
+            self.unsupported(n.0.span(), "iterator-name", "a named iterator (`for x in it: ..`)");
+        }
+        if f.invariant_except_break.is_some() || f.ensures.is_some() {
+            self.unsupported(
+                span,
+                "loop-ensures",
+                "`invariant_except_break` and `ensures` on a counted loop",
+            );
+        }
+        let var = match &*f.pat {
+            Pat::Ident(p) if p.by_ref.is_none() && p.subpat.is_none() && p.mutability.is_none() => {
+                p.ident.clone()
+            }
+            other => {
+                self.err(
+                    other.span(),
+                    "the variable of a counted loop is a plain name: `for v in (lo..hi).step_by(s)`",
+                );
+                return;
+            }
+        };
+        let mut it: &mut Expr = &mut f.expr;
+        while let Expr::Paren(p) = it {
+            it = &mut p.expr;
+        }
+        let Expr::MethodCall(m) = it else { return };
+        if m.args.len() != 1 || m.turbofish.is_some() {
+            self.err(m.span(), "`step_by` takes the step");
+            return;
+        }
+        let mut recv: &mut Expr = &mut m.receiver;
+        while let Expr::Paren(p) = recv {
+            recv = &mut p.expr;
+        }
+        let Expr::Range(range) = recv else {
+            self.err(m.receiver.span(), "a loop with a step is `for v in (lo..hi).step_by(s)`");
+            return;
+        };
+        let (Some(start), Some(end), RangeLimits::HalfOpen(_)) =
+            (&mut range.start, &mut range.end, &range.limits)
+        else {
+            self.err(range.span(), "a loop with a step is `for v in (lo..hi).step_by(s)`");
+            return;
+        };
+        let lo = self.expr(start).filter(|v| v.ty != Ty::Bool);
+        let hi = self.expr(end).filter(|v| v.ty != Ty::Bool);
+        let (lo_expr, hi_expr) = ((**start).clone(), (**end).clone());
+        let step = self.expr(&mut m.args[0]).filter(|v| v.ty != Ty::Bool);
+        let step_expr = m.args[0].clone();
+        if Levels::of_block(&f.body).any() {
+            self.unsupported(
+                span,
+                "stride-barrier",
+                "a barrier or warp collective inside a loop with a step",
+            );
+            return;
+        }
+        let mut ty = Ty::Lit;
+        for v in [&lo, &hi, &step].into_iter().flatten() {
+            ty = Ty::unify(ty, v.ty).unwrap_or(ty);
+        }
+        let hi_sym = hi.map(|v| v.sym);
+        let clamp = match (&lo, &hi_sym) {
+            (Some(l), Some(h)) => self.trips(&l.sym, h).1,
+            _ => true,
+        };
+        let mut assigned = Assigned::default();
+        assigned.visit_block(&f.body);
+        self.kill(&assigned.0);
+
+        let v_k = Ident::new(&format!("{}__k", var), var.span());
+        // (value of the variable, the same one iteration later, the step), for the invariant
+        let mut value_texts: Option<(String, String, String)> = None;
+        match (&lo, &step) {
+            (Some(lo), Some(step)) => {
+                let b = self.proto.binders.len();
+                let mut name = format!("{}_k", var);
+                if self.proto.binders.iter().any(|x| x.name == name) {
+                    name = format!("{}_{}", name, b);
+                }
+                self.proto.binders.push(Binder {
+                    name,
+                    exec: v_k.clone(),
+                    ty: Ty::Lit,
+                    lo: Some(int(0)),
+                    hi: None,
+                    below: hi_sym.clone(),
+                });
+                let value = add(lo.sym.clone(), mul(Sym::Var(b), step.sym.clone()));
+                let next = value.subst(b, &add(Sym::Var(b), int(1)));
+                value_texts = Some((
+                    self.body_text(&value),
+                    self.body_text(&next),
+                    self.body_text(&step.sym),
+                ));
+                self.active.push(b);
+                self.env.push(HashMap::from([(
+                    var.to_string(),
+                    Slot::Fixed(Some(Val { sym: value.clone(), ty })),
+                )]));
+                // inside the body the variable is below the upper bound
+                if let Some(h) = &hi_sym {
+                    self.path.push(cmp(CmpOp::Lt, value, h.clone()));
+                }
+                self.block(&mut f.body);
+                if hi_sym.is_some() {
+                    self.path.pop();
+                }
+                self.env.pop();
+                self.active.pop();
+            }
+            _ => {
+                // the values the variable takes are not known
+                self.env.push(HashMap::from([(var.to_string(), Slot::Fixed(None))]));
+                self.block(&mut f.body);
+                self.env.pop();
+            }
+        }
+        self.kill(&assigned.0);
+
+        let (v_lo, v_hi, v_step) = (
+            format_ident!("{}__lo", var),
+            format_ident!("{}__hi", var),
+            format_ident!("{}__step", var),
+        );
+        let hi_init: Expr = if clamp {
+            parse_quote_spanned! {span=> {
+                let h__ = #hi_expr;
+                if h__ < #v_lo { #v_lo } else { h__ }
+            }}
+        } else {
+            hi_expr
+        };
+        let mut invariants: Vec<Expr> = vec![
+            parse_quote_spanned! {span=> #v_lo <= #var && #var <= #v_hi },
+            parse_quote_spanned! {span=> 0 < #v_step },
+            parse_quote_spanned! {span=> 0 <= #v_k },
+        ];
+        let mut advance = proc_macro2::TokenStream::new();
+        if let Some((value, next, step)) = &value_texts {
+            invariants.push(parse_expr(
+                &format!(
+                    "{var} == {hi} || ({var} as int) == {value}",
+                    var = var,
+                    hi = v_hi,
+                    value = value
+                ),
+                span,
+                &mut self.errors,
+            ));
+            // one more step: a fact about a product, which the default solver mode needs told
+            let identity =
+                parse_expr(&format!("{} == {} + {}", next, value, step), span, &mut self.errors);
+            advance = quote::quote_spanned! {span=> assert(#identity) by (nonlinear_arith); };
+        }
+        if let Some(inv) = &mut f.invariant {
+            for mut user in inv.exprs.exprs.iter().cloned() {
+                self.spec(&mut user);
+                invariants.push(user);
+            }
+        }
+        let body = &f.body;
+        *e = parse_quote_spanned! {span=> {
+            let #v_lo = #lo_expr;
+            let #v_hi = #hi_init;
+            let #v_step = #step_expr;
+            #[verifier::custom_err("the step of a counted loop must be positive")]
+            assert(0 < #v_step);
+            let ghost mut #v_k: int = 0;
+            let mut #var = #v_lo;
+            while #var < #v_hi
+                invariant
+                    #(#invariants,)*
+                decreases #v_hi - #var,
+            {
+                #body
+                proof {
+                    #advance
+                    #v_k = #v_k + 1;
+                }
+                if #v_hi - #var <= #v_step {
+                    #var = #v_hi;
+                } else {
+                    #var = #var + #v_step;
+                }
             }
         }};
     }

@@ -20,7 +20,7 @@
 
 use crate::infer::{Mode, Protocol, Site, respan};
 use crate::kernel::Kernel;
-use crate::sym::{self, Names, Sym};
+use crate::sym::{self, CmpOp, Names, Sym, add, int, mul};
 use proc_macro2::TokenStream;
 use std::collections::BTreeSet;
 
@@ -78,6 +78,19 @@ fn side(p: &Protocol, s: &Site, launch: &str, tid: &str, prefix: &str) -> Side {
     }
 }
 
+/// How a value is spelled for one of the two threads of a query.
+fn printer<'a>(
+    p: &'a Protocol,
+    launch: &'a str,
+    tid: &'a str,
+    prefix: &'a str,
+) -> impl Fn(&Sym) -> String + 'a {
+    move |x: &Sym| {
+        let var = |v: usize| format!("{}{}", prefix, p.binders[v].name);
+        sym::verus(x, &Names { launch, tid, warp: None, var: &var, param_prefix: "self." })
+    }
+}
+
 fn access(s: &Site) -> &'static str {
     if s.mode == Mode::Write { "store" } else { "load" }
 }
@@ -118,7 +131,14 @@ fn race_lemma(p: &Protocol, a: &Site, b: &Site) -> String {
     reqs.push(sa.at_call.clone());
     reqs.push(sb.at_call.clone());
     reqs.extend(meet.iter().cloned());
-    let proof = if sa.nonlinear || sb.nonlinear {
+    let nonlinear = sa.nonlinear || sb.nonlinear;
+    let (digits, derived) = if nonlinear {
+        let (ta, tb) = (printer(p, "l", "t1", "p_"), printer(p, "l", "t2", "q_"));
+        equal_digits(&Known { p, site: a }, &Known { p, site: b }, &ta, &tb)
+    } else {
+        (String::new(), Vec::new())
+    };
+    let proof = if nonlinear {
         // Faial's query, flat: the solver gets these facts and nothing else.
         let mut facts: Vec<String> = [
             "l.bidx < l.gdim",
@@ -135,6 +155,7 @@ fn race_lemma(p: &Protocol, a: &Site, b: &Site) -> String {
         facts.extend(sa.atoms.iter().cloned());
         facts.extend(sb.atoms.iter().cloned());
         facts.extend(meet.iter().cloned());
+        facts.extend(derived.iter().cloned());
         format!(" by (nonlinear_arith) requires {}", facts.join(", "))
     } else {
         String::new()
@@ -148,11 +169,12 @@ fn race_lemma(p: &Protocol, a: &Site, b: &Site) -> String {
         a.buf
     );
     format!(
-        "pub proof fn race_{}_{}(&self, l: Launch, t1: nat, t2: nat{}) requires {}, ensures false, {{ #[verifier::custom_err(\"{}\")] assert(false){}; }}",
+        "pub proof fn race_{}_{}(&self, l: Launch, t1: nat, t2: nat{}) requires {}, ensures false, {{ {} #[verifier::custom_err(\"{}\")] assert(false){}; }}",
         a.id,
         b.id,
         decls(&sa, &sb),
         reqs.join(", "),
+        digits,
         msg,
         proof
     )
@@ -175,7 +197,14 @@ fn grid_lemma(p: &Protocol, a: &Site, b: &Site) -> String {
     reqs.push(sa.at_call.clone());
     reqs.push(sb.at_call.clone());
     reqs.extend(meet.iter().cloned());
-    let proof = if sa.nonlinear || sb.nonlinear {
+    let nonlinear = sa.nonlinear || sb.nonlinear;
+    let (digits, derived) = if nonlinear {
+        let (ta, tb) = (printer(p, "l1", "t1", "p_"), printer(p, "l2", "t2", "q_"));
+        equal_digits(&Known { p, site: a }, &Known { p, site: b }, &ta, &tb)
+    } else {
+        (String::new(), Vec::new())
+    };
+    let proof = if nonlinear {
         let mut facts: Vec<String> = [
             "l1.bidx < l1.gdim",
             "l2.bidx < l2.gdim",
@@ -195,6 +224,7 @@ fn grid_lemma(p: &Protocol, a: &Site, b: &Site) -> String {
         facts.extend(sa.atoms.iter().cloned());
         facts.extend(sb.atoms.iter().cloned());
         facts.extend(meet.iter().cloned());
+        facts.extend(derived.iter().cloned());
         format!(" by (nonlinear_arith) requires {}", facts.join(", "))
     } else {
         String::new()
@@ -208,11 +238,12 @@ fn grid_lemma(p: &Protocol, a: &Site, b: &Site) -> String {
         a.buf
     );
     format!(
-        "pub proof fn grid_{}_{}(&self, l1: Launch, t1: nat, l2: Launch, t2: nat{}) requires {}, ensures false, {{ #[verifier::custom_err(\"{}\")] assert(false){}; }}",
+        "pub proof fn grid_{}_{}(&self, l1: Launch, t1: nat, l2: Launch, t2: nat{}) requires {}, ensures false, {{ {} #[verifier::custom_err(\"{}\")] assert(false){}; }}",
         a.id,
         b.id,
         decls(&sa, &sb),
         reqs.join(", "),
+        digits,
         msg,
         proof
     )
@@ -243,6 +274,285 @@ fn use_lemma(sa: &Side, sb: &Side, meet: &[String], call: &str) -> String {
         call
     )
 }
+
+// ---------------------------------------------------------------------------------------
+// Indices as digit strings
+// ---------------------------------------------------------------------------------------
+//
+// `blockIdx.x * blockDim.x + threadIdx.x`, `row * stride + col`, `lo + k * step`: an index is
+// usually a number written in a mixed radix, with digits that the launch or a loop bounds.
+// Two such numbers are equal only if their digits are. Faial leaves this to the solver's
+// default strategy for bounded non-linear integer arithmetic, or rewrites the index into a
+// tuple (`delinearize.ml`). Verus's solver mode does neither reliably, so the same step is
+// written out as a proof: split both indices by the same radix, show each remainder is a
+// digit string below the radix (`digit__`), and conclude with the uniqueness of quotient and
+// remainder (`radix__`). Both lemmas are proved once per kernel.
+
+/// A sum of integer multiples of products of factors (a constant has no factors).
+type Poly = Vec<(i128, Vec<Sym>)>;
+
+fn poly(s: &Sym) -> Option<Poly> {
+    let (k, mut terms) = sym::polynomial(s)?;
+    if k != 0 {
+        terms.push((k, Vec::new()));
+    }
+    Some(terms)
+}
+
+fn product(fs: &[Sym]) -> Sym {
+    fs.iter().cloned().reduce(mul).unwrap_or(int(1))
+}
+
+fn poly_sym(p: &Poly) -> Sym {
+    p.iter().fold(int(0), |acc, (c, fs)| add(acc, mul(int(*c), product(fs))))
+}
+
+/// `p == q * m + r`, term by term: a term that contains every factor of `m` goes to `q`.
+fn divide(p: &Poly, m: &[Sym]) -> (Poly, Poly) {
+    let (mut q, mut r) = (Vec::new(), Vec::new());
+    for (c, fs) in p {
+        let mut rest = fs.clone();
+        let divisible = m.iter().all(|x| match rest.iter().position(|f| f == x) {
+            Some(i) => {
+                rest.remove(i);
+                true
+            }
+            None => false,
+        });
+        if divisible { q.push((*c, rest)) } else { r.push((*c, fs.clone())) }
+    }
+    (q, r)
+}
+
+/// The polynomial as one digit: zero, or a single factor.
+fn one_digit(p: &Poly) -> Option<Sym> {
+    match p.as_slice() {
+        [] => Some(int(0)),
+        [(1, fs)] if fs.len() == 1 => Some(fs[0].clone()),
+        _ => None,
+    }
+}
+
+fn lt_fact(g: &Sym, a: &Sym, x: &Sym) -> bool {
+    match g {
+        Sym::Cmp(CmpOp::Lt, l, r) => **l == *a && **r == *x,
+        Sym::Cmp(CmpOp::Gt, l, r) => **r == *a && **l == *x,
+        Sym::And(l, r) => lt_fact(l, a, x) || lt_fact(r, a, x),
+        _ => false,
+    }
+}
+
+/// What is known of one access without arithmetic: the bounds of the thread, the block, the
+/// loop variables, and the conditions on the path.
+struct Known<'a> {
+    p: &'a Protocol,
+    site: &'a Site,
+}
+
+impl Known<'_> {
+    fn below(&self, a: &Sym, x: &Sym) -> bool {
+        if matches!((a, x), (Sym::Tid, Sym::Bdim) | (Sym::Bidx, Sym::Gdim)) {
+            return true;
+        }
+        let ranged = self
+            .site
+            .binders
+            .iter()
+            .any(|b| *a == Sym::Var(*b) && self.p.binders[*b].hi.as_ref() == Some(x));
+        ranged || self.site.guards.iter().any(|g| lt_fact(g, a, x))
+    }
+
+    fn nonneg(&self, a: &Sym) -> bool {
+        sym::nonneg(a, &|v| self.p.binders.get(v).and_then(|b| b.lo.clone()))
+    }
+
+    fn positive(&self, x: &Sym) -> bool {
+        matches!(x, Sym::Bdim | Sym::Gdim)
+            || x.as_int().is_some_and(|k| k > 0)
+            || self.site.guards.iter().any(|g| lt_fact(g, &int(0), x))
+    }
+
+    /// `r` as digits in the radix `xs` (most significant first): `r == d[0] * (xs[1] * ..) +
+    /// d[1] * (xs[2] * ..) + .. + d[n-1]` with `0 <= d[i] < xs[i]`, each bound known.
+    fn digits(&self, r: &Poly, xs: &[Sym]) -> Option<Vec<Sym>> {
+        let mut r = r.clone();
+        let mut out = Vec::new();
+        for i in 0..xs.len() {
+            let rest = &xs[i + 1..];
+            let (q, r2) = if rest.is_empty() { (r.clone(), Vec::new()) } else { divide(&r, rest) };
+            let d = one_digit(&q)?;
+            let known = if d == int(0) {
+                self.positive(&xs[i])
+            } else {
+                self.below(&d, &xs[i]) && self.nonneg(&d)
+            };
+            if !known {
+                return None;
+            }
+            out.push(d);
+            r = r2;
+        }
+        Some(out)
+    }
+}
+
+/// The same for both threads and both blocks of a launch: a radix can only be made of these.
+fn shared(f: &Sym) -> bool {
+    matches!(f, Sym::Param(_) | Sym::Bdim | Sym::Gdim)
+}
+
+fn permutations(items: &[Sym]) -> Vec<Vec<Sym>> {
+    if items.len() <= 1 {
+        return vec![items.to_vec()];
+    }
+    let mut out = Vec::new();
+    for i in 0..items.len() {
+        let mut rest = items.to_vec();
+        let head = rest.remove(i);
+        for mut tail in permutations(&rest) {
+            tail.insert(0, head.clone());
+            out.push(tail);
+        }
+    }
+    out
+}
+
+/// Candidate radices: the sequences of up to three shared factors of the two indices,
+/// longest first.
+fn radices(a: &Poly, b: &Poly) -> Vec<Vec<Sym>> {
+    let mut fs: Vec<Sym> = Vec::new();
+    for (_, term) in a.iter().chain(b.iter()) {
+        if term.len() < 2 {
+            continue;
+        }
+        for f in term {
+            if shared(f) && !fs.contains(f) {
+                fs.push(f.clone());
+            }
+        }
+    }
+    fs.truncate(3);
+    let n = fs.len();
+    let mut out = Vec::new();
+    for size in (1..=n).rev() {
+        for mask in 0u32..(1 << n) {
+            if mask.count_ones() as usize != size {
+                continue;
+            }
+            let subset: Vec<Sym> =
+                (0..n).filter(|i| mask & (1 << i) != 0).map(|i| fs[i].clone()).collect();
+            out.extend(permutations(&subset));
+        }
+    }
+    out
+}
+
+/// The proof that two equal indices have equal digits: its text, and the equalities it
+/// establishes. Empty if the indices are not digit strings in a common radix.
+fn equal_digits(
+    ka: &Known,
+    kb: &Known,
+    ta: &dyn Fn(&Sym) -> String,
+    tb: &dyn Fn(&Sym) -> String,
+) -> (String, Vec<String>) {
+    let none = (String::new(), Vec::new());
+    let (Some(ia), Some(ib)) = (&ka.site.index, &kb.site.index) else { return none };
+    let (Some(pa), Some(pb)) = (poly(ia), poly(ib)) else { return none };
+    for xs in radices(&pa, &pb) {
+        let ((qa, ra), (qb, rb)) = (divide(&pa, &xs), divide(&pb, &xs));
+        if qa.is_empty() && qb.is_empty() {
+            continue;
+        }
+        let (Some(da), Some(db)) = (ka.digits(&ra, &xs), kb.digits(&rb, &xs)) else { continue };
+        // The radix and the remainders, written so that every step talks about the same terms:
+        //   P[n-1] = x[n-1],  P[i] = (x[i] * P[i+1]);   R[n-1] = d[n-1],  R[i] = (d[i] * P[i+1] + R[i+1])
+        let n = xs.len();
+        let build = |t: &dyn Fn(&Sym) -> String, d: &[Sym]| {
+            let mut p = vec![String::new(); n];
+            let mut r = vec![String::new(); n];
+            p[n - 1] = t(&xs[n - 1]);
+            r[n - 1] = t(&d[n - 1]);
+            for i in (0..n - 1).rev() {
+                p[i] = format!("({} * {})", t(&xs[i]), p[i + 1]);
+                r[i] = format!("({} * {} + {})", t(&d[i]), p[i + 1], r[i + 1]);
+            }
+            (p, r)
+        };
+        let ((p1, r1), (p2, r2)) = (build(ta, &da), build(tb, &db));
+        let mut text = String::new();
+        let mut derived = Vec::new();
+        // each remainder is below its radix
+        for i in (0..n - 1).rev() {
+            text.push_str(&format!(
+                "Self::digit__({}, {}, {}, {}); ",
+                ta(&da[i]),
+                ta(&xs[i]),
+                p1[i + 1],
+                r1[i + 1]
+            ));
+            text.push_str(&format!(
+                "Self::digit__({}, {}, {}, {}); ",
+                tb(&db[i]),
+                tb(&xs[i]),
+                p2[i + 1],
+                r2[i + 1]
+            ));
+        }
+        // each index is quotient * radix + remainder
+        let (q1, q2) = (ta(&poly_sym(&qa)), tb(&poly_sym(&qb)));
+        text.push_str(&format!(
+            "assert({} == {} * {} + {}) by (nonlinear_arith); ",
+            ta(ia),
+            q1,
+            p1[0],
+            r1[0]
+        ));
+        text.push_str(&format!(
+            "assert({} == {} * {} + {}) by (nonlinear_arith); ",
+            tb(ib),
+            q2,
+            p2[0],
+            r2[0]
+        ));
+        // so the quotients agree and the remainders agree, digit by digit
+        text.push_str(&format!("Self::radix__({}, {}, {}, {}, {}); ", q1, r1[0], q2, r2[0], p1[0]));
+        derived.push(format!("{} == {}", q1, q2));
+        for i in 0..n - 1 {
+            text.push_str(&format!(
+                "Self::radix__({}, {}, {}, {}, {}); ",
+                ta(&da[i]),
+                r1[i + 1],
+                tb(&db[i]),
+                r2[i + 1],
+                p1[i + 1]
+            ));
+            derived.push(format!("{} == {}", ta(&da[i]), tb(&db[i])));
+        }
+        derived.push(format!("{} == {}", ta(&da[n - 1]), tb(&db[n - 1])));
+        return (text, derived);
+    }
+    none
+}
+
+/// The two lemmas the digit proofs rest on, members of the kernel type.
+const DIGIT_LEMMAS: &str = "
+    /// Quotient and remainder are unique.
+    pub proof fn radix__(q1: int, r1: int, q2: int, r2: int, m: int)
+        requires 0 <= r1 < m, 0 <= r2 < m, q1 * m + r1 == q2 * m + r2,
+        ensures q1 == q2, r1 == r2,
+    {
+        if q1 < q2 { assert(q1 * m + m <= q2 * m) by (nonlinear_arith) requires q1 < q2, 0 < m; }
+        if q2 < q1 { assert(q2 * m + m <= q1 * m) by (nonlinear_arith) requires q2 < q1, 0 < m; }
+    }
+    /// A digit followed by a digit string is a digit string.
+    pub proof fn digit__(a: int, x: int, n: int, r: int)
+        requires 0 <= a < x, 0 <= r < n,
+        ensures 0 <= a * n + r < x * n,
+    {
+        assert(a * n + n <= x * n) by (nonlinear_arith) requires a < x, 0 < n;
+        assert(0 <= a * n) by (nonlinear_arith) requires 0 <= a, 0 <= n;
+    }
+";
 
 pub struct Proofs {
     /// The lemmas, members of the kernel type.
@@ -309,6 +619,9 @@ pub fn generate(kernel: &Kernel, p: &Protocol) -> Proofs {
                 use_lemma(&sa, &sb, &grid_meet(&sa, &sb), &call)
             ));
         }
+    }
+    if lemmas.to_string().contains("radix__") {
+        lemmas.extend(tokens(DIGIT_LEMMAS));
     }
     Proofs { lemmas, race_body: tokens(&race_body), grid_body: tokens(&grid_body) }
 }

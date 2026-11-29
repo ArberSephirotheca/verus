@@ -145,7 +145,7 @@ pub fn kernel(k: &Kernel, p: &Protocol) -> String {
                 "{{\"name\": {}, \"lower\": {}, \"upper\": {}}}",
                 string(&binder.name),
                 opt(&binder.lo, &var),
-                opt(&binder.hi, &var)
+                opt(&binder.hi.clone().or(binder.below.clone()), &var)
             );
         }
         let _ = write!(
