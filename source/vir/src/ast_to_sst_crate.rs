@@ -28,6 +28,15 @@ pub fn ast_to_sst_krate(
         func_workmap.insert(function.x.name.clone(), function_sst);
     }
 
+    // Structural participation errors (see warp_participation.rs) are reported together.
+    // Nothing of a bucket that has any is sent to the solver.
+    if let Some(last) = ctx.participation_errors.pop() {
+        for err in ctx.participation_errors.drain(..) {
+            diagnostics.report(&crate::messages::ToAny::to_any(err));
+        }
+        return Err(last);
+    }
+
     let mut sst_infos: HashMap<Fun, FunctionSst> = HashMap::new();
     let mut functions: Vec<FunctionSst> = Vec::new();
     for scc_rep in ctx.global.func_call_sccs.iter() {

@@ -311,6 +311,7 @@ fn handle_autospec<'tcx>(
                     is_drop: false,
                     has_trivial_clone: false,
                     is_pin_new_unchecked: false,
+                    warp: None,
                 }),
                 decreases_len: 0,
                 returns: false,
@@ -1619,6 +1620,7 @@ fn make_attributes<'tcx>(
         is_drop: is_drop,
         has_trivial_clone: false, // set later, see rust_to_vir_impl::set_trivial_clone_attrs
         is_pin_new_unchecked: false,
+        warp: vattrs.warp,
     };
     Ok(Arc::new(fattrs))
 }

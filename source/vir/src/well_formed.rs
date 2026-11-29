@@ -686,6 +686,15 @@ fn check_one_expr(
                 },
             )?;
         }
+        ExprX::Loop { assume_termination: true, source: crate::ast::LoopSource::Loop, .. }
+            if ctxt.no_cheating && !ctxt.assumptions_allowed(function) =>
+        {
+            // (a labeled block is lowered to a loop of this kind; that is not an assumption)
+            emit.emit_deferred_err(error(
+                &expr.span,
+                "`#[verifier::assume_termination]` on a loop not allowed with `--no-cheating`",
+            ));
+        }
         ExprX::AssertAssume { is_assume, expr: inner_expr, .. } => {
             if ctxt.no_cheating && *is_assume && !ctxt.assumptions_allowed(function) {
                 let mut msg =
@@ -1437,6 +1446,75 @@ fn check_function_inner(
         let msg = error(
             &function.span,
             "`#[verifier::assume_compatibility_with_trait_spec]` not allowed with `--no-cheating`",
+        );
+        emit.emit_deferred_err(msg);
+    }
+
+    // Roles of the participation check for SIMT kernels (see warp_participation.rs)
+    if let Some(warp) = &function.x.attrs.warp {
+        let attr_name = match warp.level {
+            crate::ast::SimtLevel::Warp => "warp",
+            crate::ast::SimtLevel::Block => "block",
+            crate::ast::SimtLevel::Cluster => "cluster",
+        };
+        // Roles are for exec code. (A ghost primitive could be called from places the
+        // participation check does not visit, and a broadcast lemma is applied without a
+        // call; the body of an async function runs where it is awaited, not where it is
+        // called.)
+        if function.x.mode != Mode::Exec || function.x.attrs.is_async {
+            return Err(error(
+                &function.span,
+                format!(
+                    "`#[verifier::{attr_name}(...)]` can be used only on exec functions that are not async"
+                ),
+            ));
+        }
+        if let FunctionKind::TraitMethodImpl { method, .. }
+        | FunctionKind::ForeignTraitMethodImpl { method, .. } = &function.x.kind
+        {
+            // Callers see the role declared in the trait (they may not know the impl),
+            // so an impl can neither add nor change a role.
+            let declared = ctxt.funs.get(method).and_then(|m| m.x.attrs.warp);
+            if declared != Some(*warp) {
+                return Err(error(
+                    &function.span,
+                    format!(
+                        "the `#[verifier::{attr_name}(...)]` role of a trait method must be declared on the method in the trait, and an implementation cannot change it"
+                    ),
+                ));
+            }
+        }
+    }
+    // The roles `primitive` and `uniform` are assumptions about the device and the library's
+    // ghost state. An implementation of a trait method has the role declared in the trait,
+    // so an untrusted implementation of such a method is ruled out as well.
+    let effective_role = match &function.x.kind {
+        FunctionKind::TraitMethodImpl { method, .. }
+        | FunctionKind::ForeignTraitMethodImpl { method, .. } => {
+            ctxt.funs.get(method).and_then(|m| m.x.attrs.warp)
+        }
+        FunctionKind::Static | FunctionKind::TraitMethodDecl { .. } => function.x.attrs.warp,
+    };
+    if effective_role.is_some_and(|r| r.primitive || r.uniform)
+        && ctxt.no_cheating
+        && !ctxt.assumptions_allowed(function)
+    {
+        let msg = error(
+            &function.span,
+            "the roles `primitive` and `uniform` of `#[verifier::warp(...)]`, `#[verifier::block(...)]` and `#[verifier::cluster(...)]` are not allowed with `--no-cheating` outside trusted code",
+        );
+        emit.emit_deferred_err(msg);
+    }
+
+    // With `--no-cheating`, untrusted exec code cannot opt out of termination checking.
+    if function.x.attrs.exec_allows_no_decreases_clause
+        && function.x.mode == Mode::Exec
+        && ctxt.no_cheating
+        && !ctxt.assumptions_allowed(function)
+    {
+        let msg = error(
+            &function.span,
+            "`#[verifier::exec_allows_no_decreases_clause]` not allowed with `--no-cheating`",
         );
         emit.emit_deferred_err(msg);
     }
@@ -2413,5 +2491,6 @@ pub fn check_crate_final(
 
 /// Check the post-merge krate.
 pub fn check_crate_merged(merged_krate: &Krate) -> Result<(), VirErr> {
-    crate::recursive_types::check_recursive_types(merged_krate)
+    crate::recursive_types::check_recursive_types(merged_krate)?;
+    crate::warp_participation::check_krate(merged_krate)
 }

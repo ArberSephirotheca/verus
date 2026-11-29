@@ -1084,6 +1084,18 @@ pub fn function_to_sst(
             ctx.fun = mk_fun_ctx(&function, false);
             let def = crate::ast_to_sst_func::func_def_to_sst(ctx, diagnostics, function, false)?;
             ctx.fun = None;
+            if verifying_owning_bucket && function.x.mode != Mode::Spec {
+                // Structural participation check for SIMT kernels (see warp_participation.rs).
+                // Findings are collected here and reported together by ast_to_sst_krate,
+                // which then fails, so nothing of this bucket is sent to the solver.
+                let findings = crate::warp_participation::check_function(
+                    ctx,
+                    function,
+                    &def.body,
+                    &def.local_decls,
+                );
+                ctx.participation_errors.extend(findings);
+            }
             Some(Arc::new(def))
         }
         _ => None,

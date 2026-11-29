@@ -295,6 +295,41 @@ impl<'a, 'tcx> VisitMod<'a, 'tcx> {
             VerifState::External => VerifState::External,
         };
 
+        // `--no-cheating`: verified code can run an ignored trait impl through the trait
+        // (a generic call, an operator, a drop), so untrusted code cannot have one for a
+        // type that verified code can use. (An impl for a type that is itself marked
+        // external is left to the rules for making such a type usable.)
+        if self.ctxt.cmd_line_args.no_cheating && state_for_this_item == VerifState::External {
+            if let GeneralItem::Item(Item { kind: ItemKind::Impl(impll), .. }) = &general_item {
+                let tcx = self.ctxt.tcx;
+                let self_is_external_type = match tcx.type_of(def_id).skip_binder().kind() {
+                    rustc_middle::ty::TyKind::Adt(adt, _) => {
+                        adt.did().as_local().is_some_and(|local| {
+                            let adt_attrs = tcx.hir_attrs(tcx.local_def_id_to_hir_id(local));
+                            self.ctxt.get_external_attrs(adt_attrs).is_ok_and(|a| a.external)
+                        })
+                    }
+                    _ => false,
+                };
+                if impll.of_trait.is_some() && !self_is_external_type {
+                    match crate::no_cheating::effective_trust(self.ctxt.tcx, def_id) {
+                        Ok(trust) if trust.permits_assumptions() => {}
+                        Ok(_) => {
+                            self.errors.push(crate::util::err_span_bare(
+                                span,
+                                "`#[verifier::external]` on a trait implementation is not allowed with `--no-cheating`: verified code could run it through the trait",
+                            ));
+                            return;
+                        }
+                        Err(err) => {
+                            self.errors.push(err);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
         if matches!(general_item, GeneralItem::ImplItem(_)) && self.in_impl.is_none() {
             self.errors.push(vir::messages::internal_error(
                 &crate::spans::err_air_span(span),

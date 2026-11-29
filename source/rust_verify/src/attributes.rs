@@ -458,6 +458,8 @@ pub(crate) enum Attr {
     TrackedTakeOption,
     AssumeUnsupportedAttributes,
     CreateOpenInvariantCredit,
+    // role in the participation check: `warp(..)`, `block(..)` or `cluster(..)`
+    Warp(vir::ast::WarpAttr),
 }
 
 fn get_trigger_arg(span: Span, attr_tree: &AttrTree) -> Result<u64, VirErr> {
@@ -831,6 +833,63 @@ pub(crate) fn parse_attrs(
                 }
                 AttrTree::Fun(_, arg, None) if arg == "create_open_invariant_credit" => {
                     v.push(Attr::CreateOpenInvariantCredit)
+                }
+                AttrTree::Fun(span, arg, Some(roles))
+                    if arg == "warp" || arg == "block" || arg == "cluster" =>
+                {
+                    // `#[verifier::warp(R)]` / `#[verifier::block(R)]` / `#[verifier::cluster(R)]`
+                    // where R is `primitive`, `convergent`, `uniform` or `primitive, uniform`
+                    // (see warp_participation.rs)
+                    let level = if arg == "warp" {
+                        vir::ast::SimtLevel::Warp
+                    } else if arg == "block" {
+                        vir::ast::SimtLevel::Block
+                    } else {
+                        vir::ast::SimtLevel::Cluster
+                    };
+                    let mut attr = vir::ast::WarpAttr {
+                        level,
+                        primitive: false,
+                        convergent: false,
+                        uniform: false,
+                    };
+                    for role in roles.iter() {
+                        match role {
+                            AttrTree::Fun(_, r, None) if r == "primitive" && !attr.primitive => {
+                                attr.primitive = true
+                            }
+                            AttrTree::Fun(_, r, None) if r == "convergent" && !attr.convergent => {
+                                attr.convergent = true
+                            }
+                            AttrTree::Fun(_, r, None) if r == "uniform" && !attr.uniform => {
+                                attr.uniform = true
+                            }
+                            _ => {
+                                return err_span(
+                                    *span,
+                                    format!(
+                                        "expected `primitive`, `convergent`, `uniform` or `primitive, uniform` for `{arg}`"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    let n = attr.primitive as u32 + attr.convergent as u32 + attr.uniform as u32;
+                    if n == 0 || (attr.convergent && n > 1) {
+                        return err_span(
+                            *span,
+                            format!(
+                                "expected `primitive`, `convergent`, `uniform` or `primitive, uniform` for `{arg}`"
+                            ),
+                        );
+                    }
+                    if v.iter().any(|a| matches!(a, Attr::Warp(_))) {
+                        return err_span(
+                            *span,
+                            "a function can have only one `warp`, `block` or `cluster` role attribute",
+                        );
+                    }
+                    v.push(Attr::Warp(attr))
                 }
                 _ => return err_span(span, "unrecognized verifier attribute"),
             },
@@ -1427,6 +1486,7 @@ pub(crate) struct VerifierAttrs {
     pub(crate) tracked_swap: bool,
     pub(crate) tracked_take_option: bool,
     pub(crate) create_open_invariant_credit: bool,
+    pub(crate) warp: Option<vir::ast::WarpAttr>,
 }
 
 // Check for the `get_field_many_variants` attribute
@@ -1635,6 +1695,7 @@ pub(crate) fn get_verifier_attrs_maybe_check(
         tracked_swap: false,
         tracked_take_option: false,
         create_open_invariant_credit: false,
+        warp: None,
     };
     let mut unsupported_rustc_attr: Option<(String, Span)> = None;
     for attr in parse_attrs(attrs, diagnostics)? {
@@ -1727,6 +1788,7 @@ pub(crate) fn get_verifier_attrs_maybe_check(
             Attr::TrackedSwap => vs.tracked_swap = true,
             Attr::TrackedTakeOption => vs.tracked_take_option = true,
             Attr::CreateOpenInvariantCredit => vs.create_open_invariant_credit = true,
+            Attr::Warp(role) => vs.warp = Some(role),
             _ => {}
         }
     }

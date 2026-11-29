@@ -1619,6 +1619,33 @@ pub struct AutoExtEqual {
     pub invariant: bool,
 }
 
+/// A group of GPU threads that must act together (see warp_participation.rs).
+/// `Cluster < Block < Warp`: control that is uniform across a group is also uniform across
+/// each of the smaller groups it contains.
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SimtLevel {
+    /// all threads of a cluster of thread blocks
+    Cluster,
+    /// all threads of a thread block
+    Block,
+    /// all lanes of a warp
+    Warp,
+}
+
+/// Role of a function in the participation check (see warp_participation.rs),
+/// set by `#[verifier::warp(...)]`, `#[verifier::block(...)]` or `#[verifier::cluster(...)]`
+#[derive(Debug, Serialize, Deserialize, ToDebugSNode, Clone, Copy, PartialEq, Eq)]
+pub struct WarpAttr {
+    pub level: SimtLevel,
+    /// Trusted operation that must be executed by the complete group
+    pub primitive: bool,
+    /// Function that may call primitives; must itself be called by the complete group
+    pub convergent: bool,
+    /// Function whose result is the same in the whole group, provided the complete group
+    /// calls it; its precondition carries the proof obligation
+    pub uniform: bool,
+}
+
 pub type FunctionAttrs = Arc<FunctionAttrsX>;
 #[derive(Debug, Serialize, Deserialize, ToDebugSNode, Default, Clone)]
 pub struct FunctionAttrsX {
@@ -1698,6 +1725,9 @@ pub struct FunctionAttrsX {
     /// Is this the specification for `Pin::new_unchecked`? Calls to this function
     /// are subject to extra restrictions (see `pin_new_unchecked.rs`).
     pub is_pin_new_unchecked: bool,
+    /// Role in the participation check, set by `#[verifier::warp(...)]`,
+    /// `#[verifier::block(...)]` or `#[verifier::cluster(...)]`
+    pub warp: Option<WarpAttr>,
 }
 
 /// Function specification of its invariant mask

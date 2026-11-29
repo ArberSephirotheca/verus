@@ -124,6 +124,9 @@ pub struct Ctx {
     pub name_ctxt: NameCtxt,
     pub fun: Option<FunctionCtx>,
     pub global: GlobalCtx,
+    /// Findings of the structural participation check (see warp_participation.rs)
+    /// for the functions of this bucket, reported together by ast_to_sst_krate
+    pub(crate) participation_errors: Vec<VirErr>,
     // In the very unlikely case where we get sha512 collisions
     // we use this to panic rather than introduce unsoundness.
     // Of course it can be argued that accounting for sha512 collisions
@@ -833,6 +836,7 @@ impl Ctx {
             functions,
             func_map,
             func_sst_map: HashMap::new(),
+            participation_errors: Vec::new(),
             fun_ident_map,
             reveal_groups: krate.reveal_groups.clone(),
             reveal_group_set,
