@@ -1884,6 +1884,49 @@ impl<'k> Walker<'k> {
     }
 }
 
+fn is_return(e: &Expr) -> bool {
+    matches!(e, Expr::Return(r) if r.expr.is_none())
+}
+
+/// An early exit at the top of the body, `if c { ..; return; } REST`, means: the rest runs
+/// only when `c` is false. It is rewritten into exactly that, `if c { .. } else { REST }`, so
+/// that the rest is analysed under the negated condition (and, if it contains a barrier, the
+/// condition is required to be uniform like any other guard around a barrier). A `return`
+/// anywhere else (inside a loop, in a nested branch) stays and is rejected by the walk.
+fn early_exits(stmts: Vec<Stmt>) -> Vec<Stmt> {
+    let mut out = Vec::new();
+    let mut iter = stmts.into_iter();
+    while let Some(stmt) = iter.next() {
+        match stmt {
+            // a `return` that ends the body: nothing follows
+            Stmt::Expr(e, _) if is_return(&e) => return out,
+            Stmt::Expr(Expr::If(mut i), _)
+                if matches!(i.then_branch.stmts.last(), Some(Stmt::Expr(e, _)) if is_return(e))
+                    && !matches!(*i.cond, Expr::Let(_)) =>
+            {
+                i.then_branch.stmts.pop();
+                i.then_branch.stmts = early_exits(std::mem::take(&mut i.then_branch.stmts));
+                let rest: Vec<Stmt> = early_exits(iter.collect());
+                let els: Expr = match i.else_branch.take() {
+                    None => parse_quote!({ #(#rest)* }),
+                    Some((_, e)) => match *e {
+                        Expr::Block(b) => {
+                            let first = early_exits(b.block.stmts);
+                            parse_quote!({ #(#first)* #(#rest)* })
+                        }
+                        other => parse_quote!({ #other #(#rest)* }),
+                    },
+                };
+                i.else_branch = Some((Default::default(), Box::new(els)));
+                out.push(Stmt::Expr(Expr::If(i), None));
+                return out;
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// The result of the inference: the protocol and the body rewritten against the model.
 pub struct Inferred {
     pub protocol: Protocol,
@@ -1922,6 +1965,7 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         fresh: 0,
     };
     let mut body = kernel.body.clone();
+    body.stmts = early_exits(std::mem::take(&mut body.stmts));
     w.block(&mut body);
     let _ = w.kernel;
     if !w.errors.is_empty() {

@@ -1,4 +1,4 @@
-// An early exit.
+// An exit from inside a loop.
 use crate::gpu::*;
 use vstd::prelude::*;
 
@@ -9,8 +9,10 @@ kernel fn k(n: u32, y: &Buf)
         grid_dim() == 1,
         block_dim() <= y.len(),
 {
-    if thread_idx() >= n {
-        return; //~ ERROR[msg:capability `early-exit`]
+    for j in 0..n {
+        if j == thread_idx() {
+            return; //~ ERROR[msg:capability `early-exit`]
+        }
     }
     y[thread_idx()] = 1;
 }

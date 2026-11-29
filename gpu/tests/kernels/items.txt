@@ -10,6 +10,7 @@ KB5      rejected block/indirect_write.rs
 KB6      verifies block/indirect_read.rs
 KB7      verifies block/row_ownership.rs
 KB8      rejected block/racy_row_overlap.rs
+KB9      verifies block/early_exit.rs
 # ---- grid: several blocks, no barrier between them
 KG1      verifies grid/saxpy.rs
 KG2      rejected grid/racy_no_block_offset.rs
@@ -28,6 +29,8 @@ KS6      rejected barrier/racy_uniform_if.rs
 KS7      rejected barrier/tid_guarded_barrier.rs
 KS8      rejected barrier/data_guarded_barrier.rs
 KS9      rejected barrier/loop_tid_bound.rs
+KS10     rejected barrier/early_exit_before_barrier.rs
+KS11     verifies barrier/uniform_early_exit.rs
 # ---- warp: sync_warp and the warp collectives
 KW1      verifies warp/repeated_barrier.rs
 KW2      verifies warp/repeated_syncwarp.rs
