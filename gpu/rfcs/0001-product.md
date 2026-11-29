@@ -25,6 +25,11 @@ A fork of Verus. Our changes are the branch `gpu`, rebased on upstream `main` (t
 maintainer's rule: always the latest Verus). Everything that is not a change to an upstream
 file is under `gpu/` or `source/gpu_kernel/`.
 
+On 2026-11-29 the branch is 13 local commits on upstream `f823b28a`, in the worktree
+`verus-warpdrf` next to the maintainer's Verus checkout. It has not been pushed anywhere;
+where the fork is hosted is the maintainer's to decide (*open*). `gpu/ci/latest-verus.sh`
+is the script for following upstream.
+
 ## What was dropped
 
 Three early library designs, the first compiler prototype, the red-team folders written

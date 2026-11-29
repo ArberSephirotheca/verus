@@ -12,7 +12,8 @@
     "name": "fill",
     "status": "racy"
    }
-  ]
+  ],
+  "barrier_divergence": "attended"
  },
  "launches": [
   {

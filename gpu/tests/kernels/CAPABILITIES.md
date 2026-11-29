@@ -50,5 +50,5 @@ launches (not in the model either), atomics (not modelled).
 ## Checked by the port and not by the reference
 
 Bounds of every access; the launch contract at every host call; arithmetic overflow in
-kernel code; participation at the block barrier (a guard around `sync_threads()` must be
-block-uniform); a positive step.
+kernel code; a positive step. (Participation at the block barrier is checked by both: by
+the port in the same run, by the reference with its separate tool `faial-sync`.)

@@ -12,7 +12,8 @@
     "name": "guarded_syncwarp",
     "status": "not_drf (mem_drf: drf, subgroup_uniformity: undefined_behavior): incomplete participation, not a data race"
    }
-  ]
+  ],
+  "barrier_divergence": "attended"
  },
  "launches": [
   {

@@ -12,7 +12,8 @@
     "name": "relax",
     "status": "drf"
    }
-  ]
+  ],
+  "barrier_divergence": "attended"
  },
  "launches": [
   {

@@ -12,7 +12,8 @@
     "name": "shift",
     "status": "drf"
    }
-  ]
+  ],
+  "barrier_divergence": "attended"
  },
  "launches": [
   {

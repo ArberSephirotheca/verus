@@ -6,13 +6,14 @@
    "--all-dims",
    "--all-levels"
   ],
-  "class": "no-accesses",
+  "class": "nonuniform",
   "kernels": [
    {
     "name": "k",
     "status": "zero-accesses"
    }
-  ]
+  ],
+  "barrier_divergence": "divergent"
  },
  "launches": [
   {
