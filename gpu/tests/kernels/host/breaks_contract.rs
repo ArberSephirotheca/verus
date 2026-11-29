@@ -15,7 +15,7 @@ kernel fn fill(y: &Buf)
 pub fn host() {
     let mut dev = Device::new();
     let y = dev.alloc(64);
-    fill::launch(&mut dev, 1, 128, &y); //~ ERROR[precondition]
+    fill::launch(&mut dev, 1, 128, &y); //~ ERROR[msg:launch of `fill`: the kernel requires `block_dim() <= y.len()`, and this launch does n]
 }
 
 } // verus!

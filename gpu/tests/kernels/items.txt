@@ -5,12 +5,16 @@
 KB1      verifies block/saxpy_one_block.rs
 KB2      rejected block/racy_saxpy.rs
 KB3      rejected block/out_of_bounds.rs
-KB4      rejected block/host_breaks_contract.rs
 KB5      rejected block/indirect_write.rs
 KB6      verifies block/indirect_read.rs
 KB7      verifies block/row_ownership.rs
 KB8      rejected block/racy_row_overlap.rs
 KB9      verifies block/early_exit.rs
+# ---- host: the launch contract at the host's call
+KH1      rejected host/breaks_contract.rs
+KH2      rejected host/same_buffer_twice.rs
+KH3      rejected host/foreign_buffer.rs
+KH4      rejected host/wrong_shape.rs
 # ---- grid: several blocks, no barrier between them
 KG1      verifies grid/saxpy.rs
 KG2      rejected grid/racy_no_block_offset.rs
@@ -40,6 +44,7 @@ KW5      rejected warp/fig1_mm_ids.rs
 KW6      verifies warp/fig1_fixed.rs
 KW7      rejected warp/tid_guarded_syncwarp.rs
 KW8      rejected warp/racy_repeated_barrier_sites.rs
+KW9      verifies warp/shuffle_reduction.rs
 # ---- faial: kernels after faial-subgroup's own examples (examples/drf), same names
 KF1      verifies faial/one_write_per_thread.rs
 KF2      rejected faial/loop1.rs
