@@ -13,7 +13,7 @@ kernel fn fill(n: u32, a: &Buf)
         n <= a.len(),
 {
     for i in (thread_idx()..n).step_by(block_dim() - 1) {
-        a[i] = i; //~ ERROR[msg:data race: the store at line 16 and the store at line 16 can touch the same cell of `a`]
+        a[i] = i; //~ ERROR[msg:can touch the same cell of `a` from two threads in the same phase]
     }
 }
 

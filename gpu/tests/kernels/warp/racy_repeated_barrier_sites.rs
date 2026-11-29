@@ -14,6 +14,7 @@
 //   }
 // In every iteration all threads load row_state[0] and thread 0 stores it, with only a
 // reduction in between.
+//@ oracle: --subgroup-size=32 --block-dim=32
 use crate::gpu::*;
 use vstd::prelude::*;
 
@@ -35,7 +36,7 @@ kernel fn repeated_barrier_sites(iterations: u32, output: &Buf)
         let previous = row_state[0];
         value = reduce_sum(previous.wrapping_add(thread_idx()));
         if thread_idx() == 0 {
-            row_state[0] = value; //~ ERROR[msg:data race: the store at line 38 and the load at line 35 can touch the same cell of `row_state`]
+            row_state[0] = value; //~ ERROR[msg:can touch the same cell of `row_state` from two threads in the same phase]
         }
         sync_threads();
     }

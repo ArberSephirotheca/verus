@@ -13,7 +13,7 @@ kernel fn scatter(a: &Buf, out: &Buf)
 {
     let target = a[thread_idx()];
     if target < 64 {
-        out[target] = thread_idx(); //~ ERROR[bounds] //~ ERROR[msg:data race: the store at line 16 and the store at line 16 can touch the same cell of `out`]
+        out[target] = thread_idx(); //~ ERROR[bounds] //~ ERROR[msg:can touch the same cell of `out` from two threads in the same phase]
     }
 }
 

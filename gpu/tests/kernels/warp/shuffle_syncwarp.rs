@@ -8,6 +8,7 @@
 //   }
 // The store is in warp phase 0, the loads in warp phase 1. A warp barrier orders the
 // threads of one warp only, hence the launch fact "one warp per block".
+//@ oracle: --subgroup-size=32 --block-dim=32
 use crate::gpu::*;
 use vstd::prelude::*;
 

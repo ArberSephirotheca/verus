@@ -6,6 +6,7 @@
 //     output[threadIdx.x] = scratch[0] + value;
 //   }
 // A shuffle orders no memory access: the store and the loads are in the same phase.
+//@ oracle: --subgroup-size=32 --block-dim=32
 use crate::gpu::*;
 use vstd::prelude::*;
 
@@ -19,7 +20,7 @@ kernel fn shuffle_does_not_order_memory(output: &Buf)
 {
     let scratch = shared_buf(1);
     if thread_idx() == 0 {
-        scratch[0] = 1; //~ ERROR[msg:data race: the store at line 22 and the load at line 25 can touch the same cell of `scratch`]
+        scratch[0] = 1; //~ ERROR[msg:can touch the same cell of `scratch` from two threads in the same phase]
     }
     let value = shfl(thread_idx(), 0);
     output[thread_idx()] = scratch[0].wrapping_add(value);

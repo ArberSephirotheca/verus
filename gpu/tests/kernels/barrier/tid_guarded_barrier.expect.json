@@ -1,0 +1,43 @@
+{
+ "case": "barrier/tid_guarded_barrier.rs",
+ "reference": {
+  "commit": "3b41f9c13b88cb878ef7d1a1b76820eb87797494",
+  "flags": [
+   "--all-dims",
+   "--all-levels"
+  ],
+  "class": "no-accesses",
+  "kernels": [
+   {
+    "name": "k",
+    "status": "zero-accesses"
+   }
+  ]
+ },
+ "launches": [
+  {
+   "launch": {
+    "block_dim": 4,
+    "grid_dim": 2,
+    "params": {}
+   },
+   "events": []
+  },
+  {
+   "launch": {
+    "block_dim": 3,
+    "grid_dim": 1,
+    "params": {}
+   },
+   "events": []
+  },
+  {
+   "launch": {
+    "block_dim": 34,
+    "grid_dim": 1,
+    "params": {}
+   },
+   "events": []
+  }
+ ]
+}

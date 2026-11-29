@@ -1,0 +1,52 @@
+{
+ "case": "unsupported/nested_barrier_loops.rs",
+ "reference": {
+  "commit": "3b41f9c13b88cb878ef7d1a1b76820eb87797494",
+  "flags": [
+   "--all-dims",
+   "--all-levels"
+  ],
+  "class": "no-accesses",
+  "kernels": [
+   {
+    "name": "k",
+    "status": "zero-accesses"
+   }
+  ]
+ },
+ "launches": [
+  {
+   "launch": {
+    "block_dim": 4,
+    "grid_dim": 2,
+    "params": {
+     "m": 5,
+     "n": 5
+    }
+   },
+   "events": []
+  },
+  {
+   "launch": {
+    "block_dim": 3,
+    "grid_dim": 1,
+    "params": {
+     "m": 2,
+     "n": 2
+    }
+   },
+   "events": []
+  },
+  {
+   "launch": {
+    "block_dim": 34,
+    "grid_dim": 1,
+    "params": {
+     "m": 3,
+     "n": 3
+    }
+   },
+   "events": []
+  }
+ ]
+}

@@ -11,7 +11,7 @@ kernel fn relax(n: u32, x: &Buf, out: &Buf)
         block_dim() <= x.len(),
         block_dim() <= out.len(),
 {
-    x[thread_idx()] = 1; //~ ERROR[msg:data race: the store at line 14 and the load at line 19 can touch the same cell of `x`]
+    x[thread_idx()] = 1; //~ ERROR[msg:can touch the same cell of `x` from two threads in the same phase]
     if n > 4 {
         sync_threads();
     }

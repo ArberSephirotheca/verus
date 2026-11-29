@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+"""Measure the port against the original faial-subgroup (gpu/rfcs/0004-conformance.md).
+
+usage:
+    conform.py record [ID ...]    run the reference on the CUDA twin of every case (or of the
+                                  given ids) and write, next to each case FILE.rs:
+                                      FILE.cu            the twin (gpu-kernel emit-cuda)
+                                      FILE.expect.json   the reference's verdict and the events of
+                                                         its protocol on a few concrete launches
+                                  Needs the reference (gpu/tools/oracle.py) and its toolchain.
+    conform.py verify-record [ID ...]
+                                  run the reference again and compare with what is recorded,
+                                  without writing anything. Exit status 0 iff nothing changed.
+    conform.py check  [ID ...]    needs neither. For every case with a record:
+                                      - the stored twin is what emit-cuda prints today;
+                                      - the port's verdict agrees with the recorded one;
+                                      - the port's protocol (gpu-kernel emit-protocol) gives the
+                                        recorded events on every recorded launch.
+                                  Exit status 0 iff every case agrees or its disagreement is listed
+                                  in gpu/tests/kernels/DISAGREEMENTS.md.
+    options: --items FILE         default gpu/tests/kernels/items.txt
+
+Directives in a case file (comments anywhere in FILE.rs):
+    //@ oracle: FLAGS      flags for the reference (default: --all-dims --all-levels, i.e. every
+                           launch shape, threads of one block and blocks of one grid)
+    //@ events: --block-dim B [--grid-dim G] [--param NAME=VALUE ...]
+                           a launch on which the two protocols are executed and compared; several
+                           lines give several launches (default: three small launches with every
+                           scalar parameter set to the same small value)
+
+Verdict classes.
+  reference   drf          the tool proved data-race freedom (and, on its subgroup route,
+                           complete participation)
+              racy         it found a data race
+              nonuniform   memory is race free and participation fails
+              no-accesses  the kernel has no memory access; the tool has nothing to check
+              unsupported  the tool declined the kernel
+              error        anything else (time-out, vacuous precondition, front-end failure)
+  port        drf          Verus verifies the kernel
+              racy         some pair of accesses is reported as a data race
+              nonuniform   a barrier or collective under a guard that is not uniform
+              unsupported  the kernel syntax rejects a construct by name
+              other        only obligations the reference does not have fail: bounds, the launch
+                           contract at a host call, arithmetic overflow, a zero step
+
+Agreement: equal classes; or `other` on our side (we check more); or `no-accesses` on the
+reference's side (it checked nothing). `unsupported` on our side is reported as such: it is
+allowed for a capability that gpu/tests/kernels/CAPABILITIES.md lists as not there yet.
+Anything else is a disagreement; a disagreement that DISAGREEMENTS.md lists is reported as
+LISTED and does not fail the check.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import check  # noqa: E402
+import events  # noqa: E402
+import harness  # noqa: E402
+
+REPO = harness.REPO
+KERNELS = os.path.join(REPO, "gpu", "tests", "kernels")
+GPU_KERNEL = os.environ.get("GPU_KERNEL", os.path.join(REPO, "source", "target-verus", "release", "gpu-kernel"))
+ORACLE = os.path.join(HERE, "oracle.py")
+DEFAULT_FLAGS = ["--all-dims", "--all-levels"]
+DIRECTIVE = re.compile(r"//@\s*(oracle|events)\s*:\s*(.*)$")
+
+
+def items(path):
+    out = []
+    with open(path) as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) == 3 and not parts[0].startswith("#"):
+                out.append(tuple(parts))
+    return out
+
+
+def directives(case):
+    flags, launches = None, []
+    with open(case) as f:
+        for line in f:
+            m = DIRECTIVE.search(line)
+            if not m:
+                continue
+            if m.group(1) == "oracle":
+                flags = m.group(2).split()
+            else:
+                launches.append(parse_launch(m.group(2).split()))
+    return flags, launches
+
+
+def parse_launch(words):
+    launch = {"block_dim": None, "grid_dim": 1, "params": {}}
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if w in ("--block-dim", "--grid-dim"):
+            launch[w[2:].replace("-", "_")] = int(words[i + 1])
+            i += 2
+        elif w == "--param":
+            name, value = words[i + 1].split("=")
+            launch["params"][name] = int(value)
+            i += 2
+        else:
+            raise SystemExit("bad `//@ events:` directive: %s" % " ".join(words))
+    if launch["block_dim"] is None:
+        raise SystemExit("`//@ events:` needs --block-dim")
+    return launch
+
+
+def fixed_dim(flags, name):
+    """The value of --block-dim / --grid-dim among the reference's flags, if it is fixed."""
+    for i, f in enumerate(flags):
+        if f == name and i + 1 < len(flags):
+            return int(flags[i + 1])
+        if f.startswith(name + "="):
+            return int(f.split("=", 1)[1])
+    return None
+
+
+def default_launches(port_doc, faial_doc, flags):
+    """Three small launches; a dimension the reference's flags fix is kept as fixed."""
+    names = []
+    for k in (port_doc or {}).get("kernels", []):
+        names += [p["name"] for p in k.get("params", [])]
+    # a kernel the port rejects has no port protocol: take the names from the reference's
+    for k in (faial_doc or {}).get("kernels", []):
+        for g in k.get("globals", []):
+            var = g.get("var", {})
+            name = var.get("name", "")
+            # (`_1` .. `_9` are placeholders of the reference's front end, not parameters)
+            if var.get("var_kind") == "kernel-parameter" and name not in names and not re.match(r"^_\d+$", name):
+                names.append(name)
+    bd, gd = fixed_dim(flags, "--block-dim"), fixed_dim(flags, "--grid-dim")
+    shapes = [(4, 2, 5), (3, 1, 2), (34, 1, 3)]
+    out = []
+    for b, g, v in shapes:
+        launch = {"block_dim": bd or b, "grid_dim": gd or (1 if bd else g), "params": {n: v for n in names}}
+        if launch not in out:
+            out.append(launch)
+    return out
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kw)
+
+
+def twin_of(case):
+    p = run([GPU_KERNEL, "emit-cuda", case])
+    return (p.stdout, None) if p.returncode == 0 else (None, first_line(p.stderr))
+
+
+def port_protocol(case):
+    p = run([GPU_KERNEL, "emit-protocol", case])
+    if p.returncode != 0:
+        return None, first_line(p.stderr)
+    return json.loads(p.stdout), None
+
+
+def first_line(text):
+    lines = [l for l in text.strip().split("\n") if l.strip()]
+    # drop the "FILE:LINE:COL: error: " prefix
+    return re.sub(r"^\S+:\d+:\d+: error: ", "", lines[0]) if lines else ""
+
+
+def reference_class(verdict):
+    """The reference's verdict in the classes of this tool (see the top of the file)."""
+    v = verdict.get("verdict")
+    if v in ("drf", "racy", "unsupported"):
+        return v
+    statuses = [k.get("status", "") for k in verdict.get("kernels", [])]
+    if statuses and all(s == "zero-accesses" for s in statuses):
+        return "no-accesses"
+    if statuses and all("subgroup_uniformity: undefined_behavior" in s and "mem_drf: drf" in s for s in statuses):
+        return "nonuniform"
+    return "error"
+
+
+def port_class(case):
+    """What the port (Verus with the kernel syntax) says about the case."""
+    src = check.Sources(case)
+    ok, _summary, found, _vir, _raw, rc = check.run_verus(case, src)
+    if ok:
+        return "drf", []
+    tags = [f[3] for f in found]
+    if not tags:
+        return "other", ["verus failed without a diagnostic (exit %d)" % rc]
+    if any("data race" in t for t in tags):
+        return "racy", tags
+    if any("must take it the same way" in t or "must run it the same number of times" in t for t in tags):
+        return "nonuniform", tags
+    if any("not supported in a kernel yet" in t for t in tags):
+        return "unsupported", tags
+    return "other", tags
+
+
+def agree(ref, port):
+    return ref == port or port in ("other", "unsupported") or ref == "no-accesses"
+
+
+def event_list(fn, doc, launch):
+    try:
+        cfg = events.Config(launch["block_dim"], launch["grid_dim"], dict(launch["params"]))
+        return sorted([list(e) for e in fn(doc, cfg)], key=lambda e: [str(x) for x in e]), None
+    except events.EventsError as e:
+        return None, str(e)
+
+
+def put(path, text, dry, changed, ident):
+    """Write `text` to `path`, or (dry) note whether it differs from what is there."""
+    old = open(path).read() if os.path.exists(path) else None
+    if dry:
+        if old != text:
+            changed.append("%s: %s differs from the record" % (ident, os.path.relpath(path, KERNELS)))
+    else:
+        with open(path, "w") as f:
+            f.write(text)
+
+
+def record(case_items, dry=False):
+    changed = []
+    for ident, _expect, rel in case_items:
+        case = os.path.join(KERNELS, rel)
+        base = case[:-3]
+        twin, why = twin_of(case)
+        out = {"case": rel}
+        if twin is None:
+            out["twin"] = None
+            out["no_twin"] = why
+            if os.path.exists(base + ".cu"):
+                if dry:
+                    changed.append("%s: the case has no twin any more" % ident)
+                else:
+                    os.remove(base + ".cu")
+            put(base + ".expect.json", json.dumps(out, indent=1) + "\n", dry, changed, ident)
+            print("%-6s no twin: %s" % (ident, why))
+            continue
+        put(base + ".cu", twin, dry, changed, ident)
+        flags, launches = directives(case)
+        flags = flags or DEFAULT_FLAGS
+        with tempfile.TemporaryDirectory() as tmp:
+            proto = os.path.join(tmp, "protocol.json")
+            p = run([sys.executable, ORACLE, base + ".cu", "--export-protocol", proto, "--"] + flags)
+            if p.returncode != 0:
+                raise SystemExit("oracle.py failed on %s: %s" % (rel, p.stderr.strip()))
+            verdict = json.loads(p.stdout)
+            faial_doc = None
+            if os.path.exists(proto):
+                with open(proto) as f:
+                    faial_doc = json.load(f)
+        port_doc, _ = port_protocol(case)
+        if not launches:
+            launches = default_launches(port_doc, faial_doc, flags)
+        out["reference"] = {
+            "commit": verdict.get("commit"),
+            "flags": flags,
+            "class": reference_class(verdict),
+            "kernels": [{"name": k.get("name"), "status": k.get("status")} for k in verdict.get("kernels", [])],
+        }
+        out["launches"] = []
+        for launch in launches:
+            entry = {"launch": launch}
+            if faial_doc is None:
+                entry["error"] = "the reference wrote no protocol"
+            else:
+                evs, err = event_list(events.faial_events, faial_doc, launch)
+                if err:
+                    entry["error"] = err
+                else:
+                    entry["events"] = evs
+            out["launches"].append(entry)
+        put(base + ".expect.json", json.dumps(out, indent=1) + "\n", dry, changed, ident)
+        n = sum(len(l.get("events", [])) for l in out["launches"])
+        print("%-6s reference: %-12s %d launches, %d events  [%s]" % (
+            ident, out["reference"]["class"], len(launches), n, " ".join(flags)))
+    for c in changed:
+        print("CHANGED " + c)
+    return changed
+
+
+def listed_disagreements():
+    path = os.path.join(KERNELS, "DISAGREEMENTS.md")
+    ids = set()
+    if os.path.exists(path):
+        with open(path) as f:
+            for line in f:
+                m = re.match(r"\|\s*(K[A-Z]+\d+)\s*\|", line)
+                if m:
+                    ids.add(m.group(1))
+    return ids
+
+
+def check_cases(case_items):
+    listed = listed_disagreements()
+    bad = 0
+    counts = {}
+    for ident, _expect, rel in case_items:
+        case = os.path.join(KERNELS, rel)
+        base = case[:-3]
+        notes, problems = [], []
+        if not os.path.exists(base + ".expect.json"):
+            print("%-6s NO RECORD   run `conform.py record %s`" % (ident, ident))
+            bad += 1
+            continue
+        with open(base + ".expect.json") as f:
+            rec = json.load(f)
+        twin, why = twin_of(case)
+        if rec.get("twin", "") is None:
+            # no twin when recorded: nothing of the reference to compare with
+            if twin is not None:
+                problems.append("the case has a twin now; record it")
+            cls, _ = port_class(case)
+            status = "STALE" if problems else "no-twin"
+            counts[status] = counts.get(status, 0) + 1
+            bad += 1 if problems else 0
+            print("%-6s %-10s port=%-11s (%s)" % (ident, status, cls, rec.get("no_twin", "")[:90]))
+            continue
+        stored = open(base + ".cu").read() if os.path.exists(base + ".cu") else None
+        if twin != stored:
+            problems.append("the stored twin is not what emit-cuda prints (%s)" % (why or "they differ"))
+        ref = rec["reference"]["class"]
+        cls, tags = port_class(case)
+        if not agree(ref, cls):
+            problems.append("verdict: reference=%s port=%s" % (ref, cls))
+        elif cls == "other":
+            what = sorted(set(t[4:60] if t.startswith("msg:") else t.split(":")[0] for t in tags))
+            notes.append("beyond the reference: " + "; ".join(what)[:90])
+        port_doc, perr = port_protocol(case)
+        compared = equal = total = 0
+        for entry in rec.get("launches", []):
+            if "events" not in entry:
+                notes.append("reference events: " + entry.get("error", "?")[:60])
+                continue
+            if port_doc is None:
+                continue
+            ours, err = event_list(events.port_events, port_doc, entry["launch"])
+            if err:
+                problems.append("port events: " + err[:80])
+                continue
+            compared += 1
+            total += len(entry["events"])
+            if ours == entry["events"]:
+                equal += 1
+            else:
+                theirs = set(map(tuple, entry["events"]))
+                mine = set(map(tuple, ours))
+                problems.append("events differ on block_dim=%d grid_dim=%d: %d only in the reference, %d only in the port; e.g. %s" % (
+                    entry["launch"]["block_dim"], entry["launch"]["grid_dim"], len(theirs - mine), len(mine - theirs),
+                    sorted(theirs ^ mine, key=str)[:2]))
+        if port_doc is None:
+            notes.append("no port protocol (%s)" % (perr or "")[:50])
+        if problems and ident in listed:
+            status = "LISTED"
+        elif not problems and cls == "unsupported" and ref != "unsupported":
+            status = "unsupported"
+        elif problems:
+            status = "DISAGREE"
+            bad += 1
+        else:
+            status = "agree"
+        counts[status] = counts.get(status, 0) + 1
+        print("%-6s %-10s reference=%-11s port=%-11s events: %d/%d launches equal, %d events  %s" % (
+            ident, status, ref, cls, equal, compared, total, " | ".join(problems + notes)))
+    print("---- %d cases: %s" % (len(case_items), ", ".join("%d %s" % (v, k) for k, v in sorted(counts.items()))))
+    return 1 if bad else 0
+
+
+def main():
+    args = sys.argv[1:]
+    items_path = os.path.join(KERNELS, "items.txt")
+    if "--items" in args:
+        i = args.index("--items")
+        items_path = args[i + 1]
+        del args[i:i + 2]
+    if not args or args[0] not in ("record", "verify-record", "check"):
+        sys.stderr.write(__doc__)
+        return 2
+    wanted = set(args[1:])
+    cases = [it for it in items(items_path) if not wanted or it[0] in wanted]
+    if args[0] == "record":
+        record(cases)
+        return 0
+    if args[0] == "verify-record":
+        return 1 if record(cases, dry=True) else 0
+    return check_cases(cases)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,43 @@
+# Where the port and the reference disagree
+
+One row per case on which `gpu/tools/conform.py check` finds the port (Verus with the kernel
+syntax) and the reference (faial-subgroup at the commit in each case's `.expect.json`) in
+different verdict classes, or their protocols giving different events. The case stays as it
+is; the row says what each side reports and how the difference is classified:
+
+- **port**: a bug in the port, to be fixed;
+- **reference**: a bug or a limitation of the reference;
+- **intended**: the two are meant to differ, for the stated reason.
+
+A classification is a proposal until the maintainer has confirmed it (column *Confirmed*).
+Only the maintainer closes a row as *intended*.
+
+| Case | What | Reference | Port | Proposed class | Confirmed |
+|---|---|---|---|---|---|
+| KG2 | `grid/racy_no_block_offset.rs`: every block stores the literal `1` to `y[threadIdx.x]` | `drf`: two stores of the same literal are taken not to conflict (the `payload` of a write in its protocol) | `racy`: two blocks store to the same cell and nothing orders them | intended? The model (`gpu/lib/gpu.rs`) follows Condition 1 as written: any two stores to one cell in one phase conflict. Whether same-value stores should be allowed is a question about WarpDRF itself. With a stored value that is not a literal the reference reports the race too (checked: `y[threadIdx.x] = threadIdx.x + blockIdx.x` is `racy` under `--all-dims --all-levels`). | no |
+| KS8 | `barrier/data_guarded_barrier.rs`: `__syncthreads()` under `if (flag[0] > 0)` | `drf` (ordinary route: memory only) | `nonuniform`: the guard of a barrier must be the same in every thread of the block, and a value loaded from memory is not known to be | intended: the port checks participation at the block barrier (Condition 2), which the reference's ordinary route does not. The kernel may well be fine in practice (every thread loads the same cell, nobody stores to it); proving that needs the "stable value" reasoning of the model, which the kernel syntax does not offer yet. | no |
+| KS10 | `barrier/early_exit_before_barrier.rs`: `if (threadIdx.x >= n) return;` before `__syncthreads()` | `drf` (ordinary route: memory only) | `nonuniform`: some threads leave before the barrier | intended: as KS8. Here the kernel is wrong for `n < blockDim.x`. | no |
+
+## Observations about the reference that are not disagreements of a case
+
+Found while building the comparison; they affect how its verdicts are read. Nothing in
+faial-subgroup was changed.
+
+1. **Launch shape.** Without `--all-dims` the reference fixes `blockDim` (default 1024) and
+   `gridDim`, and without `--all-levels` it checks one block only. The suite therefore runs it
+   with `--all-dims --all-levels`: every launch shape the twin's `__assume`s allow, threads of
+   one block and blocks of one grid.
+2. **Subgroup route and `--all-dims`.** With `--subgroup-size=32 --all-dims` the memory
+   obligations do not carry the kernel's `__assume(blockDim.y == 1 && blockDim.z == 1)`, and
+   `warp/repeated_barrier` is reported racy with two threads that differ only in
+   `threadIdx.y`. With `--block-dim=32`, as in the reference's own tests, it is `drf`. The
+   warp cases are therefore recorded with `--subgroup-size=32 --block-dim=32`.
+3. **Kernels without memory accesses** are reported as "nothing to check" (exit status 1 in
+   text mode), also when they contain barriers; the port verifies their participation.
+4. From the report of the tool-building agent, each reproduced with the reference's binary:
+   a halving loop that does not start at a power of two (`for (s = 6; s > 0; s >>= 1)`) is
+   analysed as "powers of two in range" (one missed race and one false alarm constructed);
+   an unsigned wrap-around in a guard (`threadIdx.x - 1 < 1`) is not modelled in the default
+   logic (one false alarm, and one missed race that `--logic QF_AUFBV` also misses); with the
+   solver time limit `-t` the verdict of `drf-cav21.cu` was not reproducible across two runs.
+   The files are in the session's scratch directory and are not part of this tree.
