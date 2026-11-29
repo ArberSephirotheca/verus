@@ -425,6 +425,7 @@ impl Printer<'_> {
                 self.block(&b.block, indent + 1, out);
                 Self::line(indent, "}", out);
             }
+            Expr::Return(r) if r.expr.is_none() => Self::line(indent, "return;", out),
             // specification code has no counterpart
             Expr::Assert(_) | Expr::Assume(_) | Expr::AssertForall(_) | Expr::RevealHide(_) => {}
             Expr::Unary(u) if matches!(u.op, UnOp::Proof(_)) => {}
