@@ -162,3 +162,195 @@ pub fn analyse_items(items: &[Item]) -> Vec<Result<Analysed, Vec<Error>>> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sym::{self, Names};
+
+    /// The kernel in `src` (the body of a `verus!` block), analysed.
+    fn analysed(src: &str) -> Analysed {
+        let tokens = preprocess(src.parse().expect("the source lexes"));
+        let items = verus_syn::parse2::<Items>(tokens).expect("the source parses").0;
+        let mut found = analyse_items(&items);
+        assert_eq!(found.len(), 1, "one kernel");
+        match found.remove(0) {
+            Ok(a) => a,
+            Err(e) => panic!(
+                "rejected: {}",
+                e.iter().map(|x| x.msg.clone()).collect::<Vec<_>>().join("; ")
+            ),
+        }
+    }
+
+    fn rejection(src: &str) -> String {
+        let tokens = preprocess(src.parse().unwrap());
+        let items = verus_syn::parse2::<Items>(tokens).unwrap().0;
+        match analyse_items(&items).remove(0) {
+            Ok(_) => panic!("accepted"),
+            Err(e) => e.iter().map(|x| x.msg.clone()).collect::<Vec<_>>().join("; "),
+        }
+    }
+
+    /// A value of the protocol as text, with loop variables by name.
+    fn text(a: &Analysed, s: &sym::Sym) -> String {
+        let p = &a.inferred.protocol;
+        let var = |v: usize| p.binders[v].name.clone();
+        sym::verus(s, &Names { launch: "l", tid: "tid", warp: None, var: &var, param_prefix: "" })
+    }
+
+    #[test]
+    fn index_and_guard_of_saxpy() {
+        let a = analysed(
+            "kernel fn saxpy(n: u32, x: &Buf, y: &Buf) {
+                let i = block_idx() * block_dim() + thread_idx();
+                if i < n { y[i] = x[i]; }
+            }",
+        );
+        let p = &a.inferred.protocol;
+        assert_eq!(p.sites.len(), 2);
+        let store = p.sites.iter().find(|s| s.mode == infer::Mode::Write).unwrap();
+        assert_eq!(store.buf, "y");
+        assert_eq!(
+            text(&a, store.index.as_ref().unwrap()),
+            "((tid as int) + ((l.bdim as int) * (l.bidx as int)))"
+        );
+        assert_eq!(store.guards.len(), 1);
+        assert_eq!(text(&a, &store.bp), "0int");
+    }
+
+    #[test]
+    fn phases_in_a_barrier_loop() {
+        let a = analysed(
+            "kernel fn k(n: u32, x: &Buf, y: &Buf) {
+                for r in 0..n {
+                    y[thread_idx()] = 1;
+                    sync_threads();
+                    x[thread_idx()] = y[thread_idx()];
+                    sync_threads();
+                }
+                x[0] = 2;
+            }",
+        );
+        let p = &a.inferred.protocol;
+        let phases: Vec<String> = p.sites.iter().map(|s| text(&a, &s.bp)).collect();
+        assert_eq!(
+            phases,
+            [
+                "(2int * (r as int))",
+                "((2int * (r as int)) + 1int)",
+                "((2int * (r as int)) + 1int)",
+                "(2int * (n as int))"
+            ]
+        );
+        // the schedule of one iteration: the guard and two barriers
+        assert_eq!(text(&a, &infer::sched_len(&p.block)), "((3int * (n as int)) + 1int)");
+    }
+
+    #[test]
+    fn a_literal_assigned_in_a_branch_keeps_the_branch_condition() {
+        // found by the comparison with the reference (case KF18): `flag = 1` has no type of its
+        // own, and merging it with the declared `u32` used to forget the value altogether
+        let a = analysed(
+            "kernel fn k(y: &Buf) {
+                let i = thread_idx();
+                let mut flag: u32 = 0;
+                if i % 2 != 0 { flag = 1; }
+                if flag != 0 { y[i + 1] = i; }
+            }",
+        );
+        let store = &a.inferred.protocol.sites[0];
+        assert_eq!(store.guards.len(), 1, "the store is conditional");
+        assert!(text(&a, &store.guards[0]).contains("% 2int"), "{}", text(&a, &store.guards[0]));
+    }
+
+    #[test]
+    fn a_variable_advanced_by_the_loop_is_known() {
+        let a = analysed(
+            "kernel fn k(rounds: u32, buf: &Buf) {
+                let mut base = thread_idx();
+                for t in 0..rounds { buf[base] = 1; base += block_dim(); }
+                buf[base] = 2;
+            }",
+        );
+        let p = &a.inferred.protocol;
+        assert_eq!(
+            text(&a, p.sites[0].index.as_ref().unwrap()),
+            "((tid as int) + ((l.bdim as int) * (t as int)))"
+        );
+        assert_eq!(
+            text(&a, p.sites[1].index.as_ref().unwrap()),
+            "((tid as int) + ((rounds as int) * (l.bdim as int)))"
+        );
+    }
+
+    #[test]
+    fn a_step_makes_the_iteration_count_the_loop_variable() {
+        let a = analysed(
+            "kernel fn k(n: u32, a: &Buf) {
+                for i in (thread_idx()..n).step_by(block_dim()) { a[i] = i; }
+            }",
+        );
+        let p = &a.inferred.protocol;
+        assert_eq!(
+            text(&a, p.sites[0].index.as_ref().unwrap()),
+            "((tid as int) + ((l.bdim as int) * (i_k as int)))"
+        );
+        assert_eq!(p.binders[p.sites[0].binders[0]].lo, Some(sym::int(0)));
+    }
+
+    #[test]
+    fn a_loaded_index_is_any_cell() {
+        let a = analysed("kernel fn k(a: &Buf, out: &Buf) { out[a[thread_idx()]] = 1; }");
+        let p = &a.inferred.protocol;
+        assert!(p.sites.iter().find(|s| s.buf == "out").unwrap().index.is_none());
+    }
+
+    #[test]
+    fn what_is_not_supported_is_rejected_by_name() {
+        let r = rejection(
+            "kernel fn k(n: u32) { let mut i: u32 = 0; while i < n { sync_threads(); i = i + 1; } }",
+        );
+        assert!(r.contains("capability `while-barrier`"), "{}", r);
+        let r = rejection("kernel fn k() { if thread_idx() < 16 { sync_threads(); } }");
+        assert!(r.contains("depends on the thread index"), "{}", r);
+        let r = rejection(
+            "kernel fn k(n: u32, m: u32) { for r in 0..n { for j in 0..m { sync_threads(); } } }",
+        );
+        assert!(r.contains("capability `nested-barrier-loops`"), "{}", r);
+    }
+
+    #[test]
+    fn the_twin_says_what_the_kernel_says() {
+        let tokens = preprocess(
+            "kernel fn k(n: u32, a: &Buf) requires n <= a.len(), grid_dim() == 1 {
+                let s = shared_buf(8);
+                if thread_idx() >= n { return; }
+                for i in (thread_idx()..n).step_by(block_dim()) { a[i] = s[0].wrapping_add(i); }
+                sync_threads();
+            }"
+            .parse()
+            .unwrap(),
+        );
+        let items = verus_syn::parse2::<Items>(tokens).unwrap().0;
+        let k = parse_items(&items).remove(0).ok().unwrap();
+        let twin = cuda::emit(&k).ok().unwrap();
+        let expected = "\
+__global__ void k(unsigned int n, unsigned int *a) {
+  __assume(blockDim.y == 1 && blockDim.z == 1);
+  __assume(gridDim.y == 1 && gridDim.z == 1);
+  // not a fact about the launch in C: n <= a.len()
+  __assume(((unsigned long)gridDim.x == 1ul));
+  __shared__ unsigned int s[8];
+  if (threadIdx.x >= n) {
+    return;
+  }
+  for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) {
+    a[i] = (s[0] + i);
+  }
+  __syncthreads();
+}
+";
+        assert_eq!(twin, expected);
+    }
+}

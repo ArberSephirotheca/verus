@@ -687,7 +687,13 @@ fn put_json(s: &Sym, vn: &dyn Fn(usize) -> String, out: &mut String) {
         Sym::Bool(b) => {
             let _ = write!(out, "{{\"kind\": \"bool\", \"value\": {}}}", b);
         }
-        Sym::Param(p) | Sym::Flag(p) => var(p, "kernel-parameter", out),
+        Sym::Param(p) => var(p, "kernel-parameter", out),
+        // a `bool` parameter is a condition: it is not zero
+        Sym::Flag(p) => {
+            out.push_str("{\"kind\": \"rel\", \"op\": \"ne\", \"lhs\": ");
+            var(p, "kernel-parameter", out);
+            out.push_str(", \"rhs\": {\"kind\": \"num\", \"value\": 0}}");
+        }
         Sym::Tid => var("threadIdx.x", "gpu-runtime", out),
         Sym::Warp => {
             out.push_str("{\"kind\": \"binary\", \"op\": \"div\", \"lhs\": ");

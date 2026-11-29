@@ -55,6 +55,12 @@ and records the guard as an event. For a counted loop that contains events it fi
 on a copy, how far one iteration advances each counter; inside the loop the counters are then
 `at entry + (v - lo) * per_iteration`, which is also the loop invariant it writes.
 
+A local that a counted loop advances by the same amount in every iteration (`base +=
+block_dim();` once, at the top level of the body) is known inside the loop as `start + (v -
+lo) * step`, and the expansion writes that as a loop invariant. `x & (2^k - 1)` is known as
+`x % 2^k`; the kernel keeps its `&` and Verus's bit-vector solver is asked to confirm the
+equality.
+
 What is unknown is over-approximated, as in Faial: an unknown index means any cell of the
 buffer; an unknown condition is dropped from the path. An unknown or thread-dependent guard
 around a barrier is an error at the guard.
@@ -104,14 +110,22 @@ A lemma that fails is a potential race. It is reported at the store with both ac
 ## State
 
 Measured on 2026-11-29 by `gpu/tools/conform.py check` against faial-subgroup `3b41f9c1`
-(RFC 0004), on the 37 cases of `gpu/tests/kernels`:
+(RFC 0004), on the 56 cases of `gpu/tests/kernels` (19 of them written after the reference's
+own examples):
 
-- **Protocols.** On every case for which both sides produce a protocol (29 cases, 1 to 3
-  concrete launches each, 4,368 access events in all) the port's sites give exactly the
-  events of the reference's protocol.
-- **Verdicts.** 31 agree; 3 differ and are classified in `DISAGREEMENTS.md` (one about
+- **Protocols.** On every case for which both sides produce a protocol (47 cases, 121
+  concrete launches, 6,340 access events) the port's sites give exactly the events of the
+  reference's protocol.
+- **Verdicts.** 47 agree. 5 differ and are classified in `DISAGREEMENTS.md`: two about
   stores of the same literal, two where the port checks participation at the block barrier
-  and the reference's ordinary route does not); 3 are constructs the port rejects by name.
+  and the reference's ordinary route does not, one where the reference knows that two
+  threads load the same value and the port does not. 4 are constructs the port rejects by
+  name.
+
+The comparison has already paid for itself once: on `faial/racy_mutation` the verdicts
+agreed and the events did not; the port had lost a branch condition (a literal assigned in a
+branch has no type of its own, and merging it with the declared type forgot the value). It is
+fixed and has a unit test.
 
 Capabilities: `gpu/tests/kernels/CAPABILITIES.md`.
 

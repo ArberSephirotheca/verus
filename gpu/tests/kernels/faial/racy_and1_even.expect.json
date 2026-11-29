@@ -1,0 +1,43 @@
+{
+ "case": "faial/racy_and1_even.rs",
+ "reference": {
+  "commit": "3b41f9c13b88cb878ef7d1a1b76820eb87797494",
+  "flags": [
+   "--block-dim=3"
+  ],
+  "class": "racy",
+  "kernels": [
+   {
+    "name": "k",
+    "status": "racy"
+   }
+  ]
+ },
+ "launches": [
+  {
+   "launch": {
+    "block_dim": 3,
+    "grid_dim": 1,
+    "params": {}
+   },
+   "events": [
+    [
+     0,
+     0,
+     0,
+     "y",
+     0,
+     "write"
+    ],
+    [
+     0,
+     2,
+     0,
+     "y",
+     0,
+     "write"
+    ]
+   ]
+  }
+ ]
+}

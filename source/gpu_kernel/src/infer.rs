@@ -303,6 +303,45 @@ impl<'ast> Visit<'ast> for Assigned {
     }
 }
 
+/// How often a piece of code assigns one local.
+struct CountAssign<'a> {
+    name: &'a str,
+    n: usize,
+}
+
+impl<'ast> Visit<'ast> for CountAssign<'_> {
+    fn visit_expr_assign(&mut self, a: &'ast verus_syn::ExprAssign) {
+        if local_name(&a.left).as_deref() == Some(self.name) {
+            self.n += 1;
+        }
+        visit::visit_expr_assign(self, a);
+    }
+
+    fn visit_expr_binary(&mut self, b: &'ast ExprBinary) {
+        if is_assign_op(&b.op) && local_name(&b.left).as_deref() == Some(self.name) {
+            self.n += 1;
+        }
+        visit::visit_expr_binary(self, b);
+    }
+
+    fn visit_expr_reference(&mut self, r: &'ast verus_syn::ExprReference) {
+        if r.mutability.is_some() && local_name(&r.expr).as_deref() == Some(self.name) {
+            self.n += 1;
+        }
+        visit::visit_expr_reference(self, r);
+    }
+}
+
+/// A local that a counted loop advances by the same amount in every iteration:
+/// `x += step;` once, at the top level of the body.
+#[derive(Clone)]
+struct Induction {
+    name: String,
+    /// Its value when the loop starts.
+    start: Val,
+    step: Sym,
+}
+
 /// The names a pattern binds.
 #[derive(Default)]
 struct Bound(Vec<String>);
@@ -776,6 +815,46 @@ impl<'k> Walker<'k> {
                     None
                 }
             },
+            Expr::Binary(b) if matches!(b.op, BinOp::BitAnd(_)) => {
+                let l = self.expr(&mut b.left);
+                let r = self.expr(&mut b.right);
+                let (l, r) = (l?, r?);
+                let ty = Ty::unify(l.ty, r.ty)?;
+                if ty == Ty::Bool {
+                    return None;
+                }
+                // `x & (2^k - 1)` is `x % 2^k`: the tracked integer types are unsigned
+                let (value, mask, value_expr) = match (l.sym.as_int(), r.sym.as_int()) {
+                    (_, Some(m)) => (l.sym, m, (*b.left).clone()),
+                    (Some(m), _) => (r.sym, m, (*b.right).clone()),
+                    _ => return None,
+                };
+                if mask < 0 || (mask + 1) & mask != 0 || mask + 1 >= (1i128 << ty.bits()) {
+                    return None;
+                }
+                // The kernel keeps its `&`; Verus is shown, by its bit-vector solver, that the
+                // result is the remainder the inference works with.
+                let n = self.fresh;
+                self.fresh += 1;
+                let (a, m) = (
+                    Ident::new(&format!("and__{}", n), span),
+                    Ident::new(&format!("masked__{}", n), span),
+                );
+                let mask_lit = proc_macro2::Literal::i128_unsuffixed(mask);
+                let modulus = proc_macro2::Literal::i128_unsuffixed(mask + 1);
+                *e = parse_quote_spanned! {span=> ({
+                    let #a = #value_expr;
+                    let #m = #a & #mask_lit;
+                    proof {
+                        assert(#m == #a % #modulus) by (bit_vector)
+                            requires
+                                #m == #a & #mask_lit,
+                        ;
+                    }
+                    #m
+                })};
+                Some(Val { sym: simp(Sym::Mod(Box::new(value), Box::new(int(mask + 1)))), ty })
+            }
             Expr::Binary(b) => self.binary(b, span),
             Expr::Cast(c) => {
                 let v = self.expr(&mut c.expr)?;
@@ -1173,13 +1252,16 @@ impl<'k> Walker<'k> {
                     .map(|(k, va)| {
                         let merged = match (va, sb.get(&k)) {
                             (x, Some(y)) if x == *y => x,
-                            (Slot::Val(Some(x)), Some(Slot::Val(Some(y)))) => match cond {
-                                Some(c) if x.ty == y.ty => Slot::Val(Some(Val {
-                                    sym: ite(c.clone(), x.sym, y.sym.clone()),
-                                    ty: x.ty,
-                                })),
-                                _ => Slot::Val(None),
-                            },
+                            // (a literal assigned in one branch has no type of its own)
+                            (Slot::Val(Some(x)), Some(Slot::Val(Some(y)))) => {
+                                match (cond, Ty::unify(x.ty, y.ty)) {
+                                    (Some(c), Some(ty)) => Slot::Val(Some(Val {
+                                        sym: ite(c.clone(), x.sym, y.sym.clone()),
+                                        ty,
+                                    })),
+                                    _ => Slot::Val(None),
+                                }
+                            }
                             (Slot::Val(_), _) => Slot::Val(None),
                             (other, _) => other,
                         };
@@ -1344,6 +1426,100 @@ impl<'k> Walker<'k> {
         }
     }
 
+    /// The induction variables of a counted loop with body `body`, among the locals the body
+    /// assigns. (Faial's inference recognises the same shape: examples/drf/drf-loop-body-induct.)
+    fn inductions(&self, body: &Block, assigned: &HashSet<String>) -> Vec<Induction> {
+        let mut out = Vec::new();
+        for name in assigned {
+            let Some(Slot::Val(Some(start))) = self.lookup(name) else { continue };
+            if start.ty == Ty::Bool {
+                continue;
+            }
+            let mut count = CountAssign { name, n: 0 };
+            count.visit_block(body);
+            if count.n != 1 {
+                continue;
+            }
+            // `x += E;` or `x = x + E;` or `x = E + x;`, a statement of the body itself
+            let mut step_expr: Option<Expr> = None;
+            for stmt in &body.stmts {
+                let Stmt::Expr(e, _) = stmt else { continue };
+                match e {
+                    Expr::Binary(b)
+                        if matches!(b.op, BinOp::AddAssign(_))
+                            && local_name(&b.left).as_deref() == Some(name.as_str()) =>
+                    {
+                        step_expr = Some((*b.right).clone());
+                    }
+                    Expr::Assign(a) if local_name(&a.left).as_deref() == Some(name.as_str()) => {
+                        if let Expr::Binary(b) = &*a.right {
+                            if matches!(b.op, BinOp::Add(_)) {
+                                if local_name(&b.left).as_deref() == Some(name.as_str()) {
+                                    step_expr = Some((*b.right).clone());
+                                } else if local_name(&b.right).as_deref() == Some(name.as_str()) {
+                                    step_expr = Some((*b.left).clone());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(mut step_expr) = step_expr else { continue };
+            // the step: a value the loop does not change, computed without touching memory
+            let mut probe = self.clone();
+            probe.kill(assigned);
+            let before = (
+                probe.proto.sites.len(),
+                probe.errors.len(),
+                probe.block_sched.len(),
+                probe.warp_sched.len(),
+            );
+            let Some(step) = probe.expr(&mut step_expr) else { continue };
+            let after = (
+                probe.proto.sites.len(),
+                probe.errors.len(),
+                probe.block_sched.len(),
+                probe.warp_sched.len(),
+            );
+            if before != after {
+                continue;
+            }
+            let Some(ty) = Ty::unify(start.ty, step.ty) else { continue };
+            if ty == Ty::Bool {
+                continue;
+            }
+            out.push(Induction {
+                name: name.clone(),
+                start: Val { sym: start.sym.clone(), ty },
+                step: step.sym,
+            });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    /// Give a local a value, whatever it had.
+    fn set_local(&mut self, name: &str, v: Option<Val>) {
+        for scope in self.env.iter_mut().rev() {
+            if let Some(slot) = scope.get_mut(name) {
+                if let Slot::Val(x) = slot {
+                    *x = v;
+                }
+                return;
+            }
+        }
+    }
+
+    /// Inside the loop with variable `b` starting at `lo`, an induction variable is
+    /// `start + (v - lo) * step` at the beginning of the iteration `v`.
+    fn bind_inductions(&mut self, inductions: &[Induction], b: usize, lo: &Sym) {
+        for i in inductions {
+            let value = add(i.start.sym.clone(), mul(sub(Sym::Var(b), lo.clone()), i.step.clone()));
+            self.set_local(&i.name, Some(Val { sym: value, ty: i.start.ty }));
+        }
+    }
+
     fn for_loop(&mut self, e: &mut Expr) {
         if let Expr::ForLoop(f) = &*e {
             let mut it: &Expr = &f.expr;
@@ -1427,6 +1603,8 @@ impl<'k> Walker<'k> {
         let levels = Levels::of_block(&f.body);
         let mut assigned = Assigned::default();
         assigned.visit_block(&f.body);
+        let inductions: Vec<Induction> =
+            if lo_sym.is_some() { self.inductions(&f.body, &assigned.0) } else { Vec::new() };
         self.kill(&assigned.0);
 
         // a name for the variable in specification functions, distinct from their parameters
@@ -1487,6 +1665,7 @@ impl<'k> Walker<'k> {
             dry.proto.binders.push(binder.clone());
             dry.active.push(b);
             dry.env.push(HashMap::from([(var.to_string(), Slot::LoopVar(b, ty))]));
+            dry.bind_inductions(&inductions, b, lo_s);
             let mut body_copy = f.body.clone();
             dry.block(&mut body_copy);
             if dry.errors.len() > self.errors.len() {
@@ -1529,6 +1708,7 @@ impl<'k> Walker<'k> {
             let outer_warp = std::mem::take(&mut self.warp_sched);
             self.active.push(b);
             self.env.push(HashMap::from([(var.to_string(), Slot::LoopVar(b, ty))]));
+            self.bind_inductions(&inductions, b, lo_s);
             self.block(&mut f.body);
             self.env.pop();
             self.active.pop();
@@ -1568,11 +1748,49 @@ impl<'k> Walker<'k> {
             self.proto.binders.push(binder);
             self.active.push(b);
             self.env.push(HashMap::from([(var.to_string(), Slot::LoopVar(b, ty))]));
+            if let Some(lo_s) = &lo_sym {
+                self.bind_inductions(&inductions, b, lo_s);
+            }
             self.block(&mut f.body);
             self.env.pop();
             self.active.pop();
         }
         self.kill(&assigned.0);
+        // After the loop an induction variable has advanced once per iteration.
+        let this_loop = self.proto.binders.len() - 1;
+        let mut induction_invariants: Vec<Expr> = Vec::new();
+        let mut induction_hints = proc_macro2::TokenStream::new();
+        if let Some(lo_s) = &lo_sym {
+            for i in &inductions {
+                let at =
+                    |v: Sym| add(i.start.sym.clone(), mul(sub(v, lo_s.clone()), i.step.clone()));
+                let (now, next) = (at(Sym::Var(this_loop)), at(add(Sym::Var(this_loop), int(1))));
+                let x = Ident::new(&i.name, span);
+                let now_expr = parse_expr(&self.body_text(&now), span, &mut self.errors);
+                induction_invariants.push(parse_quote_spanned! {span=> (#x as int) == #now_expr });
+                if i.step.as_int().is_none() {
+                    // one more step: a fact about a product
+                    let identity = parse_expr(
+                        &format!(
+                            "{} == {} + {}",
+                            self.body_text(&next),
+                            self.body_text(&now),
+                            self.body_text(&i.step)
+                        ),
+                        span,
+                        &mut self.errors,
+                    );
+                    induction_hints.extend(quote::quote_spanned! {span=>
+                        proof { assert(#identity) by (nonlinear_arith); }
+                    });
+                }
+                if let Some(hi_s) = &hi_sym {
+                    let (trips, _) = self.trips(lo_s, hi_s);
+                    let after = add(i.start.sym.clone(), mul(trips, i.step.clone()));
+                    self.set_local(&i.name, Some(Val { sym: after, ty: i.start.ty }));
+                }
+            }
+        }
 
         // The lowered loop.
         let th = Ident::new(TH, span);
@@ -1603,6 +1821,7 @@ impl<'k> Walker<'k> {
             );
             invariants.push(parse_expr(&text, span, &mut self.errors));
         }
+        invariants.append(&mut induction_invariants);
         if let Some(inv) = &mut f.invariant {
             for mut user in inv.exprs.exprs.iter().cloned() {
                 self.spec(&mut user);
@@ -1620,6 +1839,7 @@ impl<'k> Walker<'k> {
                 decreases #v_hi - #var,
             {
                 #body
+                #induction_hints
                 #var = #var + 1;
             }
         }};
