@@ -381,6 +381,17 @@ impl Printer<'_> {
                 while let Expr::Paren(p) = range {
                     range = &p.expr;
                 }
+                // `(lo..hi).step_by(s)`
+                let mut step: Option<String> = None;
+                if let Expr::MethodCall(m) = range {
+                    if m.method == "step_by" && m.args.len() == 1 {
+                        step = Some(self.expr(&m.args[0]));
+                        range = &m.receiver;
+                        while let Expr::Paren(p) = range {
+                            range = &p.expr;
+                        }
+                    }
+                }
                 let Expr::Range(r) = range else {
                     self.no(f.expr.span(), "a loop over anything but `lo..hi`");
                     return;
@@ -391,9 +402,13 @@ impl Printer<'_> {
                     return;
                 };
                 let (lo, hi) = (self.expr(lo), self.expr(hi));
+                let advance = match step {
+                    Some(s) => format!("{} += {}", var, s),
+                    None => format!("{}++", var),
+                };
                 Self::line(
                     indent,
-                    &format!("for (unsigned int {v} = {lo}; {v} < {hi}; {v}++) {{", v = var),
+                    &format!("for (unsigned int {v} = {lo}; {v} < {hi}; {advance}) {{", v = var),
                     out,
                 );
                 self.block(&f.body, indent + 1, out);
