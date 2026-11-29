@@ -1,0 +1,752 @@
+//! Symbolic values: what the inference knows about an integer or a condition of the kernel.
+//!
+//! A value is an expression over the kernel's parameters, the launch (`blockDim.x` ...), the
+//! thread (`threadIdx.x`) and the variables of the enclosing counted loops. Everything else
+//! (a value read from memory, a variable assigned in a loop) is *unknown* and is represented
+//! by the absence of a `Sym` (`Option<Sym>`), never by a node here.
+//!
+//! Integers are mathematical: Verus proves that executable arithmetic does not overflow, so
+//! the executable expression and the same expression read over `int` have the same value.
+//! The operations that do wrap (`wrapping_add` ...) are explicit nodes.
+
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+/// The integer types the inference tracks. `Lit` is an integer literal without a suffix.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
+pub enum Ty {
+    U8,
+    U16,
+    U32,
+    U64,
+    Usize,
+    Bool,
+    Lit,
+}
+
+impl Ty {
+    pub fn from_name(name: &str) -> Option<Ty> {
+        Some(match name {
+            "u8" => Ty::U8,
+            "u16" => Ty::U16,
+            "u32" => Ty::U32,
+            "u64" => Ty::U64,
+            "usize" => Ty::Usize,
+            "bool" => Ty::Bool,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Ty::U8 => "u8",
+            Ty::U16 => "u16",
+            Ty::U32 => "u32",
+            Ty::U64 => "u64",
+            Ty::Usize => "usize",
+            Ty::Bool => "bool",
+            Ty::Lit => "u32",
+        }
+    }
+
+    pub fn bits(self) -> u32 {
+        match self {
+            Ty::U8 => 8,
+            Ty::U16 => 16,
+            Ty::U32 | Ty::Lit => 32,
+            Ty::U64 | Ty::Usize => 64,
+            Ty::Bool => 1,
+        }
+    }
+
+    /// The type of `a op b` in Rust: both sides have the same type, a literal adapts.
+    pub fn unify(a: Ty, b: Ty) -> Option<Ty> {
+        match (a, b) {
+            (Ty::Lit, t) | (t, Ty::Lit) => Some(t),
+            (a, b) if a == b => Some(a),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl CmpOp {
+    pub fn text(self) -> &'static str {
+        match self {
+            CmpOp::Eq => "==",
+            CmpOp::Ne => "!=",
+            CmpOp::Lt => "<",
+            CmpOp::Le => "<=",
+            CmpOp::Gt => ">",
+            CmpOp::Ge => ">=",
+        }
+    }
+
+    pub fn json(self) -> &'static str {
+        match self {
+            CmpOp::Eq => "eq",
+            CmpOp::Ne => "ne",
+            CmpOp::Lt => "lt",
+            CmpOp::Le => "le",
+            CmpOp::Gt => "gt",
+            CmpOp::Ge => "ge",
+        }
+    }
+
+    pub fn eval(self, a: i128, b: i128) -> bool {
+        match self {
+            CmpOp::Eq => a == b,
+            CmpOp::Ne => a != b,
+            CmpOp::Lt => a < b,
+            CmpOp::Le => a <= b,
+            CmpOp::Gt => a > b,
+            CmpOp::Ge => a >= b,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
+pub enum WrapOp {
+    Add,
+    Sub,
+    Mul,
+}
+
+impl WrapOp {
+    pub fn method(self) -> &'static str {
+        match self {
+            WrapOp::Add => "wrapping_add",
+            WrapOp::Sub => "wrapping_sub",
+            WrapOp::Mul => "wrapping_mul",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, PartialOrd, Ord)]
+pub enum Sym {
+    Int(i128),
+    Bool(bool),
+    /// An integer parameter of the kernel.
+    Param(String),
+    /// A `bool` parameter of the kernel.
+    Flag(String),
+    /// `threadIdx.x`
+    Tid,
+    /// `threadIdx.x / 32`: the warp of the thread in its block. Uniform in a warp.
+    Warp,
+    /// `blockDim.x`
+    Bdim,
+    /// `blockIdx.x`
+    Bidx,
+    /// `gridDim.x`
+    Gdim,
+    /// The variable of an enclosing counted loop (index into `Protocol::binders`).
+    Var(usize),
+    Add(Box<Sym>, Box<Sym>),
+    Sub(Box<Sym>, Box<Sym>),
+    Mul(Box<Sym>, Box<Sym>),
+    /// Division of non-negative integers.
+    Div(Box<Sym>, Box<Sym>),
+    /// Remainder of non-negative integers.
+    Mod(Box<Sym>, Box<Sym>),
+    Wrap(WrapOp, Ty, Box<Sym>, Box<Sym>),
+    Ite(Box<Sym>, Box<Sym>, Box<Sym>),
+    Cmp(CmpOp, Box<Sym>, Box<Sym>),
+    And(Box<Sym>, Box<Sym>),
+    Or(Box<Sym>, Box<Sym>),
+    Not(Box<Sym>),
+}
+
+pub fn int(k: i128) -> Sym {
+    Sym::Int(k)
+}
+
+pub fn add(a: Sym, b: Sym) -> Sym {
+    simp(Sym::Add(Box::new(a), Box::new(b)))
+}
+
+pub fn sub(a: Sym, b: Sym) -> Sym {
+    simp(Sym::Sub(Box::new(a), Box::new(b)))
+}
+
+pub fn mul(a: Sym, b: Sym) -> Sym {
+    simp(Sym::Mul(Box::new(a), Box::new(b)))
+}
+
+pub fn ite(c: Sym, a: Sym, b: Sym) -> Sym {
+    simp(Sym::Ite(Box::new(c), Box::new(a), Box::new(b)))
+}
+
+pub fn cmp(op: CmpOp, a: Sym, b: Sym) -> Sym {
+    simp(Sym::Cmp(op, Box::new(a), Box::new(b)))
+}
+
+pub fn not(a: Sym) -> Sym {
+    simp(Sym::Not(Box::new(a)))
+}
+
+impl Sym {
+    pub fn is_bool(&self) -> bool {
+        match self {
+            Sym::Bool(_)
+            | Sym::Flag(_)
+            | Sym::Cmp(..)
+            | Sym::And(..)
+            | Sym::Or(..)
+            | Sym::Not(..) => true,
+            Sym::Ite(_, a, _) => a.is_bool(),
+            _ => false,
+        }
+    }
+
+    pub fn as_int(&self) -> Option<i128> {
+        match self {
+            Sym::Int(k) => Some(*k),
+            _ => None,
+        }
+    }
+
+    /// Visit every node.
+    pub fn walk(&self, f: &mut dyn FnMut(&Sym)) {
+        f(self);
+        match self {
+            Sym::Add(a, b)
+            | Sym::Sub(a, b)
+            | Sym::Mul(a, b)
+            | Sym::Div(a, b)
+            | Sym::Mod(a, b)
+            | Sym::Wrap(_, _, a, b)
+            | Sym::Cmp(_, a, b)
+            | Sym::And(a, b)
+            | Sym::Or(a, b) => {
+                a.walk(f);
+                b.walk(f);
+            }
+            Sym::Ite(c, a, b) => {
+                c.walk(f);
+                a.walk(f);
+                b.walk(f);
+            }
+            Sym::Not(a) => a.walk(f),
+            _ => {}
+        }
+    }
+
+    pub fn mentions(&self, pred: &dyn Fn(&Sym) -> bool) -> bool {
+        let mut found = false;
+        self.walk(&mut |s| {
+            if pred(s) {
+                found = true;
+            }
+        });
+        found
+    }
+
+    /// The loop variables the value mentions.
+    pub fn vars(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        self.walk(&mut |s| {
+            if let Sym::Var(v) = s {
+                if !out.contains(v) {
+                    out.push(*v);
+                }
+            }
+        });
+        out
+    }
+
+    /// Replace loop variable `v` by `by`.
+    pub fn subst(&self, v: usize, by: &Sym) -> Sym {
+        let r = |s: &Sym| Box::new(s.subst(v, by));
+        let out = match self {
+            Sym::Var(w) if *w == v => by.clone(),
+            Sym::Add(a, b) => Sym::Add(r(a), r(b)),
+            Sym::Sub(a, b) => Sym::Sub(r(a), r(b)),
+            Sym::Mul(a, b) => Sym::Mul(r(a), r(b)),
+            Sym::Div(a, b) => Sym::Div(r(a), r(b)),
+            Sym::Mod(a, b) => Sym::Mod(r(a), r(b)),
+            Sym::Wrap(op, ty, a, b) => Sym::Wrap(*op, *ty, r(a), r(b)),
+            Sym::Cmp(op, a, b) => Sym::Cmp(*op, r(a), r(b)),
+            Sym::And(a, b) => Sym::And(r(a), r(b)),
+            Sym::Or(a, b) => Sym::Or(r(a), r(b)),
+            Sym::Not(a) => Sym::Not(r(a)),
+            Sym::Ite(c, a, b) => Sym::Ite(r(c), r(a), r(b)),
+            other => other.clone(),
+        };
+        simp(out)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Simplification
+// ---------------------------------------------------------------------------------------
+
+/// A linear form: a constant plus integer multiples of atoms. An atom is any integer
+/// expression that is not a sum, a difference or a product with a constant.
+struct Lin {
+    konst: i128,
+    terms: BTreeMap<Sym, i128>,
+}
+
+impl Lin {
+    fn konst(k: i128) -> Lin {
+        Lin { konst: k, terms: BTreeMap::new() }
+    }
+
+    fn atom(s: Sym) -> Lin {
+        let mut terms = BTreeMap::new();
+        terms.insert(s, 1);
+        Lin { konst: 0, terms }
+    }
+
+    fn scale(mut self, k: i128) -> Lin {
+        self.konst *= k;
+        for c in self.terms.values_mut() {
+            *c *= k;
+        }
+        self.terms.retain(|_, c| *c != 0);
+        self
+    }
+
+    fn plus(mut self, other: Lin) -> Lin {
+        self.konst += other.konst;
+        for (s, c) in other.terms {
+            *self.terms.entry(s).or_insert(0) += c;
+        }
+        self.terms.retain(|_, c| *c != 0);
+        self
+    }
+
+    fn as_konst(&self) -> Option<i128> {
+        if self.terms.is_empty() { Some(self.konst) } else { None }
+    }
+
+    fn into_sym(self) -> Sym {
+        // positive terms first, so that the printed form reads `a - b` and not `-b + a`
+        let mut pos: Vec<(Sym, i128)> = Vec::new();
+        let mut neg: Vec<(Sym, i128)> = Vec::new();
+        for (s, c) in self.terms {
+            if c > 0 {
+                pos.push((s, c));
+            } else {
+                neg.push((s, -c));
+            }
+        }
+        let term = |s: Sym, c: i128| {
+            if c == 1 { s } else { Sym::Mul(Box::new(Sym::Int(c)), Box::new(s)) }
+        };
+        let mut acc: Option<Sym> = None;
+        for (s, c) in pos {
+            let t = term(s, c);
+            acc = Some(match acc {
+                None => t,
+                Some(a) => Sym::Add(Box::new(a), Box::new(t)),
+            });
+        }
+        if self.konst > 0 || (self.konst == 0 && acc.is_none() && neg.is_empty()) {
+            let k = Sym::Int(self.konst);
+            acc = Some(match acc {
+                None => k,
+                Some(a) => Sym::Add(Box::new(a), Box::new(k)),
+            });
+        }
+        for (s, c) in neg {
+            let t = term(s, c);
+            acc = Some(match acc {
+                None => Sym::Sub(Box::new(Sym::Int(0)), Box::new(t)),
+                Some(a) => Sym::Sub(Box::new(a), Box::new(t)),
+            });
+        }
+        if self.konst < 0 {
+            let k = Sym::Int(-self.konst);
+            acc = Some(match acc {
+                None => Sym::Int(self.konst),
+                Some(a) => Sym::Sub(Box::new(a), Box::new(k)),
+            });
+        }
+        acc.unwrap_or(Sym::Int(0))
+    }
+}
+
+fn lin(s: &Sym) -> Lin {
+    match s {
+        Sym::Int(k) => Lin::konst(*k),
+        Sym::Add(a, b) => lin(a).plus(lin(b)),
+        Sym::Sub(a, b) => lin(a).plus(lin(b).scale(-1)),
+        Sym::Mul(a, b) => {
+            let (la, lb) = (lin(a), lin(b));
+            if let Some(k) = la.as_konst() {
+                lb.scale(k)
+            } else if let Some(k) = lb.as_konst() {
+                la.scale(k)
+            } else {
+                // a product of two non-constants is an atom; keep its factors in a fixed order
+                let (x, y) = (la.into_sym(), lb.into_sym());
+                let (x, y) = if x <= y { (x, y) } else { (y, x) };
+                Lin::atom(Sym::Mul(Box::new(x), Box::new(y)))
+            }
+        }
+        other => Lin::atom(other.clone()),
+    }
+}
+
+/// Is the value certainly not negative? (All tracked integer types are unsigned, so a
+/// parameter or a wrapped value is; a difference in general is not.)
+pub fn nonneg(s: &Sym, lower_of: &dyn Fn(usize) -> Option<Sym>) -> bool {
+    match s {
+        Sym::Int(k) => *k >= 0,
+        Sym::Param(_) | Sym::Tid | Sym::Warp | Sym::Bdim | Sym::Bidx | Sym::Gdim => true,
+        Sym::Var(v) => match lower_of(*v) {
+            Some(lo) => nonneg(&lo, lower_of),
+            None => false,
+        },
+        Sym::Add(a, b) | Sym::Mul(a, b) | Sym::Div(a, b) => {
+            nonneg(a, lower_of) && nonneg(b, lower_of)
+        }
+        Sym::Mod(a, _) => nonneg(a, lower_of),
+        Sym::Wrap(..) => true,
+        Sym::Ite(_, a, b) => nonneg(a, lower_of) && nonneg(b, lower_of),
+        _ => false,
+    }
+}
+
+/// Normal form: linear arithmetic collected, constants folded, trivial conditions decided.
+pub fn simp(s: Sym) -> Sym {
+    match s {
+        Sym::Add(..) | Sym::Sub(..) | Sym::Mul(..) => {
+            let s = map_children(s);
+            lin(&s).into_sym()
+        }
+        Sym::Div(a, b) => {
+            let (a, b) = (simp(*a), simp(*b));
+            match (a.as_int(), b.as_int()) {
+                (Some(x), Some(y)) if y > 0 && x >= 0 => Sym::Int(x / y),
+                (_, Some(1)) => a,
+                _ => Sym::Div(Box::new(a), Box::new(b)),
+            }
+        }
+        Sym::Mod(a, b) => {
+            let (a, b) = (simp(*a), simp(*b));
+            match (a.as_int(), b.as_int()) {
+                (Some(x), Some(y)) if y > 0 && x >= 0 => Sym::Int(x % y),
+                (_, Some(1)) => Sym::Int(0),
+                _ => Sym::Mod(Box::new(a), Box::new(b)),
+            }
+        }
+        Sym::Wrap(op, ty, a, b) => {
+            let (a, b) = (simp(*a), simp(*b));
+            Sym::Wrap(op, ty, Box::new(a), Box::new(b))
+        }
+        Sym::Cmp(op, a, b) => {
+            let (a, b) = (simp(*a), simp(*b));
+            // decide `a op b` when `a - b` is a constant
+            let d = lin(&Sym::Sub(Box::new(a.clone()), Box::new(b.clone())));
+            if let Some(k) = d.as_konst() {
+                return Sym::Bool(op.eval(k, 0));
+            }
+            Sym::Cmp(op, Box::new(a), Box::new(b))
+        }
+        Sym::And(a, b) => match (simp(*a), simp(*b)) {
+            (Sym::Bool(true), x) | (x, Sym::Bool(true)) => x,
+            (Sym::Bool(false), _) | (_, Sym::Bool(false)) => Sym::Bool(false),
+            (x, y) => Sym::And(Box::new(x), Box::new(y)),
+        },
+        Sym::Or(a, b) => match (simp(*a), simp(*b)) {
+            (Sym::Bool(false), x) | (x, Sym::Bool(false)) => x,
+            (Sym::Bool(true), _) | (_, Sym::Bool(true)) => Sym::Bool(true),
+            (x, y) => Sym::Or(Box::new(x), Box::new(y)),
+        },
+        Sym::Not(a) => match simp(*a) {
+            Sym::Bool(b) => Sym::Bool(!b),
+            Sym::Not(x) => *x,
+            Sym::Cmp(op, x, y) => {
+                let flipped = match op {
+                    CmpOp::Eq => CmpOp::Ne,
+                    CmpOp::Ne => CmpOp::Eq,
+                    CmpOp::Lt => CmpOp::Ge,
+                    CmpOp::Le => CmpOp::Gt,
+                    CmpOp::Gt => CmpOp::Le,
+                    CmpOp::Ge => CmpOp::Lt,
+                };
+                Sym::Cmp(flipped, x, y)
+            }
+            x => Sym::Not(Box::new(x)),
+        },
+        Sym::Ite(c, a, b) => {
+            let (c, a, b) = (simp(*c), simp(*a), simp(*b));
+            match c {
+                Sym::Bool(true) => a,
+                Sym::Bool(false) => b,
+                _ if a == b => a,
+                _ => Sym::Ite(Box::new(c), Box::new(a), Box::new(b)),
+            }
+        }
+        other => other,
+    }
+}
+
+fn map_children(s: Sym) -> Sym {
+    match s {
+        Sym::Add(a, b) => Sym::Add(Box::new(simp(*a)), Box::new(simp(*b))),
+        Sym::Sub(a, b) => Sym::Sub(Box::new(simp(*a)), Box::new(simp(*b))),
+        Sym::Mul(a, b) => Sym::Mul(Box::new(simp(*a)), Box::new(simp(*b))),
+        other => other,
+    }
+}
+
+/// `a - b` if it is a constant.
+pub fn const_diff(a: &Sym, b: &Sym) -> Option<i128> {
+    lin(&Sym::Sub(Box::new(a.clone()), Box::new(b.clone()))).as_konst()
+}
+
+// ---------------------------------------------------------------------------------------
+// Printing
+// ---------------------------------------------------------------------------------------
+
+/// Where a value is printed. The same value is spelled differently in a specification
+/// function of the kernel type and inside the kernel body.
+pub struct Names<'a> {
+    /// The launch: `l` in a specification function, `th@.launch` in the body.
+    pub launch: &'a str,
+    /// The thread index: `tid` or `th@.tid`.
+    pub tid: &'a str,
+    /// The warp index if it has a name of its own (`warp` in the warp schedule).
+    pub warp: Option<&'a str>,
+    /// Name of each loop variable.
+    pub var: &'a dyn Fn(usize) -> String,
+    /// How a parameter is reached: `self.` in specification functions and in the body.
+    pub param_prefix: &'a str,
+}
+
+/// The value as a Verus specification expression of type `int` (or `bool`).
+pub fn verus(s: &Sym, n: &Names) -> String {
+    let mut out = String::new();
+    put(s, n, &mut out);
+    out
+}
+
+fn put(s: &Sym, n: &Names, out: &mut String) {
+    let bin = |op: &str, a: &Sym, b: &Sym, out: &mut String| {
+        out.push('(');
+        put(a, n, out);
+        let _ = write!(out, " {} ", op);
+        put(b, n, out);
+        out.push(')');
+    };
+    match s {
+        Sym::Int(k) if *k < 0 => {
+            let _ = write!(out, "(-{}int)", -k);
+        }
+        Sym::Int(k) => {
+            let _ = write!(out, "{}int", k);
+        }
+        Sym::Bool(b) => {
+            let _ = write!(out, "{}", b);
+        }
+        Sym::Param(p) => {
+            let _ = write!(out, "({}{} as int)", n.param_prefix, p);
+        }
+        Sym::Flag(p) => {
+            let _ = write!(out, "{}{}", n.param_prefix, p);
+        }
+        Sym::Tid => {
+            let _ = write!(out, "({} as int)", n.tid);
+        }
+        Sym::Warp => match n.warp {
+            Some(w) => {
+                let _ = write!(out, "({} as int)", w);
+            }
+            None => {
+                let _ = write!(out, "(({} as int) / 32int)", n.tid);
+            }
+        },
+        Sym::Bdim => {
+            let _ = write!(out, "({}.bdim as int)", n.launch);
+        }
+        Sym::Bidx => {
+            let _ = write!(out, "({}.bidx as int)", n.launch);
+        }
+        Sym::Gdim => {
+            let _ = write!(out, "({}.gdim as int)", n.launch);
+        }
+        Sym::Var(v) => {
+            let _ = write!(out, "({} as int)", (n.var)(*v));
+        }
+        Sym::Add(a, b) => bin("+", a, b, out),
+        Sym::Sub(a, b) => bin("-", a, b, out),
+        Sym::Mul(a, b) => bin("*", a, b, out),
+        Sym::Div(a, b) => bin("/", a, b, out),
+        Sym::Mod(a, b) => bin("%", a, b, out),
+        Sym::Wrap(op, ty, a, b) => {
+            let t = ty.name();
+            let _ = write!(out, "((");
+            put(a, n, out);
+            let _ = write!(out, " as {}).{}(", t, op.method());
+            put(b, n, out);
+            let _ = write!(out, " as {}) as int)", t);
+        }
+        Sym::Ite(c, a, b) => {
+            out.push_str("(if ");
+            put(c, n, out);
+            out.push_str(" { ");
+            put(a, n, out);
+            out.push_str(" } else { ");
+            put(b, n, out);
+            out.push_str(" })");
+        }
+        Sym::Cmp(op, a, b) => bin(op.text(), a, b, out),
+        Sym::And(a, b) => bin("&&", a, b, out),
+        Sym::Or(a, b) => bin("||", a, b, out),
+        Sym::Not(a) => {
+            out.push_str("(!");
+            put(a, n, out);
+            out.push(')');
+        }
+    }
+}
+
+/// The value in the node shapes of faial-subgroup's protocol export, over mathematical
+/// integers (no `signed` field, no `convert` node). `var_name` names a loop variable.
+pub fn json(s: &Sym, var_name: &dyn Fn(usize) -> String) -> String {
+    let mut out = String::new();
+    put_json(s, var_name, &mut out);
+    out
+}
+
+fn put_json(s: &Sym, vn: &dyn Fn(usize) -> String, out: &mut String) {
+    let var = |name: &str, kind: &str, out: &mut String| {
+        let _ = write!(
+            out,
+            "{{\"kind\": \"var\", \"var\": {{\"name\": \"{}\", \"var_kind\": \"{}\"}}}}",
+            name, kind
+        );
+    };
+    let bin = |kind: &str, op: Option<&str>, a: &Sym, b: &Sym, out: &mut String| {
+        let _ = write!(out, "{{\"kind\": \"{}\", ", kind);
+        if let Some(op) = op {
+            let _ = write!(out, "\"op\": \"{}\", ", op);
+        }
+        out.push_str("\"lhs\": ");
+        put_json(a, vn, out);
+        out.push_str(", \"rhs\": ");
+        put_json(b, vn, out);
+        out.push('}');
+    };
+    match s {
+        Sym::Int(k) => {
+            let _ = write!(out, "{{\"kind\": \"num\", \"value\": {}}}", k);
+        }
+        Sym::Bool(b) => {
+            let _ = write!(out, "{{\"kind\": \"bool\", \"value\": {}}}", b);
+        }
+        Sym::Param(p) | Sym::Flag(p) => var(p, "kernel-parameter", out),
+        Sym::Tid => var("threadIdx.x", "gpu-runtime", out),
+        Sym::Warp => {
+            out.push_str("{\"kind\": \"binary\", \"op\": \"div\", \"lhs\": ");
+            var("threadIdx.x", "gpu-runtime", out);
+            out.push_str(", \"rhs\": {\"kind\": \"num\", \"value\": 32}}");
+        }
+        Sym::Bdim => var("blockDim.x", "gpu-runtime", out),
+        Sym::Bidx => var("blockIdx.x", "gpu-runtime", out),
+        Sym::Gdim => var("gridDim.x", "gpu-runtime", out),
+        Sym::Var(v) => var(&vn(*v), "loop-variable", out),
+        Sym::Add(a, b) => bin("binary", Some("add"), a, b, out),
+        Sym::Sub(a, b) => bin("binary", Some("sub"), a, b, out),
+        Sym::Mul(a, b) => bin("binary", Some("mul"), a, b, out),
+        Sym::Div(a, b) => bin("binary", Some("div"), a, b, out),
+        Sym::Mod(a, b) => bin("binary", Some("mod"), a, b, out),
+        Sym::Wrap(op, ty, a, b) => {
+            let _ = write!(
+                out,
+                "{{\"kind\": \"call\", \"name\": \"{}\", \"bits\": {}, \"args\": [",
+                op.method(),
+                ty.bits()
+            );
+            put_json(a, vn, out);
+            out.push_str(", ");
+            put_json(b, vn, out);
+            out.push_str("]}");
+        }
+        Sym::Ite(c, a, b) => {
+            out.push_str("{\"kind\": \"if\", \"cond\": ");
+            put_json(c, vn, out);
+            out.push_str(", \"then\": ");
+            put_json(a, vn, out);
+            out.push_str(", \"else\": ");
+            put_json(b, vn, out);
+            out.push('}');
+        }
+        Sym::Cmp(op, a, b) => bin("rel", Some(op.json()), a, b, out),
+        Sym::And(a, b) => bin("and", None, a, b, out),
+        Sym::Or(a, b) => bin("or", None, a, b, out),
+        Sym::Not(a) => {
+            out.push_str("{\"kind\": \"not\", \"arg\": ");
+            put_json(a, vn, out);
+            out.push('}');
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names<'a>(var: &'a dyn Fn(usize) -> String) -> Names<'a> {
+        Names { launch: "l", tid: "tid", warp: None, var, param_prefix: "self." }
+    }
+
+    #[test]
+    fn linear_forms_are_collected() {
+        // 0 + (r - 0) * 2 + 1  ==>  2 * r + 1
+        let r = Sym::Var(0);
+        let e = add(add(int(0), mul(sub(r.clone(), int(0)), int(2))), int(1));
+        let var = |_: usize| "r".to_string();
+        assert_eq!(verus(&e, &names(&var)), "((2int * (r as int)) + 1int)");
+        assert_eq!(const_diff(&add(e.clone(), int(3)), &e), Some(3));
+        assert_eq!(const_diff(&e, &r), None);
+    }
+
+    #[test]
+    fn differences_print_positive_terms_first() {
+        let e = sub(Sym::Param("n".into()), Sym::Tid);
+        let var = |_: usize| String::new();
+        assert_eq!(verus(&e, &names(&var)), "((self.n as int) - (tid as int))");
+        let e = sub(int(0), Sym::Tid);
+        assert_eq!(verus(&e, &names(&var)), "(0int - (tid as int))");
+    }
+
+    #[test]
+    fn trivial_conditions_are_decided() {
+        let x = Sym::Param("n".into());
+        assert_eq!(cmp(CmpOp::Le, x.clone(), add(x.clone(), int(1))), Sym::Bool(true));
+        assert_eq!(cmp(CmpOp::Lt, x.clone(), x.clone()), Sym::Bool(false));
+        assert_eq!(ite(Sym::Bool(true), int(1), int(2)), int(1));
+        assert_eq!(
+            not(cmp(CmpOp::Lt, Sym::Tid, x.clone())),
+            Sym::Cmp(CmpOp::Ge, Box::new(Sym::Tid), Box::new(x))
+        );
+    }
+
+    #[test]
+    fn substitution_resimplifies() {
+        let e = add(mul(int(2), Sym::Var(3)), int(1));
+        assert_eq!(e.subst(3, &int(4)), int(9));
+        assert_eq!(e.vars(), vec![3]);
+    }
+
+    #[test]
+    fn products_of_two_values_are_atoms() {
+        let e = add(mul(Sym::Bidx, Sym::Bdim), Sym::Tid);
+        let f = add(Sym::Tid, mul(Sym::Bdim, Sym::Bidx));
+        assert_eq!(e, f);
+    }
+}

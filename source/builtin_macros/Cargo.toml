@@ -20,6 +20,7 @@ synstructure = { workspace = true }
 syn = { workspace = true }
 verus_syn = { workspace = true }
 verus_prettyplease = { workspace = true }
+verus_gpu_kernel = { workspace = true }
 
 [package.metadata.verus]
 fmt-as-rust = true

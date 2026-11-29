@@ -1,0 +1,33 @@
+# Kernels in the kernel syntax (`kernel fn`). Same format and checker as ../model/items.txt:
+#   ID  verifies|rejected  FILE
+# A rejected item says where and why with `//~ ERROR[tag]` markers in its file.
+# ---- block: one block, no barrier
+KB1      verifies block/saxpy_one_block.rs
+KB2      rejected block/racy_saxpy.rs
+KB3      rejected block/out_of_bounds.rs
+KB4      rejected block/host_breaks_contract.rs
+KB5      rejected block/indirect_write.rs
+KB6      verifies block/indirect_read.rs
+# ---- barrier: sync_threads in straight-line code, under uniform branches, in counted loops
+KS1      verifies barrier/cav21.rs
+KS2      rejected barrier/racy_cav21.rs
+KS3      verifies barrier/loop_uniform.rs
+KS4      verifies barrier/pingpong.rs
+KS5      verifies barrier/uniform_if.rs
+KS6      rejected barrier/racy_uniform_if.rs
+KS7      rejected barrier/tid_guarded_barrier.rs
+KS8      rejected barrier/data_guarded_barrier.rs
+KS9      rejected barrier/loop_tid_bound.rs
+# ---- warp: sync_warp and the warp collectives
+KW1      verifies warp/repeated_barrier.rs
+KW2      verifies warp/repeated_syncwarp.rs
+KW3      rejected warp/racy_shuffle.rs
+KW4      verifies warp/shuffle_syncwarp.rs
+KW5      rejected warp/fig1_mm_ids.rs
+KW6      verifies warp/fig1_fixed.rs
+KW7      rejected warp/tid_guarded_syncwarp.rs
+KW8      rejected warp/racy_repeated_barrier_sites.rs
+# ---- unsupported: rejected by name (DESIGN rule 2)
+KU1      rejected unsupported/while_barrier.rs
+KU2      rejected unsupported/early_return.rs
+KU3      rejected unsupported/nested_barrier_loops.rs

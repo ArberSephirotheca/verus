@@ -3307,7 +3307,17 @@ dependencies = [
  "quote",
  "syn 2.0.119",
  "synstructure",
+ "verus_gpu_kernel",
  "verus_prettyplease",
+ "verus_syn",
+]
+
+[[package]]
+name = "verus_gpu_kernel"
+version = "0.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
  "verus_syn",
 ]
 
