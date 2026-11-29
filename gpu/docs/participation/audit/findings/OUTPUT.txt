@@ -1,0 +1,116 @@
+$ verus --crate-type=lib C01b_labeled_block_in_helper_false_positive.rs
+    error: the termination of this loop is assumed, but the convergent function `C01b_labeled_block_in_helper_false_positive::k` executes it: every thread must reach every primitive
+$ verus --crate-type=lib C01_labeled_block_false_positive.rs
+    error: the termination of this loop is assumed, but the convergent function `C01_labeled_block_false_positive::k` executes it: every thread must reach every primitive
+$ verus --crate-type=lib C02b_same_test_with_let_binding.rs
+    error: warp primitive `C02b_same_test_with_let_binding::sync_warp` may execute with only part of its warp
+$ verus --crate-type=lib C02_deferred_init_never_uniform.rs
+    error: warp primitive `C02_deferred_init_never_uniform::sync_warp` may execute with only part of its warp
+$ verus --crate-type=lib F01a_control.rs
+    error: this implementation of `F01a_control::Kernel` is not checked by Verus (it is marked external or written outside `verus!`), but `F01a_control::Kernel::body` is a convergent method: every implementation of it must be checked
+$ verus --crate-type=lib F01a_unchecked_convergent_impl_dropped.rs
+    verification results:: 2 verified, 0 errors
+$ verus --crate-type=lib F01b_unchecked_helper_impl_dropped.rs
+    verification results:: 2 verified, 0 errors
+$ cd findings/roots/F01h_control__harness && verus --crate-type=lib --no-cheating --no-external-by-default kcrate.rs
+    error: this implementation of `kcrate::gpu::Kernel` is not checked by Verus (it is marked external or written outside `verus!`), but `kcrate::gpu::Kernel::body` is a convergent method: every implementation of it must be checked
+$ cd findings/roots/F01h_unchecked_kernel_body__harness && verus --crate-type=lib --no-cheating --no-external-by-default kcrate.rs
+    verification results:: 6 verified, 0 errors
+$ verus --crate-type=lib F02a_inherited_default_calls_nonterminating.rs
+    verification results:: 4 verified, 0 errors
+$ verus --crate-type=lib F02b_inherited_default_nonterminating_itself.rs
+    verification results:: 3 verified, 0 errors
+$ verus --crate-type=lib F02c_inherited_default_calls_unchecked_impl.rs
+    verification results:: 2 verified, 0 errors
+$ verus --crate-type=lib F02_control_generic_call.rs
+    error: call to `F02_control_generic_call::spin`, which is not checked for termination, in code that the convergent function `F02_control_generic_call::k` executes
+$ cd findings/roots/F02h1_control__harness && verus --crate-type=lib --no-cheating --no-external-by-default kcrate.rs
+    error: call to trait method `kcrate::kernel::Inner::act` in code that the convergent function `kcrate::kernel::K1::body` executes, but an implementation of the trait is not checked by Verus (it is marked external or written outside `verus!`)
+$ cd findings/roots/F02h1_racy_kernel_unchecked_impl_via_inherited_default__harness && verus --crate-type=lib --no-cheating --no-external-by-default kcrate.rs
+    verification results:: 8 verified, 0 errors
+$ cd findings/roots/F02h2_inherited_default_nonterminating__harness && verus --crate-type=lib --no-cheating --no-external-by-default kcrate.rs
+    verification results:: 10 verified, 0 errors
+$ verus --crate-type=lib F03a_dyn_behind_assoc_type.rs
+    verification results:: 4 verified, 0 errors
+$ verus --crate-type=lib F03b_dyn_behind_assoc_type_no_dyn_in_kernel.rs
+    verification results:: 5 verified, 0 errors
+$ cd findings/roots/F03h_control__harness && verus --crate-type=lib --no-cheating --no-external-by-default kcrate.rs
+    error: call to warp-convergent function `kcrate::kernel::relay` through `dyn`: the function that is called may differ between threads
+$ cd findings/roots/F03h_racy_kernel_dyn_assoc_type__harness && verus --crate-type=lib --no-cheating --no-external-by-default kcrate.rs
+    verification results:: 10 verified, 0 errors
+$ verus --crate-type=lib F04a_drop_impl_outside_macro.rs
+    verification results:: 1 verified, 0 errors
+$ verus --crate-type=lib F04b_drop_impl_external_attr.rs
+    verification results:: 1 verified, 0 errors
+$ verus --crate-type=lib --no-cheating F04c_drop_impl_outside_macro__no_cheating.rs
+    verification results:: 1 verified, 0 errors
+$ verus --crate-type=lib F04d_drop_checked_but_nonterminating.rs
+    verification results:: 3 verified, 0 errors
+$ cd findings/roots/F04h1_drop_external_spin__harness && verus --crate-type=lib --no-cheating --no-external-by-default kcrate.rs
+    verification results:: 7 verified, 0 errors
+$ cd findings/roots/F04h2_drop_checked_nonterminating__harness && verus --crate-type=lib --no-cheating --no-external-by-default kcrate.rs
+    verification results:: 9 verified, 0 errors
+$ cd findings/roots/F04h3_drop_external_write__harness && verus --crate-type=lib --no-cheating --no-external-by-default kcrate.rs
+    verification results:: 7 verified, 0 errors
+$ verus --crate-type=lib F04n_note_no_unwind_makes_verus_reject_unchecked_drop.rs
+    error: this may drop a `Guard`, whose `Drop` impl is not verified, in a `no_unwind` function; the impl may unwind or open invariants (verify the `Drop` impl, or move the value out)
+$ verus --crate-type=lib F05a_fn_value_nonterminating.rs
+    verification results:: 4 verified, 0 errors
+$ verus --crate-type=lib F05b_fn_value_local_nonterminating.rs
+    verification results:: 3 verified, 0 errors
+$ verus --crate-type=lib F05_control_direct_call.rs
+    error: call to trait method `core::clone::Clone::clone` in code that the convergent function `F05_control_direct_call::k` executes, but an implementation of the trait is not checked by Verus (it is marked external or written outside `verus!`)
+$ verus --crate-type=lib F05c_unchecked_clone_through_option.rs
+    verification results:: 1 verified, 0 errors
+$ verus --crate-type=lib F05d_unchecked_eq_through_ref.rs
+    verification results:: 1 verified, 0 errors
+$ verus --crate-type=lib F05e_nonterminating_clone_through_option.rs
+    verification results:: 3 verified, 0 errors
+$ verus --crate-type=lib F05f_unchecked_from_through_question_mark.rs
+    verification results:: 2 verified, 0 errors
+$ verus --crate-type=lib F07a_uniform_through_dyn.rs
+    verification results:: 3 verified, 0 errors
+$ verus --crate-type=lib F07b_uniform_generic_instantiated_with_dyn.rs
+    verification results:: 4 verified, 0 errors
+$ verus --crate-type=lib --no-cheating F07c_uniform_through_dyn__no_cheating.rs
+    verification results:: 3 verified, 0 errors
+$ verus --crate-type=lib --no-cheating F08a_untrusted_impl_inherits_uniform__no_cheating.rs
+    verification results:: 2 verified, 0 errors
+$ verus --crate-type=lib --no-cheating F08_control__no_cheating.rs
+    error: `#[verifier::warp(primitive)]` and `#[verifier::warp(uniform)]` are not allowed with `--no-cheating` outside trusted code
+$ verus --crate-type=lib F09a_async_fn_awaited_under_divergence.rs
+    verification results:: 2 verified, 0 errors
+$ verus --crate-type=lib F09b_async_fn_never_awaited.rs
+    verification results:: 2 verified, 0 errors
+$ verus --crate-type=lib F10a_two_role_attributes_primitive_dropped.rs
+    verification results:: 1 verified, 0 errors
+$ verus --crate-type=lib F10b_two_role_attributes_level_dropped.rs
+    verification results:: 1 verified, 0 errors
+$ verus --crate-type=lib F10c_role_on_module_ignored.rs
+    verification results:: 1 verified, 0 errors
+$ verus --crate-type=lib F10d_role_on_impl_block_ignored.rs
+    verification results:: 1 verified, 0 errors
+$ verus --crate-type=lib F10e_role_on_broadcast_lemma.rs
+    verification results:: 1 verified, 0 errors
+$ verus --crate-type=lib F10f_decreases_by_fn_not_checked.rs
+    verification results:: 2 verified, 0 errors
+$ verus --crate-type=lib F10g_role_on_external_fn_ignored.rs
+    verification results:: 1 verified, 0 errors
+$ verus --crate-type=lib F10h_proof_block_in_spec_fn_not_checked.rs
+    verification results:: 2 verified, 0 errors
+$ verus --crate-type=lib F11a_internal_attr_blanket.rs
+    verification results:: 2 verified, 0 errors
+$ cd findings/roots/F11h_internal_attr_blanket__harness && verus --crate-type=lib --no-cheating --no-external-by-default kcrate.rs
+    verification results:: 8 verified, 0 errors
+$ (F06_cross_crate) verus --crate-type=lib --crate-name cratea --export cratea.vir --compile cratea.rs
+    verification results:: 3 verified, 0 errors
+$ (F06_cross_crate) verus --crate-type=lib --crate-name crateb --import cratea=cratea.vir --extern cratea=libcratea.rlib crateb.rs
+    verification results:: 1 verified, 0 errors
+$ (F06_cross_crate) verus --crate-type=lib onecrate.rs     # control: the same code in one crate
+    error: call to `onecrate::spin`, which is not checked for termination, in code that the convergent function `onecrate::k` executes
+$ (F06_cross_crate) verus --crate-type=lib --crate-name cratec --export cratec.vir --compile cratec.rs
+    verification results:: 1 verified, 0 errors
+$ (F06_cross_crate) verus --crate-type=lib --crate-name crated --import cratec=cratec.vir --extern cratec=libcratec.rlib crated.rs
+    verification results:: 1 verified, 0 errors
+$ (F06_cross_crate) verus --crate-type=lib onecrate2.rs    # control: the same code in one crate
+    error: call to trait method `onecrate2::Helper::help` in code that the convergent function `onecrate2::k` executes, but an implementation of the trait is not checked by Verus (it is marked external or written outside `verus!`)

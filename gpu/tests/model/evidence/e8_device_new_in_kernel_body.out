@@ -1,0 +1,2 @@
+$ verus --crate-type=lib --no-cheating e8_device_new_in_kernel_body.rs
+verification results:: 6 verified, 0 errors

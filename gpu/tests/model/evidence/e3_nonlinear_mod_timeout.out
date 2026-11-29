@@ -1,0 +1,9 @@
+error: assert_nonlinear_by: resource limit (rlimit) exceeded; consider rerunning with `--profile` for more details
+  --> e3_nonlinear_mod_timeout.rs:14:5
+   |
+14 |     assert((bdim * bidx) % 32 == 0) by (nonlinear_arith)
+   |     ^^^^^^
+
+verification results:: 3 verified, 1 errors
+error: aborting due to 1 previous error
+
