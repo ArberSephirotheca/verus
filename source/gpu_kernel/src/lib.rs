@@ -9,6 +9,8 @@
 //!
 //! See gpu/DESIGN.md and gpu/rfcs/ in the repository.
 
+pub mod check;
+pub mod cuda;
 pub mod emit;
 pub mod export;
 pub mod fmt;
@@ -124,6 +126,24 @@ pub fn expand_items(items: Vec<Item>) -> (Vec<Item>, Vec<Error>) {
         }
     }
     (out, errors)
+}
+
+/// Every kernel among `items`, as written (for `emit-cuda`: the twin does not depend on
+/// the inference).
+pub fn parse_items(items: &[Item]) -> Vec<Result<kernel::Kernel, Vec<Error>>> {
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            Item::Fn(f) if kernel::is_kernel(f) => out.push(kernel::parse(f.clone())),
+            Item::Mod(m) => {
+                if let Some((_, content)) = &m.content {
+                    out.extend(parse_items(content));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Every kernel among `items`, analysed (for the exports of the command-line tool).

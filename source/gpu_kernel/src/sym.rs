@@ -503,6 +503,16 @@ fn map_children(s: Sym) -> Sym {
     }
 }
 
+/// Does the value multiply two unknowns, or divide by one? Verus's default solver mode does
+/// not reason about such terms; the race proofs then ask for non-linear arithmetic.
+pub fn nonlinear(s: &Sym) -> bool {
+    s.mentions(&|x| match x {
+        Sym::Mul(a, b) => a.as_int().is_none() && b.as_int().is_none(),
+        Sym::Div(_, b) | Sym::Mod(_, b) => b.as_int().is_none(),
+        _ => false,
+    })
+}
+
 /// `a - b` if it is a constant.
 pub fn const_diff(a: &Sym, b: &Sym) -> Option<i128> {
     lin(&Sym::Sub(Box::new(a.clone()), Box::new(b.clone()))).as_konst()

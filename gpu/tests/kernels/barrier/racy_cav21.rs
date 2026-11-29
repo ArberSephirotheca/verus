@@ -11,7 +11,7 @@ use vstd::prelude::*;
 
 verus! {
 
-kernel fn cav21(n: u32, a: u32, x: &Buf, y: &Buf) //~ ERROR[race-free]
+kernel fn cav21(n: u32, a: u32, x: &Buf, y: &Buf)
     requires
         grid_dim() == 1,
         block_dim() <= x.len(),
@@ -20,7 +20,7 @@ kernel fn cav21(n: u32, a: u32, x: &Buf, y: &Buf) //~ ERROR[race-free]
 {
     for r in 0..n {
         for i in 0..n {
-            y[thread_idx()] = a.wrapping_mul(x[thread_idx()]);
+            y[thread_idx()] = a.wrapping_mul(x[thread_idx()]); //~ ERROR[msg:data race: the store at line 23 and the load at line 27 can touch the same cell of `y`]
         }
         sync_threads();
         for j in 0..n {

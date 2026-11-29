@@ -11,7 +11,7 @@ use vstd::prelude::*;
 
 verus! {
 
-kernel fn shuffle_does_not_order_memory(output: &Buf) //~ ERROR[race-free]
+kernel fn shuffle_does_not_order_memory(output: &Buf)
     requires
         grid_dim() == 1,
         block_dim() <= 32,
@@ -19,7 +19,7 @@ kernel fn shuffle_does_not_order_memory(output: &Buf) //~ ERROR[race-free]
 {
     let scratch = shared_buf(1);
     if thread_idx() == 0 {
-        scratch[0] = 1;
+        scratch[0] = 1; //~ ERROR[msg:data race: the store at line 22 and the load at line 25 can touch the same cell of `scratch`]
     }
     let value = shfl(thread_idx(), 0);
     output[thread_idx()] = scratch[0].wrapping_add(value);
