@@ -78,7 +78,8 @@ with the port's (`rfcs/0004`, `gpu/tools/conform.py`).
    module `#[verus::untrusted]`, `#[forbid(unsafe_code)]`). A wrong inference can make a
    correct kernel fail to verify. It cannot make a racy kernel verify: a footprint that is too
    small fails at the access, one that is too large fails the race obligation, a wrong
-   schedule or phase fails at the barrier.
+   schedule or phase fails at the barrier. `gpu/tools/tamper.py` tries exactly that on real
+   expansions and expects every attempt to be rejected by the model.
 2. **Unsupported means rejected.** A construct the expansion does not handle is an error that
    names the missing capability. It is never dropped, and the program is never changed to
    make it fit. Making a footprint larger than necessary is allowed; that is precision, not

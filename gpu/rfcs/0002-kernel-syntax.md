@@ -39,6 +39,7 @@ that is only correct on one block says `grid_dim() == 1`. There is no `ensures` 
 | `for v in lo..hi { }` | counted loop, step 1 |
 | `for v in (lo..hi).step_by(s) { }` | counted loop with a step: `for (v = lo; v < hi; v += s)`. `s` has the type of the bounds and must be positive |
 | `while c invariant .. decreases .. { }` | general loop; it may not contain a barrier or a collective |
+| `while x > 0 { ..; x = x / 2; }` | a loop over a local that starts at a literal, is compared with a literal and advanced by a literal: the values are known, so it may contain barriers and collectives (the shuffle reduction). No `decreases` is needed |
 | `let`, assignment, arithmetic, `proof { }`, `assert(..)` | as in Verus |
 
 Inside `proof { }`, `assert`, and loop invariants, the launch queries are values: a kernel
@@ -90,7 +91,11 @@ Generated code carries the source position of the construct it was generated for
   store at line 23 and the load at line 27 can touch the same cell of `y` from two threads
   in the same phase" (or "between blocks: ... and no barrier orders two blocks");
 - a guard that is not uniform is reported at the condition, a rejected construct at the
-  construct, with the capability's name.
+  construct, with the capability's name;
+- a host call that does not meet the launch contract is reported at the call, with the
+  clause: "launch of `fill`: the kernel requires `block_dim() <= y.len()`, and this launch
+  does not establish it for every block", "`x` and `y` must be distinct buffers", "the
+  buffer `y` does not belong to this device".
 
 ## Why an expansion in `verus!`
 
