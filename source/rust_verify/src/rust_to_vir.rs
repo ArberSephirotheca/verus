@@ -84,6 +84,13 @@ fn check_item<'tcx>(
     if vattrs.external_fn_specification && !matches!(&item.kind, ItemKind::Fn { .. }) {
         return err_span_vec(item.span, "`external_fn_specification` attribute not supported here");
     }
+    if vattrs.warp.is_some() && !matches!(&item.kind, ItemKind::Fn { .. }) {
+        // on a module, an impl block or a trait it would silently do nothing
+        return err_span_vec(
+            item.span,
+            "`#[verifier::warp(...)]`, `#[verifier::block(...)]` and `#[verifier::cluster(...)]` can be used only on functions",
+        );
+    }
     if vattrs.external_type_specification && !matches!(&item.kind, ItemKind::Struct(..)) {
         if matches!(&item.kind, ItemKind::Enum(..)) {
             return err_span_vec(
