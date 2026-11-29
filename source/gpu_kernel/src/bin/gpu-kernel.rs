@@ -9,7 +9,7 @@
 //! Exit status: 0, or 1 if a kernel was rejected, or 2 for a usage or parse error.
 
 use std::process::ExitCode;
-use verus_gpu_kernel::{Error, Items, analyse_items, expand_items, export, preprocess};
+use verus_gpu_kernel::{Error, Items, analyse_items, export, preprocess};
 use verus_syn::Item;
 
 fn text(items: &[Item]) -> String {
@@ -89,13 +89,13 @@ fn main() -> ExitCode {
                         out.push_str(&text(&[item]));
                     }
                     Part::Verus(items) => {
-                        let (items, errors) = expand_items(items);
+                        let (tokens, errors) = verus_gpu_kernel::expand_stream(items);
                         if !errors.is_empty() {
                             failed = true;
                             report(path, &errors);
                         }
                         out.push_str("\nverus! {\n\n");
-                        out.push_str(&text(&items));
+                        out.push_str(&verus_gpu_kernel::fmt::pretty(tokens));
                         out.push_str("\n} // verus!\n");
                     }
                 }

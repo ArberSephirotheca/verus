@@ -163,7 +163,6 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
         em.errors.append(&mut q.errors);
     }
     let mut distinct = Vec::new();
-    let mut distinct_args = Vec::new();
     for (i, a) in buffers.iter().enumerate() {
         for b in buffers.iter().skip(i + 1) {
             distinct.push(quote!(&& self.#a.id() != self.#b.id()));
@@ -171,10 +170,58 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
     }
     let param_bufs: Vec<_> =
         kernel.params.iter().filter(|p| p.kind == ParamKind::Buf).map(|p| p.name.clone()).collect();
+
+    // What a launch must establish, clause by clause, each with the message a host call gets
+    // when it fails it.
+    let said = |text: String| proc_macro2::Literal::string(&text);
+    let mut launch_requires = Vec::new();
+    {
+        let msg = said(format!("launch of `{}`: the grid needs at least one block", name));
+        launch_requires.push(quote!(#![verifier::custom_err(#msg)] 0 < grid_dim,));
+        let msg = said(format!("launch of `{}`: a block has between 1 and 1024 threads", name));
+        launch_requires.push(quote!(#![verifier::custom_err(#msg)] 0 < block_dim <= 1024,));
+    }
+    for b in &param_bufs {
+        let msg = said(format!(
+            "launch of `{}`: the buffer `{}` does not belong to this device",
+            name, b
+        ));
+        launch_requires
+            .push(quote!(#![verifier::custom_err(#msg)] old(dev).allocated().contains(#b.id()),));
+    }
     for (i, a) in param_bufs.iter().enumerate() {
         for b in param_bufs.iter().skip(i + 1) {
-            distinct_args.push(quote!(#a.id() != #b.id(),));
+            let msg =
+                said(format!("launch of `{}`: `{}` and `{}` must be distinct buffers", name, a, b));
+            launch_requires.push(quote!(#![verifier::custom_err(#msg)] #a.id() != #b.id(),));
         }
+    }
+    let mut contract_fns = Vec::new();
+    let mut contract_calls = Vec::new();
+    for (i, (clause, written)) in requires.iter().zip(kernel.requires.iter()).enumerate() {
+        let f = format_ident!("contract_{}", i);
+        let shown: String = crate::fmt::pretty(quote::ToTokens::to_token_stream(written))
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let doc = format!(" The clause `{}` of the launch contract.", shown);
+        contract_fns.push(quote! {
+            #[doc = #doc]
+            pub open spec fn #f(launch: Launch #(, #contract_params)*) -> bool {
+                #clause
+            }
+        });
+        contract_calls.push(quote!(&& Self::#f(launch #(, #param_names)*)));
+        let msg = said(format!(
+            "launch of `{}`: the kernel requires `{}`, and this launch does not establish it for every block",
+            name, shown
+        ));
+        launch_requires.push(quote! {
+            #![verifier::custom_err(#msg)]
+            forall|l: Launch| #![trigger Self::#f(l #(, #param_names)*)]
+                !(l.gdim == grid_dim && l.bidx < grid_dim && l.bdim == block_dim && l.cdim == 1)
+                    || Self::#f(l #(, #param_names)*),
+        });
     }
 
     // ---- footprints: one specification function per access ---------------------------
@@ -334,8 +381,10 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
         impl #generics #name #generics {
             /// The launch contract: what the kernel assumes of its arguments and of the launch.
             pub open spec fn contract(launch: Launch #(, #contract_params)*) -> bool {
-                true #(&& (#requires))*
+                true #(#contract_calls)*
             }
+
+            #(#contract_fns)*
 
             #(#site_fns)*
 
@@ -347,13 +396,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             #[allow(unused_variables)]
             pub fn launch(dev: &mut Device, grid_dim: u32, block_dim: u32 #(, #launch_params)*)
                 requires
-                    0 < grid_dim,
-                    0 < block_dim <= 1024,
-                    #(old(dev).allocated().contains(#param_bufs.id()),)*
-                    #(#distinct_args)*
-                    forall|l: Launch| #![trigger Self::contract(l #(, #param_names)*)]
-                        !(l.gdim == grid_dim && l.bidx < grid_dim && l.bdim == block_dim && l.cdim == 1)
-                            || Self::contract(l #(, #param_names)*),
+                    #(#launch_requires)*
                 ensures
                     #allocated_after,
             {

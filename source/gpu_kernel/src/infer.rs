@@ -342,6 +342,20 @@ struct Induction {
     step: Sym,
 }
 
+/// A loop whose iterations are numbered by a variable of the protocol.
+struct Counted {
+    binder: Binder,
+    /// What the body sees besides: the loop variable itself, if the binder is it.
+    scope: Vec<(String, Slot)>,
+    /// Locals with a known value in every iteration, in terms of the binder.
+    presets: Vec<(String, Val)>,
+    /// The number of the iteration the binder stands for (0 for the first), the number of
+    /// iterations, and the binder's value in the first iteration. `None`: not known.
+    iter: Option<Sym>,
+    trips: Option<Sym>,
+    first: Option<Sym>,
+}
+
 /// The names a pattern binds.
 #[derive(Default)]
 struct Bound(Vec<String>);
@@ -897,8 +911,18 @@ impl<'k> Walker<'k> {
             Expr::Assign(a) => {
                 if let Expr::Index(ix) = &mut *a.left {
                     if let Some(buf) = self.buffer_of(&ix.expr) {
-                        let index = self.expr(&mut ix.index);
+                        // Rust evaluates the assigned value before the place. Both orders
+                        // give the same accesses; they could differ only in the order of
+                        // events, so an event inside the index is not accepted.
+                        if Levels::of_expr(&ix.index).any() {
+                            self.unsupported(
+                                ix.index.span(),
+                                "conditional-event",
+                                "a barrier or warp collective inside the index of a store",
+                            );
+                        }
                         self.expr(&mut a.right);
+                        let index = self.expr(&mut ix.index);
                         let (_, witness) = self.site(Mode::Write, buf.clone(), index, span);
                         let n = self.fresh;
                         self.fresh += 1;
@@ -909,8 +933,8 @@ impl<'k> Walker<'k> {
                         let (b, th) = (Ident::new(&buf, span), Ident::new(TH, span));
                         let (index_expr, value_expr) = (&ix.index, &a.right);
                         *e = parse_quote_spanned! {span=> {
-                            let #idx = #index_expr;
                             let #val = #value_expr;
+                            let #idx = #index_expr;
                             #witness
                             #b.write(#idx, #val, #th);
                         }};
@@ -1511,13 +1535,138 @@ impl<'k> Walker<'k> {
         }
     }
 
-    /// Inside the loop with variable `b` starting at `lo`, an induction variable is
-    /// `start + (v - lo) * step` at the beginning of the iteration `v`.
-    fn bind_inductions(&mut self, inductions: &[Induction], b: usize, lo: &Sym) {
-        for i in inductions {
-            let value = add(i.start.sym.clone(), mul(sub(Sym::Var(b), lo.clone()), i.step.clone()));
-            self.set_local(&i.name, Some(Val { sym: value, ty: i.start.ty }));
+    /// The loop invariant that says where the thread is in its phases and schedules.
+    fn state_invariant(&mut self, h: &Counters, span: Span) -> Expr {
+        let text = format!(
+            "{th}@ == (State {{ bphase: ({}) as nat, bpc: ({}) as nat, wphase: ({}) as nat, wpc: ({}) as nat, ..old({th})@ }})",
+            self.body_text(&h.bp),
+            self.body_text(&h.bpc),
+            self.body_text(&h.wp),
+            self.body_text(&h.wpc),
+            th = TH
+        );
+        parse_expr(&text, span, &mut self.errors)
+    }
+
+    /// Walk the body of a counted loop. If the body contains events, the counters inside are
+    /// `at entry + iteration * per_iteration`; they are returned as they are at the head of
+    /// an iteration, for the loop invariant. `None`: an error was reported.
+    fn counted(
+        &mut self,
+        body: &mut Block,
+        c: Counted,
+        levels: Levels,
+        span: Span,
+    ) -> Option<Option<Counters>> {
+        let b = self.proto.binders.len();
+        let scope: HashMap<String, Slot> = c.scope.iter().cloned().collect();
+        if !levels.any() {
+            self.proto.binders.push(c.binder);
+            self.active.push(b);
+            self.env.push(scope);
+            for (name, v) in &c.presets {
+                self.set_local(name, Some(v.clone()));
+            }
+            self.block(body);
+            self.env.pop();
+            self.active.pop();
+            return Some(None);
         }
+        let level = levels.coarsest();
+        let (Some(iter), Some(trips), Some(first)) = (c.iter, c.trips, c.first) else {
+            self.err(span, "internal error: a loop with events whose bounds are not known");
+            return None;
+        };
+        if self.in_while > 0 {
+            self.unsupported(
+                span,
+                "while-barrier",
+                "a barrier or warp collective inside a `while` loop",
+            );
+            return None;
+        }
+        // How far does one iteration advance the counters? Measure it on a copy.
+        let mut dry = self.clone();
+        dry.c = Counters::zero();
+        dry.block_sched.clear();
+        dry.warp_sched.clear();
+        dry.proto.binders.push(c.binder.clone());
+        dry.active.push(b);
+        dry.env.push(scope.clone());
+        for (name, v) in &c.presets {
+            dry.set_local(name, Some(v.clone()));
+        }
+        let mut body_copy = body.clone();
+        dry.block(&mut body_copy);
+        if dry.errors.len() > self.errors.len() {
+            self.errors = dry.errors;
+            return None;
+        }
+        let deltas = [dry.c.bp.as_int(), dry.c.bpc.as_int(), dry.c.wp.as_int(), dry.c.wpc.as_int()];
+        let [Some(d_bp), Some(d_bpc), Some(d_wp), Some(d_wpc)] = deltas else {
+            self.unsupported(
+                span,
+                "nested-barrier-loops",
+                "a loop whose iterations do not all execute the same, literal, number of barriers and collectives (for example a barrier loop nested in it with a bound that is not a literal)",
+            );
+            return None;
+        };
+        let guard_b = (level == Level::Block) as i128;
+        let guard_w = (level == Level::Warp) as i128;
+        let (per_b, per_w) = (d_bpc + guard_b, d_wpc + guard_w);
+
+        self.proto.binders.push(c.binder);
+        let entry = self.c.clone();
+        let at_head = Counters {
+            bp: add(entry.bp.clone(), mul(iter.clone(), int(d_bp))),
+            bpc: add(entry.bpc.clone(), mul(iter.clone(), int(per_b))),
+            wp: add(entry.wp.clone(), mul(iter.clone(), int(d_wp))),
+            wpc: add(entry.wpc.clone(), mul(iter.clone(), int(per_w))),
+        };
+        self.c = Counters {
+            bpc: add(at_head.bpc.clone(), int(guard_b)),
+            wpc: add(at_head.wpc.clone(), int(guard_w)),
+            ..at_head.clone()
+        };
+        let outer_block = std::mem::take(&mut self.block_sched);
+        let outer_warp = std::mem::take(&mut self.warp_sched);
+        self.active.push(b);
+        self.env.push(scope);
+        for (name, v) in &c.presets {
+            self.set_local(name, Some(v.clone()));
+        }
+        self.block(body);
+        self.env.pop();
+        self.active.pop();
+        let body_block = std::mem::replace(&mut self.block_sched, outer_block);
+        let body_warp = std::mem::replace(&mut self.warp_sched, outer_warp);
+        if levels.block {
+            self.block_sched.push(Sched::Loop {
+                binder: b,
+                lo: first.clone(),
+                trips: trips.clone(),
+                guarded: level == Level::Block,
+                per_iter: per_b,
+                body: body_block,
+            });
+        }
+        if levels.warp {
+            self.warp_sched.push(Sched::Loop {
+                binder: b,
+                lo: first,
+                trips: trips.clone(),
+                guarded: level == Level::Warp,
+                per_iter: per_w,
+                body: body_warp,
+            });
+        }
+        self.c = Counters {
+            bp: add(entry.bp, mul(trips.clone(), int(d_bp))),
+            bpc: add(add(entry.bpc, mul(trips.clone(), int(per_b))), int(guard_b)),
+            wp: add(entry.wp, mul(trips.clone(), int(d_wp))),
+            wpc: add(add(entry.wpc, mul(trips, int(per_w))), int(guard_w)),
+        };
+        Some(Some(at_head))
     }
 
     fn for_loop(&mut self, e: &mut Expr) {
@@ -1622,10 +1771,7 @@ impl<'k> Walker<'k> {
             below: None,
         };
 
-        let mut clamp = true;
-        let mut head: Option<Counters> = None;
         let level = if levels.any() { Some(levels.coarsest()) } else { None };
-
         if let Some(level) = level {
             let group = if level == Level::Block { "block" } else { "warp" };
             let (Some(lo_s), Some(hi_s)) = (&lo_sym, &hi_sym) else {
@@ -1648,116 +1794,40 @@ impl<'k> Walker<'k> {
                 );
                 return;
             }
-            if self.in_while > 0 {
-                self.unsupported(
-                    span,
-                    "while-barrier",
-                    "a barrier or warp collective inside a `while` loop",
-                );
-                return;
-            }
-            // How far does one iteration advance the counters? Measure it on a copy.
-            let mut dry = self.clone();
-            dry.c = Counters::zero();
-            dry.block_sched.clear();
-            dry.warp_sched.clear();
-            let b = dry.proto.binders.len();
-            dry.proto.binders.push(binder.clone());
-            dry.active.push(b);
-            dry.env.push(HashMap::from([(var.to_string(), Slot::LoopVar(b, ty))]));
-            dry.bind_inductions(&inductions, b, lo_s);
-            let mut body_copy = f.body.clone();
-            dry.block(&mut body_copy);
-            if dry.errors.len() > self.errors.len() {
-                self.errors = dry.errors;
-                return;
-            }
-            let deltas =
-                [dry.c.bp.as_int(), dry.c.bpc.as_int(), dry.c.wp.as_int(), dry.c.wpc.as_int()];
-            let [Some(d_bp), Some(d_bpc), Some(d_wp), Some(d_wpc)] = deltas else {
-                self.unsupported(
-                    span,
-                    "nested-barrier-loops",
-                    "a loop whose iterations do not all execute the same, literal, number of barriers and collectives (for example a barrier loop nested in it with a bound that is not a literal)",
-                );
-                return;
-            };
-            let (trips, c) = self.trips(lo_s, hi_s);
-            clamp = c;
-            let guard_b = (level == Level::Block) as i128;
-            let guard_w = (level == Level::Warp) as i128;
-            let (per_b, per_w) = (d_bpc + guard_b, d_wpc + guard_w);
-
-            let b = self.proto.binders.len();
-            self.proto.binders.push(binder);
-            let iter = sub(Sym::Var(b), lo_s.clone());
-            let entry = self.c.clone();
-            let at_head = Counters {
-                bp: add(entry.bp.clone(), mul(iter.clone(), int(d_bp))),
-                bpc: add(entry.bpc.clone(), mul(iter.clone(), int(per_b))),
-                wp: add(entry.wp.clone(), mul(iter.clone(), int(d_wp))),
-                wpc: add(entry.wpc.clone(), mul(iter.clone(), int(per_w))),
-            };
-            self.c = Counters {
-                bpc: add(at_head.bpc.clone(), int(guard_b)),
-                wpc: add(at_head.wpc.clone(), int(guard_w)),
-                ..at_head.clone()
-            };
-            head = Some(at_head);
-            let outer_block = std::mem::take(&mut self.block_sched);
-            let outer_warp = std::mem::take(&mut self.warp_sched);
-            self.active.push(b);
-            self.env.push(HashMap::from([(var.to_string(), Slot::LoopVar(b, ty))]));
-            self.bind_inductions(&inductions, b, lo_s);
-            self.block(&mut f.body);
-            self.env.pop();
-            self.active.pop();
-            let body_block = std::mem::replace(&mut self.block_sched, outer_block);
-            let body_warp = std::mem::replace(&mut self.warp_sched, outer_warp);
-            if levels.block {
-                self.block_sched.push(Sched::Loop {
-                    binder: b,
-                    lo: lo_s.clone(),
-                    trips: trips.clone(),
-                    guarded: level == Level::Block,
-                    per_iter: per_b,
-                    body: body_block,
-                });
-            }
-            if levels.warp {
-                self.warp_sched.push(Sched::Loop {
-                    binder: b,
-                    lo: lo_s.clone(),
-                    trips: trips.clone(),
-                    guarded: level == Level::Warp,
-                    per_iter: per_w,
-                    body: body_warp,
-                });
-            }
-            self.c = Counters {
-                bp: add(entry.bp, mul(trips.clone(), int(d_bp))),
-                bpc: add(add(entry.bpc, mul(trips.clone(), int(per_b))), int(guard_b)),
-                wp: add(entry.wp, mul(trips.clone(), int(d_wp))),
-                wpc: add(add(entry.wpc, mul(trips, int(per_w))), int(guard_w)),
-            };
-        } else {
-            if let (Some(lo_s), Some(hi_s)) = (&lo_sym, &hi_sym) {
-                clamp = self.trips(lo_s, hi_s).1;
-            }
-            let b = self.proto.binders.len();
-            self.proto.binders.push(binder);
-            self.active.push(b);
-            self.env.push(HashMap::from([(var.to_string(), Slot::LoopVar(b, ty))]));
-            if let Some(lo_s) = &lo_sym {
-                self.bind_inductions(&inductions, b, lo_s);
-            }
-            self.block(&mut f.body);
-            self.env.pop();
-            self.active.pop();
         }
+        // The body, as iteration `v - lo` of the loop.
+        let this_loop = self.proto.binders.len();
+        let (iter, trips, clamp) = match (&lo_sym, &hi_sym) {
+            (Some(lo_s), Some(hi_s)) => {
+                let (trips, clamp) = self.trips(lo_s, hi_s);
+                (Some(sub(Sym::Var(this_loop), lo_s.clone())), Some(trips), clamp)
+            }
+            _ => (None, None, true),
+        };
+        let presets: Vec<(String, Val)> = match &lo_sym {
+            Some(lo_s) => inductions
+                .iter()
+                .map(|i| {
+                    let value = add(
+                        i.start.sym.clone(),
+                        mul(sub(Sym::Var(this_loop), lo_s.clone()), i.step.clone()),
+                    );
+                    (i.name.clone(), Val { sym: value, ty: i.start.ty })
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let counted = Counted {
+            binder,
+            scope: vec![(var.to_string(), Slot::LoopVar(this_loop, ty))],
+            presets,
+            iter,
+            trips,
+            first: lo_sym.clone(),
+        };
+        let Some(head) = self.counted(&mut f.body, counted, levels, span) else { return };
         self.kill(&assigned.0);
         // After the loop an induction variable has advanced once per iteration.
-        let this_loop = self.proto.binders.len() - 1;
         let mut induction_invariants: Vec<Expr> = Vec::new();
         let mut induction_hints = proc_macro2::TokenStream::new();
         if let Some(lo_s) = &lo_sym {
@@ -1811,15 +1881,7 @@ impl<'k> Walker<'k> {
         let mut invariants: Vec<Expr> =
             vec![parse_quote_spanned! {span=> #v_lo <= #var && #var <= #v_hi }];
         if let Some(h) = &head {
-            let text = format!(
-                "{th}@ == (State {{ bphase: ({}) as nat, bpc: ({}) as nat, wphase: ({}) as nat, wpc: ({}) as nat, ..old({th})@ }})",
-                self.body_text(&h.bp),
-                self.body_text(&h.bpc),
-                self.body_text(&h.wp),
-                self.body_text(&h.wpc),
-                th = TH
-            );
-            invariants.push(parse_expr(&text, span, &mut self.errors));
+            invariants.push(self.state_invariant(h, span));
         }
         invariants.append(&mut induction_invariants);
         if let Some(inv) = &mut f.invariant {
@@ -2043,7 +2105,208 @@ impl<'k> Walker<'k> {
         }};
     }
 
+    /// `while x < c { ..; x = x / d; .. }` and its relatives: a loop over a local that starts
+    /// at a literal, is compared with a literal and is advanced once per iteration by a literal.
+    /// The values the local takes are then known when the kernel is expanded: its name, its
+    /// type, and the values, the last of which fails the condition.
+    fn literal_values(&self, w: &verus_syn::ExprWhile) -> Option<(String, Ty, Vec<i128>)> {
+        fn strip(mut e: &Expr) -> &Expr {
+            while let Expr::Paren(p) = e {
+                e = &p.expr;
+            }
+            e
+        }
+        fn lit(e: &Expr) -> Option<i128> {
+            match strip(e) {
+                Expr::Lit(l) => match &l.lit {
+                    Lit::Int(i) => i.base10_parse::<i128>().ok(),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        // `v op k`, one step of the local
+        fn apply(op: &BinOp, v: i128, k: i128) -> Option<i128> {
+            match op {
+                BinOp::Add(_) | BinOp::AddAssign(_) => v.checked_add(k),
+                BinOp::Sub(_) | BinOp::SubAssign(_) => v.checked_sub(k),
+                BinOp::Mul(_) | BinOp::MulAssign(_) => v.checked_mul(k),
+                BinOp::Div(_) | BinOp::DivAssign(_) if k > 0 => Some(v / k),
+                BinOp::Shr(_) | BinOp::ShrAssign(_) if (0..64).contains(&k) => Some(v >> k),
+                BinOp::Shl(_) | BinOp::ShlAssign(_) if (0..64).contains(&k) => {
+                    v.checked_shl(k as u32)
+                }
+                _ => None,
+            }
+        }
+        let Expr::Binary(c) = strip(&w.cond) else { return None };
+        let op = match &c.op {
+            BinOp::Lt(_) => CmpOp::Lt,
+            BinOp::Le(_) => CmpOp::Le,
+            BinOp::Gt(_) => CmpOp::Gt,
+            BinOp::Ge(_) => CmpOp::Ge,
+            BinOp::Ne(_) => CmpOp::Ne,
+            _ => return None,
+        };
+        // the local on one side of the comparison, the literal on the other
+        let (name, bound, local_left) =
+            match (local_name(&c.left), lit(&c.right), lit(&c.left), local_name(&c.right)) {
+                (Some(n), Some(k), _, _) => (n, k, true),
+                (_, _, Some(k), Some(n)) => (n, k, false),
+                _ => return None,
+            };
+        let holds = |v: i128| if local_left { op.eval(v, bound) } else { op.eval(bound, v) };
+        let Some(Slot::Val(Some(start))) = self.lookup(&name) else { return None };
+        let (first, ty) = (start.sym.as_int()?, start.ty);
+        if ty == Ty::Bool {
+            return None;
+        }
+        // one assignment to it, a statement of the body: `x = x op k;` or `x op= k;`
+        let mut count = CountAssign { name: &name, n: 0 };
+        count.visit_block(&w.body);
+        if count.n != 1 {
+            return None;
+        }
+        let mut step: Option<(BinOp, i128)> = None;
+        for stmt in &w.body.stmts {
+            let Stmt::Expr(e, _) = stmt else { continue };
+            match e {
+                Expr::Binary(b)
+                    if is_assign_op(&b.op)
+                        && local_name(&b.left).as_deref() == Some(name.as_str()) =>
+                {
+                    step = Some((b.op.clone(), lit(&b.right)?));
+                }
+                Expr::Assign(a) if local_name(&a.left).as_deref() == Some(name.as_str()) => {
+                    let Expr::Binary(b) = strip(&a.right) else { return None };
+                    if local_name(&b.left).as_deref() != Some(name.as_str()) {
+                        return None;
+                    }
+                    step = Some((b.op.clone(), lit(&b.right)?));
+                }
+                _ => {}
+            }
+        }
+        let (step_op, step_by) = step?;
+        let limit = 1i128 << ty.bits();
+        let mut values = vec![first];
+        while holds(values[values.len() - 1]) {
+            if values.len() > 64 {
+                return None;
+            }
+            let next = apply(&step_op, values[values.len() - 1], step_by)?;
+            if !(0..limit).contains(&next) {
+                return None;
+            }
+            values.push(next);
+        }
+        Some((name, ty, values))
+    }
+
+    /// A loop whose variable takes values known at expansion time (`literal_values`) is a
+    /// counted loop over its iteration count `k`, in which the variable is the k-th of those
+    /// values. That is how `while offset > 0 { v = v + shfl_xor(v, offset); offset = offset / 2; }`
+    /// can contain collectives: every lane runs it the same, literal, number of times.
+    ///
+    /// The loop is kept as written. The expansion adds the count as a ghost variable and the
+    /// invariant that ties the variable to it; if the values computed here were wrong, that
+    /// invariant would not verify. Returns false if the loop is not of this shape.
+    fn literal_while(&mut self, e: &mut Expr) -> bool {
+        let values = match &*e {
+            Expr::While(w) => self.literal_values(w),
+            _ => None,
+        };
+        let Some((name, ty, values)) = values else { return false };
+        let Expr::While(w) = e else { return false };
+        let span = w.while_token.span();
+        if let Some(l) = &w.label {
+            self.unsupported(l.span(), "early-exit", "a labelled loop");
+        }
+        let levels = Levels::of_block(&w.body);
+        let level = if levels.any() { Some(levels.coarsest()) } else { None };
+        let trips = values.len() - 1;
+        let mut assigned = Assigned::default();
+        assigned.visit_block(&w.body);
+        assigned.0.remove(&name);
+        self.kill(&assigned.0);
+        // the condition compares a local with a literal: lowering it records nothing
+        self.expr(&mut w.cond);
+
+        let b = self.proto.binders.len();
+        let k = Ident::new(&format!("{}__k", name), span);
+        let mut binder_name = format!("{}_k", name);
+        if self.proto.binders.iter().any(|x| x.name == binder_name) {
+            binder_name = format!("{}_{}", binder_name, b);
+        }
+        let binder = Binder {
+            name: binder_name,
+            exec: k.clone(),
+            ty: Ty::Lit,
+            lo: Some(int(0)),
+            hi: Some(int(trips as i128)),
+            below: None,
+        };
+        // the variable in iteration k (and, at k == trips, after the loop)
+        let mut table = int(values[trips]);
+        for i in (0..trips).rev() {
+            table = ite(cmp(CmpOp::Eq, Sym::Var(b), int(i as i128)), int(values[i]), table);
+        }
+        let counted = Counted {
+            binder,
+            scope: Vec::new(),
+            presets: vec![(name.clone(), Val { sym: table.clone(), ty })],
+            iter: Some(Sym::Var(b)),
+            trips: Some(int(trips as i128)),
+            first: Some(int(0)),
+        };
+        let Some(head) = self.counted(&mut w.body, counted, levels, span) else { return true };
+        self.kill(&assigned.0);
+        self.set_local(&name, Some(Val { sym: int(values[trips]), ty }));
+
+        let th = Ident::new(TH, span);
+        let x = Ident::new(&name, span);
+        let trips_lit = proc_macro2::Literal::usize_unsuffixed(trips);
+        let table_expr = parse_expr(&self.body_text(&table), span, &mut self.errors);
+        let mut invariants: Vec<Expr> = vec![
+            parse_quote_spanned! {span=> 0 <= #k && #k <= #trips_lit },
+            parse_quote_spanned! {span=> (#x as int) == #table_expr },
+        ];
+        if let Some(h) = &head {
+            invariants.push(self.state_invariant(h, span));
+        }
+        if let Some(inv) = &mut w.invariant {
+            for mut user in inv.exprs.exprs.iter().cloned() {
+                self.spec(&mut user);
+                invariants.push(user);
+            }
+        }
+        let cond = &w.cond;
+        let guard: Expr = match level {
+            None => (**cond).clone(),
+            Some(Level::Block) => parse_quote_spanned! {span=> #th.uniform_block(#cond)},
+            Some(Level::Warp) => parse_quote_spanned! {span=> #th.uniform_warp(#cond)},
+        };
+        let body = &w.body;
+        *e = parse_quote_spanned! {span=> {
+            let ghost mut #k: int = 0;
+            while #guard
+                invariant
+                    #(#invariants,)*
+                decreases #trips_lit - #k,
+            {
+                #body
+                proof {
+                    #k = #k + 1;
+                }
+            }
+        }};
+        true
+    }
+
     fn while_loop(&mut self, e: &mut Expr) {
+        if self.literal_while(e) {
+            return;
+        }
         let Expr::While(w) = e else { return };
         let span = w.while_token.span();
         if let Some(l) = &w.label {

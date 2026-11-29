@@ -89,11 +89,16 @@ pub fn analyse(f: ItemFn) -> Result<Analysed, Vec<Error>> {
     Ok(Analysed { kernel, inferred })
 }
 
+/// The tokens one `kernel fn` expands to.
+pub fn expand_tokens(f: ItemFn) -> Result<TokenStream, Vec<Error>> {
+    let a = analyse(f)?;
+    emit::expand(&a.kernel, &a.inferred)
+}
+
 /// The items one `kernel fn` expands to.
 pub fn expand_fn(f: ItemFn) -> Result<Vec<Item>, Vec<Error>> {
     let span = f.sig.ident.span();
-    let a = analyse(f)?;
-    let tokens = emit::expand(&a.kernel, &a.inferred)?;
+    let tokens = expand_tokens(f)?;
     match verus_syn::parse2::<Items>(tokens.clone()) {
         Ok(items) => Ok(items.0),
         Err(e) => Err(vec![Error::new(
@@ -123,6 +128,36 @@ pub fn expand_items(items: Vec<Item>) -> (Vec<Item>, Vec<Error>) {
                 out.push(Item::Mod(m));
             }
             other => out.push(other),
+        }
+    }
+    (out, errors)
+}
+
+/// The same as `expand_items`, as tokens (for printing an expansion). The tokens of a kernel
+/// are the ones the expansion produced: printing parsed items would lose the attributes
+/// inside specification clauses (the messages of the launch contract).
+pub fn expand_stream(items: Vec<Item>) -> (TokenStream, Vec<Error>) {
+    use quote::ToTokens;
+    let mut out = TokenStream::new();
+    let mut errors = Vec::new();
+    for item in items {
+        match item {
+            Item::Fn(f) if kernel::is_kernel(&f) => match expand_tokens(f.clone()) {
+                // (parsed as well, so that what is printed is known to be well formed)
+                Ok(tokens) => match expand_fn(f) {
+                    Ok(_) => out.extend(tokens),
+                    Err(mut e) => errors.append(&mut e),
+                },
+                Err(mut e) => errors.append(&mut e),
+            },
+            Item::Mod(m) => {
+                let (expanded, mut e) = expand_items(vec![Item::Mod(m)]);
+                errors.append(&mut e);
+                for i in expanded {
+                    i.to_tokens(&mut out);
+                }
+            }
+            other => other.to_tokens(&mut out),
         }
     }
     (out, errors)
@@ -282,6 +317,44 @@ mod tests {
             text(&a, p.sites[1].index.as_ref().unwrap()),
             "((tid as int) + ((rounds as int) * (l.bdim as int)))"
         );
+    }
+
+    #[test]
+    fn a_loop_inside_does_not_confuse_the_induction() {
+        // the induction variable is tied to ITS loop, not to the innermost one
+        let a = analysed(
+            "kernel fn k(rounds: u32, buf: &Buf) {
+                let mut base = thread_idx();
+                for t in 0..rounds {
+                    for j in 0..4 { buf[base + j] = 1; }
+                    base += 4 * block_dim();
+                }
+            }",
+        );
+        let p = &a.inferred.protocol;
+        assert_eq!(
+            text(&a, p.sites[0].index.as_ref().unwrap()),
+            "(((tid as int) + (j as int)) + ((t as int) * (4int * (l.bdim as int))))"
+        );
+    }
+
+    #[test]
+    fn a_loop_over_literal_values_is_counted() {
+        let a = analysed(
+            "kernel fn k(out: &Buf) {
+                let mut v = thread_idx();
+                let mut offset: u32 = 16;
+                while offset > 0 {
+                    v = v.wrapping_add(shfl_xor(v, offset));
+                    offset = offset / 2;
+                }
+                out[thread_idx()] = v;
+            }",
+        );
+        let p = &a.inferred.protocol;
+        // five collectives, each after a warp-uniform guard, and the guard that ends the loop
+        assert_eq!(text(&a, &infer::sched_len(&p.warp)), "11int");
+        assert_eq!(p.binders[0].hi, Some(sym::int(5)));
     }
 
     #[test]

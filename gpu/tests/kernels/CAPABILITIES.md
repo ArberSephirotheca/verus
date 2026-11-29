@@ -14,6 +14,8 @@ capability (DESIGN rule 2); those are the *not yet* rows.
 | `stride` | `for v in (lo..hi).step_by(s)`; indices that are digit strings in a mixed radix (`blockIdx.x * blockDim.x + threadIdx.x`, `row * stride + col`, `lo + k * step`) | `stride/`, `block/row_ownership.rs` |
 | `barrier` | `sync_threads()` in straight-line code, under a block-uniform branch, in a counted loop with block-uniform bounds whose iterations execute a literal number of barriers | `barrier/` |
 | `warp` | `sync_warp()`, `shfl`, `shfl_xor`, `reduce_sum` under warp-uniform control; shared arrays (`shared_buf`) | `warp/` |
+| literal loops | `while x > c { ..; x = x / d; }` and its relatives, where `x` starts at a literal, is compared with a literal and is advanced once per iteration by a literal (`+ - * / >> <<`): the values are known at expansion time, so the loop may contain barriers and collectives. The shuffle reduction `for (offset = 16; offset > 0; offset /= 2) v += __shfl_xor_sync(.., v, offset)` is this | `warp/shuffle_reduction.rs` |
+| `host` | every kernel has `NAME::launch`; a host call that does not meet the contract is rejected at the call, with the clause it fails | `host/`, `gpu/examples/engine_slice.rs` |
 
 The cases under `faial/` are kernels after faial-subgroup's own examples (`examples/drf`),
 under the same names.
@@ -23,10 +25,10 @@ under the same names.
 | Capability | What is rejected |
 |---|---|
 | `early-exit` | `return` inside a loop or a nested branch; `break`, `continue`; labelled blocks and loops; `let ... else` |
-| `while-barrier` | a barrier or collective inside a `while` loop |
+| `while-barrier` | a barrier or collective inside a `while` loop that is not a literal loop |
 | `nested-barrier-loops` | a loop whose iterations do not all execute the same, literal, number of barriers (a barrier loop nested in it with a symbolic bound) |
 | `stride-barrier` | a barrier or collective inside a loop with a step |
-| `conditional-event` | a barrier or collective on the right of `&&` or `||` |
+| `conditional-event` | a barrier or collective on the right of `&&` or `||`, or inside the index of a store |
 | `compound-store` | `b[i] += v` on a buffer cell |
 | `typed-buffers` | reference parameters other than `&Buf` (cells are `u32`) |
 | `generic-kernel`, `kernel-postcondition`, `nested-item`, `closure`, `match`, `general-loop`, `iterator-name`, `loop-ensures` | the corresponding Rust or Verus constructs inside a kernel |
