@@ -39,26 +39,43 @@ outside Verus, fuzzing campaigns.
 
 ## Commands
 
-These are the same commands the checks in `gpu/ci/` run.
+These are the commands the checks in `gpu/ci/` run.
 
 ```
-# build (after a change under source/)
+# build (after any change under source/: the kernel syntax is part of `verus!`)
 cd source && source ../tools/activate && vargo build --release
 
-# fast tier: unit tests of the kernel expansion, kernel-syntax cases
+# fast tier (about 2 minutes, no OCaml): unit tests of the expansion, every kernel-syntax
+# case, conformance against the recorded reference
 gpu/ci/fast.sh
 
-# full tier: fast tier + the 121 hand-encoded kernels + the participation tests
-#            + conformance against the pinned faial-subgroup
+# full tier: fast tier + the reference run again + the 121 hand-encoded kernels
+#            + the participation tests and audit reproductions
 gpu/ci/full.sh
 
-# one kernel-syntax case, one hand-encoded item (ID, expected verdict, file)
+# one case (ID, expected verdict, file), in the kernel syntax or hand-encoded
 python3 gpu/tools/check.py KS1 verifies gpu/tests/kernels/barrier/cav21.rs
 python3 gpu/tools/check.py B1 verifies gpu/tests/model/bench/b1_drf_saxpy.rs
 
-# what a kernel expands to
-source/target-verus/release/gpu-kernel expand FILE.rs      # built by: cargo build --release -p verus_gpu_kernel
+# what a kernel expands to; its CUDA twin; its inferred protocol
+source/target-verus/release/gpu-kernel expand FILE.rs        # built by: cargo build --release -p verus_gpu_kernel
+source/target-verus/release/gpu-kernel emit-cuda FILE.rs
+source/target-verus/release/gpu-kernel emit-protocol FILE.rs
+
+# the reference: record what it says about new or changed cases; compare without it
+python3 gpu/tools/conform.py record [ID ...]     # needs faial-subgroup and its toolchain
+python3 gpu/tools/conform.py check  [ID ...]
 ```
+
+## Adding a case
+
+1. Write the kernel under `gpu/tests/kernels/<capability>/`, add it to `items.txt`.
+2. `conform.py record ID`: the twin and the reference's verdict and events are written next
+   to it. Read the twin: it must say what the kernel says.
+3. Mark where Verus must report what (`//~ ERROR[tag]`) from what the checker reports, and
+   run `check.py`.
+4. `conform.py check ID`. A disagreement is not fixed by editing the case: classify it in
+   `DISAGREEMENTS.md`.
 
 ## Where things are
 
@@ -69,8 +86,9 @@ source/target-verus/release/gpu-kernel expand FILE.rs      # built by: cargo bui
 | `gpu/lib/gpu.rs` | the trusted model |
 | `source/gpu_kernel/` | kernel syntax: expansion and inference (untrusted) |
 | `gpu/tests/model/` | kernels written by hand against the model (regression for the model and the pass) |
-| `gpu/tests/kernels/` | kernels in the kernel syntax, by capability, with reference verdicts |
-| `gpu/tools/` | harness and checkers |
+| `gpu/tests/kernels/` | kernels in the kernel syntax, by capability, each with its CUDA twin and the reference's record; `CAPABILITIES.md`, `DISAGREEMENTS.md` |
+| `gpu/tools/` | `harness.py`, `check.py` (Verus on one case), `oracle.py` (the reference on a twin), `events.py` (protocols executed on a launch), `conform.py` (the comparison) |
+| `gpu/ci/` | the tiers |
 
 ## Hand-over
 

@@ -15,7 +15,7 @@ kernel fn saxpy(n: u32, a: u32, x: &Buf, y: &Buf)
     requires
         n <= x.len(),
         n <= y.len(),
-        grid_dim() * block_dim() <= u32::MAX,
+        block_idx() * block_dim() + block_dim() <= u32::MAX,
 {
     let i = block_idx() * block_dim() + thread_idx();
     if i < n {
@@ -23,10 +23,11 @@ kernel fn saxpy(n: u32, a: u32, x: &Buf, y: &Buf)
     }
 }
 
-fn host(dev: &mut Device, x: &Buf, y: &Buf)
-    requires /* x and y belong to dev, are distinct, and hold 1000 cells */
-{
-    saxpy::launch(dev, 4, 256, 1000, 3, x, y);   // the kernel's `requires` is checked here
+fn host() {
+    let mut dev = Device::new();
+    let x = dev.alloc(1000);
+    let y = dev.alloc(1000);
+    saxpy::launch(&mut dev, 4, 256, 1000, 3, &x, &y);   // the kernel's `requires` is checked here
 }
 
 } // verus!
@@ -63,8 +64,12 @@ kernel fn  --verus! (gpu_kernel::expand)-->  struct K + impl Protocol for K + im
 The expansion contains everything that used to be written by hand against the model: the
 footprint of every access with the phases it happens in, the block and warp schedules, the
 loop invariants that tie the thread's phase to the loop counters, and the proofs of the race
-obligations. It is derived from the kernel body by the inference ported from faial-subgroup
-(`rfcs/0003`).
+obligations (one lemma per pair of accesses). It is derived from the kernel body by the port
+of faial-subgroup (`rfcs/0003`): `infer.rs` is its inference, `check.rs` its check.
+
+How the port is kept honest: every kernel-syntax case is also printed as CUDA C, the
+original faial-subgroup is run on that twin, and its verdict and its protocol are compared
+with the port's (`rfcs/0004`, `gpu/tools/conform.py`).
 
 ## Rules that must keep holding
 
@@ -92,22 +97,25 @@ obligations. It is derived from the kernel body by the inference ported from fai
 - Participation pass: `source/vir/src/{ast,ast_to_sst_crate,ast_to_sst_func,context,lib,well_formed}.rs`,
   `source/rust_verify/src/{attributes,automatic_derive,external,rust_to_vir,rust_to_vir_func}.rs`.
 - Kernel syntax: `source/builtin_macros/src/syntax.rs` (one call before the items of a
-  `verus!` block are rewritten), `source/builtin_macros/Cargo.toml`, `source/Cargo.toml`.
+  `verus!` block are rewritten), `source/builtin_macros/Cargo.toml`, `source/Cargo.toml`,
+  `source/Cargo.lock`.
 - The parser (`dependencies/syn`) is unchanged: `kernel fn` is recognised on the token stream.
 
 ## What a kernel can use today
 
 See `rfcs/0002` for the syntax and `gpu/tests/kernels/CAPABILITIES.md` for the list that the
-conformance suite enforces. In short: one-dimensional launches; `u32` buffers; `if`, counted
-`for` loops and barrier-free `while` loops; `sync_threads`, `sync_warp` and the warp
-collectives under uniform control.
+conformance suite enforces. In short: one-dimensional launches on one or several blocks;
+`u32` buffers and shared arrays; `if`, an early exit at the top of the body, counted `for`
+loops with or without a step, barrier-free `while` loops; `sync_threads`, `sync_warp` and the
+warp collectives under uniform control.
 
 ## Not there yet
 
 - A backend: verified kernels are not yet compiled to PTX by this tree (experiments exist).
 - A launch postcondition: the host learns nothing about what a kernel wrote.
 - Typed buffers, floats as data with meaning, two- and three-dimensional launches.
-- Kernel functions calling kernel functions; early exits; `while` loops around barriers.
+- Kernel functions calling kernel functions; exits from inside loops; `while` loops around
+  barriers; barrier loops nested in barrier loops of symbolic length.
 - Clusters and tensor cores in the kernel syntax (the model has them).
 - Atomics (waiting for a theory).
 - A mechanised proof of the model against the WarpDRF semantics.
