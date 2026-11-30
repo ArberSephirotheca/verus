@@ -124,7 +124,7 @@ Only the maintainer closes a row as intended.
 
 ## Limits of this measurement
 
-- Of the 80 cases, 19 were written after the reference's own examples (`faial/`), the rest
+- Of the 81 cases, 19 were written after the reference's own examples (`faial/`), the rest
   for the port. The reference has 439 example files; most of them exercise its C front end
   (pointers, records, templates, casts), which has no counterpart here. Agreement on these
   cases says the port and the reference agree where someone thought to look.

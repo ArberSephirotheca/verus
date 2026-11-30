@@ -93,7 +93,7 @@ EXPERIMENTS = [
         "the value loaded from `hdr` is used as the same in every block without asking that `hdr` is a "
         "global buffer (a shared array has an instance per block), and without the check at the load",
         [
-            (" && !self.hdr.shared() }", " }", 1),
+            (" && !self.hdr.shared()", "", 1),
             ("#[verifier::custom_err(\"the kernel inference uses the value loaded from `hdr` as one that every "
              "thread of the launch gets; that needs that no thread stores to `hdr`, which could not be shown\")] "
              "assert (th__@.grid_quiescent(self.hdr.id(), idx__0 as int));", "", 1),

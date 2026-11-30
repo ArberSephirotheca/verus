@@ -191,7 +191,7 @@ pub struct Protocol {
     pub block: Vec<Sched>,
     pub warp: Vec<Sched>,
     /// The buffers of which the protocol or a proof in the body uses a loaded value. The
-    /// kernel stores to none of them, and they must be global buffers.
+    /// kernel stores to none of them (and they are global buffers, as every buffer argument).
     pub quiet: BTreeSet<String>,
 }
 

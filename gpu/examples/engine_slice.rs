@@ -6,7 +6,7 @@
 //     the barrier, every access in bounds, no arithmetic overflow, for EVERY launch that meets
 //     their contract;
 //   - for the host: that every launch it issues meets the contract of the kernel it launches
-//     (sizes, launch shape, distinct buffers), in every iteration.
+//     (sizes, launch shape, distinct global buffers), in every iteration.
 // Nothing is said about values: the kernels have no postcondition yet.
 //
 // Check it with:  python3 gpu/tools/harness.py gpu/examples/engine_slice.rs
@@ -50,6 +50,8 @@ pub fn forward(dev: &mut Device, x: &Buf, y: &Buf, n: u32, steps: u32)
         old(dev).allocated().contains(x.id()),
         old(dev).allocated().contains(y.id()),
         x.id() != y.id(),
+        !x.shared(),
+        !y.shared(),
         n == x.len(),
         n == y.len(),
         0 < n <= 0xffff_ff00,
@@ -66,6 +68,8 @@ pub fn forward(dev: &mut Device, x: &Buf, y: &Buf, n: u32, steps: u32)
             dev.allocated().contains(x.id()),
             dev.allocated().contains(y.id()),
             x.id() != y.id(),
+            !x.shared(),
+            !y.shared(),
             n == x.len(),
             n == y.len(),
             0 < n <= 0xffff_ff00,

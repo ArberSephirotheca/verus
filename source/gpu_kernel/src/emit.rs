@@ -189,6 +189,19 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
         launch_requires
             .push(quote!(#![verifier::custom_err(#msg)] old(dev).allocated().contains(#b.id()),));
     }
+    // Every buffer argument is a global buffer, as a pointer argument of a CUDA kernel is. The
+    // kernel's shared arrays are its own (`shared_buf`), allocated by the launch; a shared
+    // array has an instance per block, so one passed in from outside would be a different
+    // array in every block.
+    let mut global_facts = Vec::new();
+    for b in &param_bufs {
+        let msg = said(format!(
+            "launch of `{}`: `{}` must be a global buffer (`Device::alloc`), not a shared array",
+            name, b
+        ));
+        launch_requires.push(quote!(#![verifier::custom_err(#msg)] !#b.shared(),));
+        global_facts.push(quote!(&& !self.#b.shared()));
+    }
     for (i, a) in param_bufs.iter().enumerate() {
         for b in param_bufs.iter().skip(i + 1) {
             let msg =
@@ -197,17 +210,10 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
         }
     }
     // A buffer of which the kernel uses a loaded value as the same for every thread of the
-    // launch must be a global buffer: a shared array has an instance per block.
-    let mut quiet_facts = Vec::new();
+    // launch: no thread stores to it (and it is global, as every buffer argument is).
     let mut quiet_lemmas = Vec::new();
     for b in &proto.quiet {
         let ident = format_ident!("{}", b);
-        let msg = said(format!(
-            "launch of `{}`: the kernel uses values it loads from `{}`, so `{}` must be a global buffer, not a shared array",
-            name, b, b
-        ));
-        launch_requires.push(quote!(#![verifier::custom_err(#msg)] !#ident.shared(),));
-        quiet_facts.push(quote!(&& !self.#ident.shared()));
         let lemma = format_ident!("quiet__{}", b);
         let doc = format!(" No thread stores to `{}`: the kernel has no store to it.", b);
         quiet_lemmas.push(quote! {
@@ -435,7 +441,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
 
         impl #generics Protocol for #name #generics {
             open spec fn pre(&self, l: Launch) -> bool {
-                Self::contract(l #(, #self_args)*) #(#distinct)* #(#shared_facts)* #(#quiet_facts)*
+                Self::contract(l #(, #self_args)*) #(#distinct)* #(#shared_facts)* #(#global_facts)*
             }
 
             open spec fn wr(&self, l: Launch, cp: nat, bp: nat, wp: nat, tid: nat, buf: nat, i: int) -> bool {
