@@ -57,9 +57,33 @@ impl Run {
     /// lane parameter: it is warp-uniform.
     pub uninterp spec fn stable(self, buf: nat, i: int, cp: nat, bp: nat, warp: nat, wp: nat) -> u32;
 
+    /// Value of location (buf, i) while the observing block is in cluster phase `cp` and block
+    /// phase `bp`, PROVIDED no thread of the grid may write it during that interval, in
+    /// whatever warp phase (see `State::block_quiescent`). Has no warp and no lane parameter:
+    /// it is block-uniform.
+    pub uninterp spec fn block_stable(self, buf: nat, i: int, cp: nat, bp: nat) -> u32;
+
+    /// The run of the whole launch, of which the observing block's run is a part. All blocks
+    /// of one launch have the same (`Launch::other_block`).
+    pub uninterp spec fn grid(self) -> GridRun;
+
     /// Operand that lane `lane` of warp `warp` (of the observing block) supplies to the
     /// collective at position `pos` of the warp schedule.
     pub uninterp spec fn operand(self, warp: nat, pos: nat, lane: nat) -> u32;
+}
+
+/// The reference execution of one launch as a whole: what all its blocks observe alike.
+/// Opaque, like `Run`.
+#[verifier::external_body]
+pub ghost struct GridRun {
+    _private: (),
+}
+
+impl GridRun {
+    /// Value of the GLOBAL location (buf, i) during the launch, PROVIDED no thread of the
+    /// grid may write it at any time (see `State::grid_quiescent`). Has no block, phase or
+    /// thread parameter: every thread of the launch that loads the cell gets this value.
+    pub uninterp spec fn stable(self, buf: nat, i: int) -> u32;
 }
 
 pub ghost struct Launch {
@@ -111,13 +135,15 @@ impl Launch {
         }
     }
 
-    /// `other` is a DIFFERENT block of the same grid launch.
+    /// `other` is a DIFFERENT block of the same grid launch: the same dimensions, and the
+    /// two runs are parts of one run of the whole launch.
     pub open spec fn other_block(self, other: Launch) -> bool {
         &&& other.wf()
         &&& other.gdim == self.gdim
         &&& other.bdim == self.bdim
         &&& other.cdim == self.cdim
         &&& other.bidx != self.bidx
+        &&& other.run.grid() == self.run.grid()
     }
 
     /// The two blocks (of one launch) are in the same cluster.
@@ -531,6 +557,53 @@ impl<K: Protocol> State<K> {
             ))
     }
 
+    /// No thread of the GRID may write (buf, i) while this thread's block is in its current
+    /// cluster phase and block phase, in whatever warp phase. Thread-independent. `quiescent`
+    /// with the warp taken out: also the thread's own warp must not write the location in
+    /// another warp phase of the interval.
+    pub open spec fn block_quiescent(self, buf: nat, i: int) -> bool {
+        &&& forall|t: nat, q: nat|
+            t < self.launch.bdim ==> !#[trigger] self.kernel.wr(
+                self.launch,
+                self.cphase,
+                self.bphase,
+                q,
+                t,
+                buf,
+                i,
+            )
+        &&& (is_shared(buf) || forall|l2: Launch, c: nat, p: nat, q: nat, t: nat|
+            self.launch.other_block(l2) && self.kernel.pre(l2) && t < l2.bdim ==> !#[trigger] self.kernel.wr(
+                l2,
+                c,
+                p,
+                q,
+                t,
+                buf,
+                i,
+            ))
+    }
+
+    /// No thread of the GRID may write the GLOBAL location (buf, i) at any time of the
+    /// launch: no thread of this block and no thread of another block, in any phase.
+    /// Independent of the thread, of its block and of its phases. (A `__shared__` buffer has
+    /// an instance per block, so it has no value for the whole launch.)
+    pub open spec fn grid_quiescent(self, buf: nat, i: int) -> bool {
+        &&& !is_shared(buf)
+        &&& forall|c: nat, p: nat, q: nat, t: nat|
+            t < self.launch.bdim ==> !#[trigger] self.kernel.wr(self.launch, c, p, q, t, buf, i)
+        &&& forall|l2: Launch, c: nat, p: nat, q: nat, t: nat|
+            self.launch.other_block(l2) && self.kernel.pre(l2) && t < l2.bdim ==> !#[trigger] self.kernel.wr(
+                l2,
+                c,
+                p,
+                q,
+                t,
+                buf,
+                i,
+            )
+    }
+
     pub open spec fn operand_ok(self, lane: nat, v: u32) -> bool {
         self.kernel.operand_inv(self.launch, self.warp(), self.wpc, lane, v)
     }
@@ -900,6 +973,22 @@ impl Buf {
 
     /// Read cell `i`. Conformance: the cell is in the thread's read or write footprint for
     /// its current phases.
+    ///
+    /// The value. Every write is inside the write footprint of its thread and phase
+    /// (`write`), and the footprints are race free. So a location that the footprints let
+    /// nobody write during an interval keeps one value throughout that interval, and every
+    /// thread that loads it there gets that value. This is stated for three intervals, from
+    /// the finest to the coarsest:
+    ///  - the current warp phase of the thread's warp (`quiescent`): the value is the same
+    ///    in every lane of the warp, `run.stable(..)`;
+    ///  - the current block phase of the thread's block (`block_quiescent`): the same in
+    ///    every thread of the block, `run.block_stable(..)`. The interval is well defined:
+    ///    a thread is in block phase `bp` of cluster phase `cp` between two barriers that
+    ///    all threads of the block pass together;
+    ///  - the whole launch, for a global location (`grid_quiescent`): the same in every
+    ///    thread of every block, `run.grid().stable(..)`.
+    /// Each condition implies the one before it, and the values then coincide: they are the
+    /// value this one load returned.
     #[verifier::external_body]
     pub fn read<K: Protocol>(&self, i: u32, th: &Thread<K>) -> (r: u32)
         requires
@@ -914,6 +1003,13 @@ impl Buf {
                 th@.warp(),
                 th@.wphase,
             ),
+            th@.block_quiescent(self.id(), i as int) ==> r == th@.launch.run.block_stable(
+                self.id(),
+                i as int,
+                th@.cphase,
+                th@.bphase,
+            ),
+            th@.grid_quiescent(self.id(), i as int) ==> r == th@.launch.run.grid().stable(self.id(), i as int),
         opens_invariants none
     {
         unimplemented!()

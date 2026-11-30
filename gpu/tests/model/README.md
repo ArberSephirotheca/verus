@@ -26,8 +26,8 @@ Changes relative to `../footprint` (the library's obligations are unchanged):
   `cp` in front of `bp`. The existing items were changed mechanically (the new parameter,
   nothing else) and behave as before.
 
-Result of `./run.sh` with the patched Verus (`results/run_cluster.txt`): 121 items, 0
-mismatches; 29 verify, 92 are rejected, every one of them by Verus (or rustc). The 15 items that `../footprint` could reject
+Result of `./run.sh` with this tree's Verus: 128 items, 0
+mismatches; 32 verify, 96 are rejected, every one of them by Verus (or rustc). The 15 items that `../footprint` could reject
 only with the lint (G1 to G3, RT13, A02, A02b, A02c, A03, A03b, A03c, A04, N01, N03x, P4, M1n)
 are among them.
 
@@ -67,6 +67,7 @@ and runs `verus --crate-type=lib --no-cheating --no-external-by-default` on it. 
 | Condition 1 between blocks | Verus + `gpu.rs` | without clusters `GridProtocol::grid_free`, in clusters `ClusterProtocol::cluster_free`; `State::quiescent` asks about every block for global cells | A05, A05b, A08, GR1n-a, GR1n-b, B9f-g8; K3n, K4n, K7n, K7g-n |
 | Condition 2, semantic half: every lane performs the same event sequence with the same guard values | Verus + `gpu.rs` | cluster / block / warp schedules without a block / thread / lane parameter | B7, B7n, B9p, S4n, X1, X2, X11n, K6n |
 | Condition 2, structural half: the k-th event is the same dynamic instance | Verus, participation pass (rules R1, R2) | divergence of control over the SST of each body, for the cluster, the block and the warp | G1, G2, G3, B7-raw, M1n, T8n, K6n-raw |
+| A loaded value is the same for a group of threads only if nobody may write the location while the group could load it | Verus + `gpu.rs` | `Buf::read` gives the value a name per interval: `run.stable` for a warp phase (`quiescent`), `run.block_stable` for a block phase (`block_quiescent`), `run.grid().stable` for the launch and a global cell (`grid_quiescent`); each condition ranges over the write footprints of every block | S4, S4n, A08, GR2, GR3, X6; V1, V2, V3n, V4, V5n, V6n, V7n |
 | Distributed shared memory is accessed only while it exists | Verus + `gpu.rs` | a remote load lies between two cluster barriers: cluster phase at least 1, and `csyncs` barriers promised and checked at the end of the body | K3n, K5n, K5n-lie |
 | The pass sees every event | Verus, participation pass (rule R0) | roles travel with functions; no closure, function value or `dyn` may perform an event | A03, A03b, A03c, A04, A03r, A04r |
 | Every lane reaches every primitive: kernel code terminates | Verus (decreases; callee whitelist via `opens_invariants none`; with the patch, `--no-cheating` rejects the termination opt-outs in untrusted code) and the pass (no opt-out in code a convergent function can reach) | | A16; A02, A02b, A02c, RT13 |

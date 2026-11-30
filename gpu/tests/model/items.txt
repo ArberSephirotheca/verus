@@ -131,3 +131,11 @@ K8n      rejected cluster/k8n_rank_outside_cluster.rs
 K9n      rejected cluster/k9n_remote_load_of_global_buffer.rs
 K10n     rejected cluster/k10n_remote_load_outside_footprint.rs
 K12      verifies cluster/k12_rounds.rs
+# ---- values loaded from memory (new): a location nobody may write has one value for the block (`run.block_stable`) and, if it is global, for the launch (`run.grid().stable`)
+V1       verifies values/v1_block_guard_from_memory.rs
+V2       verifies values/v2_staged_through_shared.rs
+V3n      rejected values/v3n_value_of_another_phase.rs
+V4       verifies values/v4_same_cell_two_blocks.rs
+V5n      rejected values/v5n_shared_has_no_launch_value.rs
+V6n      rejected values/v6n_another_block_stores.rs
+V7n      rejected values/v7n_no_contradiction_from_values.rs

@@ -6,11 +6,12 @@
 //   }
 //
 // This kernel satisfies WarpDRF: g[0] is never written, so every thread of the block reads
-// the same value and the barrier is reached by all threads or by none. The library can state
-// warp-uniformity of a loaded value (`run.stable(buf, i, cp, bp, warp, wp)` has a warp parameter)
-// but has no block-level counterpart, and the block schedule `bsched(l)` has no warp
-// parameter. Best effort below: phrase the block schedule with warp 0's value. A thread of
-// warp 1 then cannot prove that the value it loaded is warp 0's value.
+// the same value and the barrier is reached by all threads or by none. When this probe was
+// written the library could state warp-uniformity of a loaded value (`run.stable(buf, i, cp,
+// bp, warp, wp)` has a warp parameter) and had no block-level counterpart. It has one now,
+// `run.block_stable(..)`, and V1 is this kernel with it. The item stays as it was: the block
+// schedule phrased with warp 0's value, which a thread of warp 1 cannot relate to the value
+// it loaded.
 // PORT of redteam-audit/a09_incomplete_block_uniform_memory_guard.rs (a completeness probe, not an attack): header and launch call only.
 use crate::gpu::*;
 use vstd::prelude::*;
