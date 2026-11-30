@@ -155,6 +155,17 @@ pub enum Sym {
     /// kernel never stores to. Every thread of the launch that loads the cell gets the same
     /// value (the model's `run.grid().stable(..)`), so two loads with equal indices are equal.
     Load(String, Box<Sym>),
+    /// The value a thread loads from cell `index` of buffer `name` while its block is in
+    /// block phase `bp` (the third field), a cell that no thread may store to during that
+    /// phase. Every thread of the block that loads the cell in that phase gets the same value
+    /// (the model's `run.block_stable(..)`). Two blocks have each their own.
+    BlockLoad(String, Box<Sym>, Box<Sym>),
+    /// The same for the warp of the thread, in block phase `bp` and warp phase `wp` (the
+    /// third and fourth field): a cell that no thread may store to concurrently with that
+    /// interval. Every lane of the warp that loads the cell there gets the same value (the
+    /// model's `run.stable(..)`); the value depends on the warp, so it counts as a mention
+    /// of `Warp`.
+    WarpLoad(String, Box<Sym>, Box<Sym>, Box<Sym>),
     Add(Box<Sym>, Box<Sym>),
     Sub(Box<Sym>, Box<Sym>),
     Mul(Box<Sym>, Box<Sym>),
@@ -241,8 +252,24 @@ impl Sym {
                 b.walk(f);
             }
             Sym::Not(a) | Sym::Load(_, a) => a.walk(f),
+            Sym::BlockLoad(_, a, bp) => {
+                a.walk(f);
+                bp.walk(f);
+            }
+            Sym::WarpLoad(_, a, bp, wp) => {
+                // the value is the one of the thread's warp
+                f(&Sym::Warp);
+                a.walk(f);
+                bp.walk(f);
+                wp.walk(f);
+            }
             _ => {}
         }
+    }
+
+    /// Is this a value loaded from memory, of whatever scope?
+    pub fn is_load(&self) -> bool {
+        matches!(self, Sym::Load(..) | Sym::BlockLoad(..) | Sym::WarpLoad(..))
     }
 
     pub fn mentions(&self, pred: &dyn Fn(&Sym) -> bool) -> bool {
@@ -284,6 +311,8 @@ impl Sym {
             Sym::Or(a, b) => Sym::Or(r(a), r(b)),
             Sym::Not(a) => Sym::Not(r(a)),
             Sym::Load(buf, a) => Sym::Load(buf.clone(), r(a)),
+            Sym::BlockLoad(buf, a, bp) => Sym::BlockLoad(buf.clone(), r(a), r(bp)),
+            Sym::WarpLoad(buf, a, bp, wp) => Sym::WarpLoad(buf.clone(), r(a), r(bp), r(wp)),
             Sym::Ite(c, a, b) => Sym::Ite(r(c), r(a), r(b)),
             other => other.clone(),
         };
@@ -411,7 +440,7 @@ pub fn nonneg(s: &Sym, lower_of: &dyn Fn(usize) -> Option<Sym>) -> bool {
         Sym::Int(k) => *k >= 0,
         Sym::Param(_) | Sym::Tid | Sym::Warp | Sym::Bdim | Sym::Bidx | Sym::Gdim => true,
         // a cell holds a `u32`
-        Sym::Load(..) => true,
+        Sym::Load(..) | Sym::BlockLoad(..) | Sym::WarpLoad(..) => true,
         Sym::Var(v) => match lower_of(*v) {
             Some(lo) => nonneg(&lo, lower_of),
             None => false,
@@ -454,6 +483,10 @@ pub fn simp(s: Sym) -> Sym {
             Sym::Wrap(op, ty, Box::new(a), Box::new(b))
         }
         Sym::Load(buf, a) => Sym::Load(buf, Box::new(simp(*a))),
+        Sym::BlockLoad(buf, a, bp) => Sym::BlockLoad(buf, Box::new(simp(*a)), Box::new(simp(*bp))),
+        Sym::WarpLoad(buf, a, bp, wp) => {
+            Sym::WarpLoad(buf, Box::new(simp(*a)), Box::new(simp(*bp)), Box::new(simp(*wp)))
+        }
         Sym::Cmp(op, a, b) => {
             let (a, b) = (simp(*a), simp(*b));
             // decide `a op b` when `a - b` is a constant
@@ -633,6 +666,25 @@ fn put(s: &Sym, n: &Names, out: &mut String) {
             put(a, n, out);
             out.push_str(") as int)");
         }
+        // (the kernel syntax has no cluster barrier: the cluster phase is 0)
+        Sym::BlockLoad(buf, a, bp) => {
+            let _ = write!(out, "({}.run.block_stable({}{}.id(), ", n.launch, n.param_prefix, buf);
+            put(a, n, out);
+            out.push_str(", 0nat, (");
+            put(bp, n, out);
+            out.push_str(") as nat) as int)");
+        }
+        Sym::WarpLoad(buf, a, bp, wp) => {
+            let _ = write!(out, "({}.run.stable({}{}.id(), ", n.launch, n.param_prefix, buf);
+            put(a, n, out);
+            out.push_str(", 0nat, (");
+            put(bp, n, out);
+            out.push_str(") as nat, (");
+            put(&Sym::Warp, n, out);
+            out.push_str(") as nat, (");
+            put(wp, n, out);
+            out.push_str(") as nat) as int)");
+        }
         Sym::Add(a, b) => bin("+", a, b, out),
         Sym::Sub(a, b) => bin("-", a, b, out),
         Sym::Mul(a, b) => bin("*", a, b, out),
@@ -720,6 +772,22 @@ fn put_json(s: &Sym, vn: &dyn Fn(usize) -> String, out: &mut String) {
         Sym::Load(buf, a) => {
             let _ = write!(out, "{{\"kind\": \"load\", \"array\": \"{}\", \"index\": ", buf);
             put_json(a, vn, out);
+            out.push('}');
+        }
+        Sym::BlockLoad(buf, a, bp) => {
+            let _ = write!(out, "{{\"kind\": \"load\", \"array\": \"{}\", \"index\": ", buf);
+            put_json(a, vn, out);
+            out.push_str(", \"scope\": \"block\", \"block_phase\": ");
+            put_json(bp, vn, out);
+            out.push('}');
+        }
+        Sym::WarpLoad(buf, a, bp, wp) => {
+            let _ = write!(out, "{{\"kind\": \"load\", \"array\": \"{}\", \"index\": ", buf);
+            put_json(a, vn, out);
+            out.push_str(", \"scope\": \"warp\", \"block_phase\": ");
+            put_json(bp, vn, out);
+            out.push_str(", \"warp_phase\": ");
+            put_json(wp, vn, out);
             out.push('}');
         }
         Sym::Add(a, b) => bin("binary", Some("add"), a, b, out),

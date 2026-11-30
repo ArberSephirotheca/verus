@@ -100,6 +100,37 @@ EXPERIMENTS = [
         ],
         "conformance",
     ),
+    (
+        "block-value-stored-cell",
+        "loads/flag_stored_same_phase.rs",
+        "the guard of the barrier is used as the value flag[0] has for the whole block phase, although "
+        "thread 0 stores to flag[0] in that phase: the check at the load is left out and the race lemma "
+        "of the store and the load is made vacuous",
+        [
+            ("#[verifier::custom_err(\"a barrier or a warp collective depends on the value loaded from `flag` "
+             "here, so every thread of the block must get the same value; that needs that no thread can store "
+             "to this cell while the block is between the same two barriers, which could not be shown\")] "
+             "assert (th__@.block_quiescent(self.flag.id(), idx__1 as int));", "", 1),
+            ("self.wr_0_at(l, t1), self.rd_1_at(l, t2), 0int == 0int,", "self.wr_0_at(l, t1), self.rd_1_at(l, t2), false,", 1),
+        ],
+        "barrier-uniformity",
+    ),
+    (
+        "warp-value-stored-cell",
+        "warp/racy_fig4_two_warps.rs",
+        "the guard of the warp barrier is used as the value g[0] has for the warp phase, also in the second "
+        "warp, whose lanes load g[0] while thread 0 of the first warp stores to it: the check at the load is "
+        "left out and the race lemma of the store and the load is made vacuous",
+        [
+            ("#[verifier::custom_err(\"a warp collective or warp barrier depends on the value loaded from `g` "
+             "here, so every lane of the warp must get the same value; that needs that no thread can store to "
+             "this cell at the same time (a lane of the warp in the same warp phase, a thread of another warp "
+             "in the same block phase), which could not be shown\")] "
+             "assert (th__@.quiescent(self.g.id(), idx__0 as int));", "", 1),
+            ("self.wr_1_at(l, t1), self.rd_0_at(l, t2), 0int == 0int,", "self.wr_1_at(l, t1), self.rd_0_at(l, t2), false,", 1),
+        ],
+        "participation",
+    ),
 ]
 
 

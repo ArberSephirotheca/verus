@@ -49,7 +49,9 @@ Verdict classes.
               error        anything else (time-out, vacuous precondition, front-end failure)
   port        drf          Verus verifies the kernel
               racy         some pair of accesses is reported as a data race
-              nonuniform   a barrier or collective under a guard that is not uniform
+              nonuniform   a barrier or collective under a guard that is not uniform, or that
+                           depends on a loaded value which could not be shown to be the same
+                           for the group
               unsupported  the kernel syntax rejects a construct by name
               other        only obligations the reference does not have fail: bounds, the launch
                            contract at a host call, arithmetic overflow, a zero step
@@ -230,7 +232,8 @@ def port_class(case):
         return "other", ["verus failed without a diagnostic (exit %d)" % rc]
     if any("data race" in t for t in tags):
         return "racy", tags
-    if any("must take it the same way" in t or "must run it the same number of times" in t for t in tags):
+    if any("must take it the same way" in t or "must run it the same number of times" in t
+           or "must get the same value" in t for t in tags):
         return "nonuniform", tags
     if any("not supported in a kernel yet" in t for t in tags):
         return "unsupported", tags

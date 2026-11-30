@@ -33,7 +33,7 @@ hand.
 | S2 | strided ownership, symbolic block size | `stride/strided_ownership.rs` | drf | drf |  |
 | S3 | ping-pong between two buffers across a barrier loop | `barrier/pingpong.rs` | drf | drf |  |
 | S3-racy | the same with one buffer | `barrier/racy_single_buffer.rs` | racy | racy |  |
-| S4 | paper Figure 4: a warp barrier under a guard loaded from memory | `warp/fig4_memory_guard.rs` | nonuniform | nonuniform | both tools reject it; the hand-encoded item verifies (`Run::stable`) |
+| S4 | paper Figure 4: a warp barrier under a guard loaded from memory | `warp/fig4_memory_guard.rs` | drf | nonuniform | the port accepts it since 2026-11-29 (the guard is the value of the cell in the warp phase, `Run::stable`); the reference rejects it (`DISAGREEMENTS.md`, KW17) |
 | X1 | barrier under a thread-dependent condition | `barrier/tid_guarded_barrier.rs` | nonuniform | nonuniform |  |
 | X2 | barrier loop with a thread-dependent bound | `barrier/loop_tid_bound.rs` | nonuniform | nonuniform |  |
 | X3 | barrier loop with a uniform bound | `barrier/loop_uniform.rs` | drf | no-accesses |  |
@@ -49,7 +49,7 @@ hand.
 | G2 | iteration skew | `warp/fig5_lane_loops.rs` | nonuniform | drf | the same defect as B9p |
 | G3 | a block barrier in both arms of a thread-dependent branch | `barrier/convergent_if.rs` | nonuniform | nonuniform |  |
 
-32 of the 36 items have a case in the kernel syntax; on 30 of them the port and the reference are in the same class.
+32 of the 36 items have a case in the kernel syntax; on 29 of them the port and the reference are in the same class.
 
 Not in the table: the items of `gpu/tests/model` about the trusted pieces themselves (attacks
 on the thread handle and on the kernel profile, the regression items of the audit), tensor

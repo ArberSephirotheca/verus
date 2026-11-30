@@ -65,9 +65,15 @@ reference's `read` node, the port's `load`), and indices, conditions and loop bo
 depend on it. For the execution such a cell gets a concrete value from a **memory image**:
 a fixed pseudo-random small number that depends on the array, the index and the launch
 dimensions, the same for both sides. It stands for one arbitrary content of memory; the
-launches of a case see different contents. A value loaded from an array the kernel writes
-stays unknown on the reference's side (a condition on it may hold or not), as the port does
-not name it.
+launches of a case see different contents.
+
+A value loaded from an array the kernel writes is unknown on both sides. The reference names
+it by the number of stores to the array that precede the load in the program text, the port
+(where it names it at all: where a barrier or a collective depends on it) by the phase of the
+load; the two keys cannot be matched, so no concrete value is given. The rules are the same
+for both readers: an index that depends on such a value is "?", a condition on it may hold or
+not, and an access after a barrier under such a condition is listed once for each phase it may
+be in.
 
 ## Protocol format of the port
 
@@ -77,7 +83,9 @@ use the node shapes of faial-subgroup's `faial-protocol` export
 mathematical integers (no `signed` field, no `convert` node; `div` and `mod` are Euclidean),
 and wrapping operations are `{"kind": "call", "name": "wrapping_add" | "wrapping_sub" |
 "wrapping_mul", "bits": N, "args": [..]}`. A value loaded from a buffer the kernel never
-stores to is `{"kind": "load", "array": NAME, "index": NEXP}`.
+stores to is `{"kind": "load", "array": NAME, "index": NEXP}`; a value loaded from any other
+buffer, where the port names it, has in addition `"scope": "block" | "warp"`, `"block_phase":
+NEXP` and, for the warp, `"warp_phase": NEXP`.
 
 ```json
 { "format": "verus-gpu-protocol", "version": 1,
@@ -124,7 +132,7 @@ Only the maintainer closes a row as intended.
 
 ## Limits of this measurement
 
-- Of the 81 cases, 19 were written after the reference's own examples (`faial/`), the rest
+- Of the 87 cases, 19 were written after the reference's own examples (`faial/`), the rest
   for the port. The reference has 439 example files; most of them exercise its C front end
   (pointers, records, templates, casts), which has no counterpart here. Agreement on these
   cases says the port and the reference agree where someone thought to look.
@@ -133,6 +141,7 @@ Only the maintainer closes a row as intended.
   short and are kept in the tree to be read.
 - The events are compared on small launches only, and only block phases; warp phases and
   the schedules are not compared. Where they depend on loaded values, they are compared
-  under one content of memory per launch.
+  under one content of memory per launch; where they depend on a value loaded from a buffer
+  the kernel stores to, both sides list what may happen, which is a weaker comparison.
 - Participation is compared as a verdict only (`faial-sync` says "divergent" or not); the
   inferred schedules are not compared with anything of the reference.

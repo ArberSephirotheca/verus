@@ -79,6 +79,14 @@ never stores to: the cell's value in the memory image of the launch. A site give
 event for every assignment of its `binders` (lower <= name < upper, outermost first) under which
 every `guard` holds: phase `block_phase`, index `index` ("?" when null). `warp_phase`,
 `block_events` and `warp_events` are not read.
+    - a `load` with a `scope` ("block" or "warp", with `block_phase` and, for "warp", `warp_phase`)
+      is the value loaded from a cell that the kernel may store to at another time, named for the
+      phase in which it is loaded. It is an unknown value here, as a `read` of an array the kernel
+      writes is for the other format, and the rules are the same: an index that depends on one is
+      "?"; a guard that depends on one may hold, so the site is listed; a binder whose bounds
+      depend on one gives the site once with the binder unknown; and when `block_phase` chooses
+      between values by a condition that depends on one, the site is listed once per value. A
+      `block_phase` that depends on an unknown value in any other way is an error.
 
 The memory image. Both formats can name a value loaded from an array the kernel never writes
 (`read`, `load`), and their indices, conditions and loop bounds may depend on it. To compare them
@@ -721,7 +729,7 @@ def faial_events(doc, config):
 
 
 # ---------------------------------------------------------------------------------------------
-# verus-gpu-protocol: mathematical integers, no unknown values
+# verus-gpu-protocol: mathematical integers; the only unknown value is a load with a `scope`
 
 def _euclid(a, b):
     """(q, r) with a = q * b + r and 0 <= r < |b|."""
@@ -757,6 +765,12 @@ class _Port(object):
         if depth < len(binders):
             binder = binders[depth]
             lower, upper = self._num(binder["lower"], env), self._num(binder["upper"], env)
+            if lower is UNKNOWN or upper is UNKNOWN:
+                # as the other reader runs a loop bounded by data: once, its variable unknown
+                inner = dict(env)
+                inner[binder["name"]] = UNKNOWN
+                self._site(site, mode, binders, depth + 1, inner, block, thread)
+                return
             for value in range(lower, upper):
                 self.budget.tick()
                 inner = dict(env)
@@ -764,13 +778,43 @@ class _Port(object):
                 self._site(site, mode, binders, depth + 1, inner, block, thread)
             return
         for guard in site.get("guard") or []:
-            if not self._bool(guard, env):
+            if self._bool(guard, env) is False:
                 return
-        phase = self._num(_field(site, "block_phase", self.where), env)
+        phases = self._values(_field(site, "block_phase", self.where), env)
         index = _field(site, "index", self.where)
-        index = "?" if index is None else self._num(index, env)
-        self.budget.tick()
-        self.events.add((block, thread, phase, _field(site, "buffer", self.where), index, mode))
+        index = UNKNOWN if index is None else self._num(index, env)
+        index = "?" if index is UNKNOWN else index
+        for phase in sorted(phases):
+            self.budget.tick()
+            self.events.add((block, thread, phase, _field(site, "buffer", self.where), index, mode))
+
+    def _values(self, e, env):
+        """The values a phase may have: where it chooses by a condition on an unknown value, both."""
+        kind = _kind(e, self.where)
+        if kind == "if":
+            cond = self._bool(_field(e, "cond", "if"), env)
+            if cond is not False:
+                values = self._values(_field(e, "then", "if"), env)
+                if cond is True:
+                    return values
+                return values | self._values(_field(e, "else", "if"), env)
+            return self._values(_field(e, "else", "if"), env)
+        if kind == "binary" and e.get("op") in ("add", "sub", "mul"):
+            self._plain(e)
+            op = e["op"]
+            left = self._values(_field(e, "lhs", "binary"), env)
+            right = self._values(_field(e, "rhs", "binary"), env)
+            values = set((a + b) if op == "add" else ((a - b) if op == "sub" else a * b)
+                         for a in left for b in right)
+            if len(values) > 4096:
+                raise EventsError("%s: more than 4096 possible phases" % self.where)
+            return values
+        value = self._num(e, env)
+        if value is UNKNOWN:
+            raise EventsError("%s: the phase depends on an unknown value (a load from a cell the "
+                              "kernel may store to) other than through a condition: the phases "
+                              "have no bound" % self.where)
+        return set([value])
 
     def _plain(self, e):
         if "signed" in e:
@@ -791,7 +835,7 @@ class _Port(object):
                 if name not in env:
                     raise EventsError("%s: loop variable '%s' is not one of the binders in scope"
                                       % (self.where, name))
-                return env[name]
+                return env[name]        # (UNKNOWN when the binder's bounds are)
             if var_kind == "gpu-runtime":
                 if name not in self.runtime:
                     raise EventsError("%s: unknown launch variable '%s'" % (self.where, name))
@@ -806,6 +850,10 @@ class _Port(object):
             self._plain(e)
             op = _field(e, "op", "binary")
             a, b = self._num(_field(e, "lhs", "binary"), env), self._num(_field(e, "rhs", "binary"), env)
+            if a is UNKNOWN or b is UNKNOWN:
+                if op not in ("add", "sub", "mul", "div", "mod", "shl", "shr", "bit_and", "bit_or", "bit_xor"):
+                    raise EventsError("%s: binary operator '%s' is not handled" % (self.where, op))
+                return UNKNOWN
             if op == "add":
                 return a + b
             if op == "sub":
@@ -829,16 +877,29 @@ class _Port(object):
             raise EventsError("%s: binary operator '%s' is not handled" % (self.where, op))
         if kind == "unary":
             op, a = _field(e, "op", "unary"), self._num(_field(e, "arg", "unary"), env)
-            if op == "neg":
-                return -a
-            if op == "bit_not":
-                return ~a
-            raise EventsError("%s: unary operator '%s' is not handled" % (self.where, op))
+            if op not in ("neg", "bit_not"):
+                raise EventsError("%s: unary operator '%s' is not handled" % (self.where, op))
+            if a is UNKNOWN:
+                return UNKNOWN
+            return -a if op == "neg" else ~a
         if kind == "if":
-            branch = "then" if self._bool(_field(e, "cond", "if"), env) else "else"
-            return self._num(_field(e, branch, "if"), env)
+            cond = self._bool(_field(e, "cond", "if"), env)
+            if cond is UNKNOWN:
+                a, b = self._num(_field(e, "then", "if"), env), self._num(_field(e, "else", "if"), env)
+                return a if (a is not UNKNOWN and b is not UNKNOWN and a == b) else UNKNOWN
+            return self._num(_field(e, "then" if cond else "else", "if"), env)
         if kind == "load":
             index = self._num(_field(e, "index", "load"), env)
+            if "scope" in e:
+                # a cell the kernel may store to at another time: named for a phase, not a value here
+                if e["scope"] not in ("block", "warp"):
+                    raise EventsError("%s: load with scope %r" % (self.where, e["scope"]))
+                _field(e, "block_phase", "load with a scope")
+                if e["scope"] == "warp":
+                    _field(e, "warp_phase", "load with scope warp")
+                return UNKNOWN
+            if index is UNKNOWN:
+                return UNKNOWN
             return memory_image(_field(e, "array", "load"), [index], self.config.block_dim,
                                 self.config.grid_dim)
         if kind == "call":
@@ -846,16 +907,19 @@ class _Port(object):
             if not isinstance(args, list) or len(args) != 2:
                 raise EventsError("%s: call '%s' needs two arguments" % (self.where, name))
             a, b = self._num(args[0], env), self._num(args[1], env)
+            wrapping = name in ("wrapping_add", "wrapping_sub", "wrapping_mul")
+            if wrapping and (not _is_int(bits) or bits not in (32, 64)):
+                raise EventsError("%s: call '%s' with bits %r (32 or 64)" % (self.where, name, bits))
+            if not wrapping and name not in ("min", "max"):
+                raise EventsError("%s: call '%s' is not handled" % (self.where, name))
+            if a is UNKNOWN or b is UNKNOWN:
+                return UNKNOWN
             if name == "min":
                 return min(a, b)
             if name == "max":
                 return max(a, b)
-            if name in ("wrapping_add", "wrapping_sub", "wrapping_mul"):
-                if not _is_int(bits) or bits not in (32, 64):
-                    raise EventsError("%s: call '%s' with bits %r (32 or 64)" % (self.where, name, bits))
-                value = a + b if name == "wrapping_add" else (a - b if name == "wrapping_sub" else a * b)
-                return value % (1 << bits)
-            raise EventsError("%s: call '%s' is not handled" % (self.where, name))
+            value = a + b if name == "wrapping_add" else (a - b if name == "wrapping_sub" else a * b)
+            return value % (1 << bits)
         raise EventsError("%s: expression kind '%s' is not part of %s" % (self.where, kind, PORT_FORMAT))
 
     def _bool(self, e, env):
@@ -871,13 +935,15 @@ class _Port(object):
             if op not in _COMPARE:
                 raise EventsError("%s: relation '%s' is not handled" % (self.where, op))
             a, b = self._num(_field(e, "lhs", "rel"), env), self._num(_field(e, "rhs", "rel"), env)
+            if a is UNKNOWN or b is UNKNOWN:
+                return UNKNOWN
             return _COMPARE[op](a, b)
-        if kind == "and":
-            return self._bool(_field(e, "lhs", kind), env) and self._bool(_field(e, "rhs", kind), env)
-        if kind == "or":
-            return self._bool(_field(e, "lhs", kind), env) or self._bool(_field(e, "rhs", kind), env)
+        if kind in ("and", "or"):
+            left = self._bool(_field(e, "lhs", kind), env)
+            return (_and if kind == "and" else _or)(left, lambda: self._bool(_field(e, "rhs", kind), env))
         if kind == "not":
-            return not self._bool(_field(e, "arg", kind), env)
+            value = self._bool(_field(e, "arg", kind), env)
+            return UNKNOWN if value is UNKNOWN else (not value)
         raise EventsError("%s: condition kind '%s' is not part of %s" % (self.where, kind, PORT_FORMAT))
 
 
@@ -1690,6 +1756,40 @@ def _test_port(t):
             _c_wrapguard(4, 2))
     t.error("another version", "version 3", lambda: port_events(dict(_port_saxpy(), version=3), Config(1)))
 
+    # a load from a cell the kernel may store to: not a value here, as for the other reader
+    scoped = {"kind": "load", "array": "f", "index": _tn(0), "scope": "block", "block_phase": _tn(0)}
+    in_warp = dict(scoped, scope="warp", warp_phase=_tn(1))
+    maybe = _tr("gt", scoped, _tn(0))
+    t.equal("a load with a scope is an unknown index", _pvalue(_tb("add", scoped, _tn(1))), ["?"])
+    t.equal("the same for the scope of a warp", _pvalue(in_warp), ["?"])
+    t.equal("a load without a scope, from an unknown cell, is unknown too",
+            _pvalue({"kind": "load", "array": "a", "index": scoped}), ["?"])
+    t.error("a scope nobody documented", "'grid'", lambda: _pvalue(dict(scoped, scope="grid")))
+    t.error("a scope without its phase", "block_phase",
+            lambda: _pvalue({"kind": "load", "array": "f", "index": _tn(0), "scope": "block"}))
+    t.equal("a guard on it may hold: the site is listed",
+            port_events(_pport([_psite("write", "A", _tn(3), [maybe])]), Config(1)), [(0, 0, 0, "A", 3, "write")])
+    t.equal("a guard that fails beside it: the site is not listed",
+            port_events(_pport([_psite("write", "A", _tn(3), [maybe, _tr("lt", _tn(2), _tn(1))])]), Config(1)), [])
+    t.equal("and, or, not on it",
+            [port_events(_pport([_psite("write", "A", _tn(3), [g])]), Config(1)) != [] for g in (
+                {"kind": "and", "lhs": maybe, "rhs": _tr("lt", _tn(2), _tn(1))},
+                {"kind": "and", "lhs": maybe, "rhs": _tr("lt", _tn(1), _tn(2))},
+                {"kind": "or", "lhs": maybe, "rhs": _tr("lt", _tn(2), _tn(1))},
+                {"kind": "not", "arg": maybe})], [False, True, True, True])
+    after = _tb("add", {"kind": "if", "cond": maybe, "then": _tn(1), "else": _tn(0)}, _tn(1))
+    t.equal("a phase that a condition on it chooses: the site once per phase",
+            port_events(_pport([_psite("write", "A", _tn(1), phase=after)]), Config(1)),
+            [(0, 0, 1, "A", 1, "write"), (0, 0, 2, "A", 1, "write")])
+    same = {"kind": "if", "cond": maybe, "then": _tn(4), "else": _tn(4)}
+    t.equal("a choice between equal values is that value", _pvalue(same), [4])
+    t.error("a phase that is such a value itself", "phases have no bound",
+            lambda: port_events(_pport([_psite("write", "A", _tn(1), phase=scoped)]), Config(1)))
+    bounded = _psite("write", "A", _tv("i", "loop-variable"), binders=[("i", _tn(0), scoped)])
+    t.equal("a binder bounded by it: the site once, its variable unknown",
+            port_events(_pport([bounded, _psite("read", "B", _tn(7))]), Config(1)),
+            [(0, 0, 0, "A", "?", "write"), (0, 0, 0, "B", 7, "read")])
+
 
 def _test_diff(t):
     saxpy = json.loads(_T_SAXPY_B4)
@@ -1728,6 +1828,17 @@ def _test_diff(t):
     t.equal("diff: an index only one side knows is a difference",
             (result["equal"], result["only_faial"]["count"], result["only_port"]["count"],
              result["unknown_index"]), (False, 3, 3, {"faial": 0, "port": 3}))
+    # if (flag[0] > 0) sync; sync; if (tid == 0) flag[1] = 7;  where the kernel stores to flag
+    flag0 = dict(_tread("flag"), version=0)
+    code = [_ta("flag", _tn(0), mode="read"), _tif(_tr("gt", flag0, _tn(0), True), [_T_SYNC]), _T_SYNC,
+            _tif(_tr("eq", _T_TID, _tn(0), False), [_ta("flag", _tn(1))])]
+    scoped = {"kind": "load", "array": "flag", "index": _tn(0), "scope": "block", "block_phase": _tn(0)}
+    after = _tb("add", {"kind": "if", "cond": _tr("gt", scoped, _tn(0)), "then": _tn(1), "else": _tn(0)},
+                _tn(1))
+    port = _pport([_psite("read", "flag", _tn(0)),
+                   _psite("write", "flag", _tn(1), [_tr("eq", _P_TID, _tn(0))], phase=after)])
+    t.equal("diff: a barrier under a value loaded from a buffer the kernel stores to; both sides list "
+            "the store in either phase", diff(_tfaial(code), port, Config(2)), {"equal": True, "events": 4})
     many = _pport([_psite("read", "A", _tv("i", "loop-variable"), binders=[("i", _tn(0), _tn(50))])])
     result = diff(_tfaial([_ta("A", _tn(0), mode="read")]), many, Config(1))
     t.equal("diff: at most %d events listed per side" % DIFF_LISTING_CAP,

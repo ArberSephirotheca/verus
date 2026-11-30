@@ -18,7 +18,16 @@
 //! thread that loads it gets the same value (faial-subgroup: a read is an uninterpreted
 //! function of its index). Where the result mentions such a value, the body proves at the
 //! load that it is that value, from the model's rule for a location nobody may write
-//! (`Buf::read`, `grid_quiescent`). A load from any other buffer is not a known value.
+//! (`Buf::read`, `grid_quiescent`).
+//!
+//! A load from a buffer the body does store to, or from a shared array, is a known value
+//! only where a barrier or a collective depends on it (a guard or a loop bound around one):
+//! there the group must agree on it, so the value is named for the interval in which the
+//! group loads it, the block phase (`Sym::BlockLoad`) or the warp phase (`Sym::WarpLoad`),
+//! and the body proves at the load that no store can fall on the cell in that interval
+//! (`block_quiescent`, `quiescent`). (faial-subgroup: a read is a function of its index and
+//! of the number of stores to the array that precede it in the program text.) Everywhere
+//! else such a load is not a known value.
 //!
 //! Correspondence with faial-subgroup (gpu/rfcs/0003):
 //!   protocol extraction        -> `Walker::site`, the environment and the path
@@ -195,32 +204,38 @@ pub struct Protocol {
     pub quiet: BTreeSet<String>,
 }
 
-/// The loaded values (`Sym::Load`) that a protocol mentions.
-fn loads_of(p: &Protocol, out: &mut BTreeSet<Sym>) {
-    fn note(s: &Sym, out: &mut BTreeSet<Sym>) {
-        s.walk(&mut |x| {
-            if matches!(x, Sym::Load(..)) {
-                out.insert(x.clone());
+/// The loaded values that a value mentions.
+fn note_loads(s: &Sym, out: &mut BTreeSet<Sym>) {
+    s.walk(&mut |x| {
+        if x.is_load() {
+            out.insert(x.clone());
+        }
+    });
+}
+
+/// The loaded values that a schedule mentions: the ones a barrier or collective depends on.
+fn sched_loads(items: &[Sched], out: &mut BTreeSet<Sym>) {
+    for it in items {
+        match it {
+            Sched::Ev(_) => {}
+            Sched::If { cond, then, els, .. } => {
+                note_loads(cond, out);
+                sched_loads(then, out);
+                sched_loads(els, out);
             }
-        });
-    }
-    fn sched(items: &[Sched], out: &mut BTreeSet<Sym>) {
-        for it in items {
-            match it {
-                Sched::Ev(_) => {}
-                Sched::If { cond, then, els, .. } => {
-                    note(cond, out);
-                    sched(then, out);
-                    sched(els, out);
-                }
-                Sched::Loop { lo, trips, body, .. } => {
-                    note(lo, out);
-                    note(trips, out);
-                    sched(body, out);
-                }
+            Sched::Loop { lo, trips, body, .. } => {
+                note_loads(lo, out);
+                note_loads(trips, out);
+                sched_loads(body, out);
             }
         }
     }
+}
+
+/// The loaded values that a protocol mentions.
+fn loads_of(p: &Protocol, out: &mut BTreeSet<Sym>) {
+    let note = note_loads;
+    let sched = sched_loads;
     for b in &p.binders {
         for s in [&b.lo, &b.hi, &b.below].into_iter().flatten() {
             note(s, out);
@@ -556,11 +571,75 @@ struct Walker<'k> {
     /// them is a value with a name (`Sym::Load`).
     stored: Rc<HashSet<String>>,
     /// The loaded values that the protocol or a proof in the body mentions. `None` during
-    /// the first walk, which finds them out; in the second walk a load of one of them comes
-    /// with the proof that it is that value.
+    /// the walks that find them out; in the last walk a load of one of them comes with the
+    /// proof that it is that value.
     used: Option<Rc<BTreeSet<Sym>>>,
     /// The loaded values printed into the body so far.
     printed: Rc<RefCell<BTreeSet<Sym>>>,
+    /// The loads from buffers the body stores to and from shared arrays, numbered in the
+    /// order of the walk: how many there were so far.
+    scoped_seq: usize,
+    /// First walk: what each of them is.
+    scoped_log: Vec<ScopedLoad>,
+    /// Later walks: the buffer of each and how its value is named; `None` in the first walk.
+    scopes: Option<Rc<Vec<(String, Option<Scope>)>>>,
+}
+
+/// The interval for which the value of a load is named, when the cell is one that the kernel
+/// may store to at another time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Scope {
+    /// The block phase: the same value in every thread of the block (`Sym::BlockLoad`).
+    Block,
+    /// The warp phase: the same value in every lane of the warp (`Sym::WarpLoad`).
+    Warp,
+}
+
+/// A load from a buffer the body stores to or from a shared array, as the first walk saw it.
+#[derive(Clone, Debug)]
+struct ScopedLoad {
+    buf: String,
+    /// Its value, named for the block phase.
+    name: Sym,
+    bp: Sym,
+    wp: Sym,
+}
+
+/// How each of those loads is named, from the first walk, in which every one of them has
+/// the name of its block phase.
+///
+///  - A value that no barrier and no collective depends on is not named: it stays an
+///    unknown value, and the kernel has nothing to prove at the load.
+///  - A value that the block schedule mentions must be the same in the whole block.
+///  - A value that only the warp schedule mentions must be the same in the warp. It is named
+///    for the block phase all the same (then it is also one value where an index uses it),
+///    unless the body has a store to that buffer in the same block phase and another warp
+///    phase: a warp barrier is then what separates the store from the load, and only the
+///    warp phase can be free of stores (WarpDRF, Figure 4).
+///
+/// The choice decides what the body has to prove at the load, never whether a wrong kernel
+/// verifies: the model checks the proof.
+fn scopes_of(first: &Walker) -> Vec<(String, Option<Scope>)> {
+    let (mut in_block, mut in_warp) = (BTreeSet::new(), BTreeSet::new());
+    sched_loads(&first.proto.block, &mut in_block);
+    sched_loads(&first.proto.warp, &mut in_warp);
+    first
+        .scoped_log
+        .iter()
+        .map(|l| {
+            let scope = if in_block.contains(&l.name) {
+                Some(Scope::Block)
+            } else if in_warp.contains(&l.name) {
+                let apart_by_warp_barrier = first.proto.sites.iter().any(|s| {
+                    s.mode == Mode::Write && s.buf == l.buf && s.bp == l.bp && s.wp != l.wp
+                });
+                Some(if apart_by_warp_barrier { Scope::Warp } else { Scope::Block })
+            } else {
+                None
+            };
+            (l.buf.clone(), scope)
+        })
+        .collect()
 }
 
 fn uniform(s: &Sym, level: Level) -> bool {
@@ -671,10 +750,41 @@ impl<'k> Walker<'k> {
             && self.kernel.params.iter().any(|p| p.kind == ParamKind::Buf && p.name == buf)
     }
 
+    /// The name of the value loaded from cell `index` of a buffer the body stores to, or of
+    /// a shared array, in the current phases; `None` if it is not a value the inference
+    /// knows (`scopes_of`).
+    fn scoped_load(&mut self, buf: &str, index: &Sym) -> Option<Sym> {
+        let k = self.scoped_seq;
+        self.scoped_seq += 1;
+        let (ix, bp, wp) =
+            (Box::new(index.clone()), Box::new(self.c.bp.clone()), Box::new(self.c.wp.clone()));
+        match &self.scopes {
+            None => {
+                let name = Sym::BlockLoad(buf.to_string(), ix, bp);
+                self.scoped_log.push(ScopedLoad {
+                    buf: buf.to_string(),
+                    name: name.clone(),
+                    bp: self.c.bp.clone(),
+                    wp: self.c.wp.clone(),
+                });
+                Some(name)
+            }
+            Some(scopes) => match scopes.get(k) {
+                Some((b, Some(Scope::Block))) if b == buf => {
+                    Some(Sym::BlockLoad(buf.to_string(), ix, bp))
+                }
+                Some((b, Some(Scope::Warp))) if b == buf => {
+                    Some(Sym::WarpLoad(buf.to_string(), ix, bp, wp))
+                }
+                _ => None,
+            },
+        }
+    }
+
     /// Names for printing a value inside the kernel body.
     fn body_text(&self, s: &Sym) -> String {
         s.walk(&mut |x| {
-            if matches!(x, Sym::Load(..)) {
+            if x.is_load() {
                 self.printed.borrow_mut().insert(x.clone());
             }
         });
@@ -690,6 +800,33 @@ impl<'k> Walker<'k> {
 
     fn lower_bound(&self, v: usize) -> Option<Sym> {
         self.proto.binders.get(v).and_then(|b| b.lo.clone())
+    }
+
+    /// Verus's default solver mode does not reason about a product of two unknowns: it only
+    /// recognises `a * b` as another `a * b`. The protocol prints the factors of a product in
+    /// the order of the inference; the kernel may compute it in the other
+    /// (`block_idx() * block_dim()` is `bdim * bidx` in the footprint). The statements
+    /// returned tell Verus, for every such product in `values`, that the two orders are equal.
+    fn product_hints(&mut self, values: &[Sym], span: Span) -> proc_macro2::TokenStream {
+        let mut products: BTreeSet<Sym> = BTreeSet::new();
+        for v in values {
+            v.walk(&mut |x| {
+                if let Sym::Mul(a, b) = x {
+                    if a.as_int().is_none() && b.as_int().is_none() {
+                        products.insert(x.clone());
+                    }
+                }
+            });
+        }
+        let mut out = proc_macro2::TokenStream::new();
+        for p in &products {
+            let Sym::Mul(a, b) = p else { continue };
+            let (ta, tb) = (self.body_text(a), self.body_text(b));
+            let fact =
+                parse_expr(&format!("{} * {} == {} * {}", ta, tb, tb, ta), span, &mut self.errors);
+            out.extend(quote::quote_spanned! {span=> assert(#fact) by (nonlinear_arith); });
+        }
+        out
     }
 
     // ---- sites ------------------------------------------------------------------------
@@ -754,15 +891,31 @@ impl<'k> Walker<'k> {
             wp: self.c.wp.clone(),
             span,
         };
-        let witness = if binders.is_empty() {
-            None
+        // What the body shows the model before the access: products in either order, and
+        // where the access is in the footprint (the values of the loop variables).
+        let hints = {
+            let mut values: Vec<Sym> = site.guards.clone();
+            values.extend(site.index.iter().cloned());
+            for b in &binders {
+                let binder = &self.proto.binders[*b];
+                values.extend([binder.lo.clone(), binder.hi.clone()].into_iter().flatten());
+            }
+            self.product_hints(&values, span)
+        };
+        let at_fact = if binders.is_empty() {
+            proc_macro2::TokenStream::new()
         } else {
             let at = Ident::new(&format!("{}_at", site.fn_name()), span);
             let th = Ident::new(TH, span);
             let vars: Vec<&Ident> = binders.iter().map(|b| &self.proto.binders[*b].exec).collect();
-            Some(parse_quote_spanned! {span=>
-                proof { assert(self.#at(#th@.launch, #th@.tid #(, #vars as int)*)); }
-            })
+            quote::quote_spanned! {span=>
+                assert(self.#at(#th@.launch, #th@.tid #(, #vars as int)*));
+            }
+        };
+        let witness = if hints.is_empty() && at_fact.is_empty() {
+            None
+        } else {
+            Some(parse_quote_spanned! {span=> proof { #hints #at_fact } })
         };
         self.proto.sites.push(site);
         (id, witness)
@@ -1006,10 +1159,15 @@ impl<'k> Walker<'k> {
                 };
                 let index = self.expr(&mut ix.index);
                 // Nobody writes a cell of a buffer parameter that the kernel never stores to,
-                // so the value loaded from a known cell has a name.
+                // so the value loaded from a known cell has a name. From any other buffer it
+                // has one where a barrier or a collective depends on it.
                 let loaded = match &index {
-                    Some(v) if v.ty != Ty::Bool && self.read_only(&buf) => {
-                        Some(Sym::Load(buf.clone(), Box::new(v.sym.clone())))
+                    Some(v) if v.ty != Ty::Bool => {
+                        if self.read_only(&buf) {
+                            Some(Sym::Load(buf.clone(), Box::new(v.sym.clone())))
+                        } else {
+                            self.scoped_load(&buf, &v.sym)
+                        }
                     }
                     _ => None,
                 };
@@ -1023,23 +1181,51 @@ impl<'k> Walker<'k> {
                     (Some(l), Some(used)) => used.contains(l),
                     _ => false,
                 };
-                if used {
-                    // The result mentions this value: show the model that the load is it.
-                    self.proto.quiet.insert(buf.clone());
+                // The result mentions this value: show the model that the load is it.
+                let proof: Option<proc_macro2::TokenStream> = match (&loaded, used) {
+                    (Some(Sym::Load(..)), true) => {
+                        self.proto.quiet.insert(buf.clone());
+                        let quiet = Ident::new(&format!("quiet__{}", buf), span);
+                        let msg = format!(
+                            "the kernel inference uses the value loaded from `{}` as one that every thread of the launch gets; that needs that no thread stores to `{}`, which could not be shown",
+                            buf, buf
+                        );
+                        Some(quote::quote_spanned! {span=>
+                            self.#quiet();
+                            #[verifier::custom_err(#msg)]
+                            assert(#th@.grid_quiescent(self.#b.id(), #idx as int));
+                        })
+                    }
+                    (Some(Sym::BlockLoad(..)), true) => {
+                        let msg = format!(
+                            "a barrier or a warp collective depends on the value loaded from `{}` here, so every thread of the block must get the same value; that needs that no thread can store to this cell while the block is between the same two barriers, which could not be shown",
+                            buf
+                        );
+                        Some(quote::quote_spanned! {span=>
+                            #[verifier::custom_err(#msg)]
+                            assert(#th@.block_quiescent(self.#b.id(), #idx as int));
+                        })
+                    }
+                    (Some(Sym::WarpLoad(..)), true) => {
+                        let msg = format!(
+                            "a warp collective or warp barrier depends on the value loaded from `{}` here, so every lane of the warp must get the same value; that needs that no thread can store to this cell at the same time (a lane of the warp in the same warp phase, a thread of another warp in the same block phase), which could not be shown",
+                            buf
+                        );
+                        Some(quote::quote_spanned! {span=>
+                            #[verifier::custom_err(#msg)]
+                            assert(#th@.quiescent(self.#b.id(), #idx as int));
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(proof) = proof {
                     let ld = Ident::new(&format!("ld__{}", n), span);
-                    let quiet = Ident::new(&format!("quiet__{}", buf), span);
-                    let msg = format!(
-                        "the kernel inference uses the value loaded from `{}` as one that every thread of the launch gets; that needs that no thread stores to `{}`, which could not be shown",
-                        buf, buf
-                    );
                     *e = parse_quote_spanned! {span=> ({
                         let #idx = #index_expr;
                         #witness
                         let #ld = #b.read(#idx, #th);
                         proof {
-                            self.#quiet();
-                            #[verifier::custom_err(#msg)]
-                            assert(#th@.grid_quiescent(self.#b.id(), #idx as int));
+                            #proof
                         }
                         #ld
                     })};
@@ -1529,7 +1715,12 @@ impl<'k> Walker<'k> {
             cond_span,
         );
         let old = &i.cond;
-        let wrapped: Expr = parse_quote_spanned! {cond_span=> #th.#declare(#old)};
+        let hints = self.product_hints(std::slice::from_ref(&c), cond_span);
+        let wrapped: Expr = if hints.is_empty() {
+            parse_quote_spanned! {cond_span=> #th.#declare(#old)}
+        } else {
+            parse_quote_spanned! {cond_span=> #th.#declare({ proof { #hints } #old })}
+        };
         *i.cond = wrapped;
         match level {
             Level::Block => self.c.bpc = add(self.c.bpc.clone(), int(1)),
@@ -2587,7 +2778,8 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     let mut stored = Stored::default();
     stored.visit_block(&body);
     let stored = Rc::new(stored.0);
-    let walker = |used: Option<Rc<BTreeSet<Sym>>>| Walker {
+    let walker = |scopes: Option<Rc<Vec<(String, Option<Scope>)>>>,
+                  used: Option<Rc<BTreeSet<Sym>>>| Walker {
         kernel,
         proto: Protocol::default(),
         env: vec![scope.clone()],
@@ -2602,16 +2794,26 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         stored: stored.clone(),
         used,
         printed: Rc::new(RefCell::new(BTreeSet::new())),
+        scoped_seq: 0,
+        scoped_log: Vec::new(),
+        scopes,
     };
-    // First walk, on a copy: which loaded values does the result mention?
-    let mut first = walker(None);
+    // Walk 1, on a copy: of the loads from cells the kernel may store to, which does a
+    // barrier or a collective depend on, and for which interval is each of those named?
+    let mut probe = walker(None, None);
+    probe.block(&mut body.clone());
+    probe.proto.block = std::mem::take(&mut probe.block_sched);
+    probe.proto.warp = std::mem::take(&mut probe.warp_sched);
+    let scopes = Rc::new(scopes_of(&probe));
+    // Walk 2, on a copy: which loaded values does the result mention?
+    let mut first = walker(Some(scopes.clone()), None);
     first.block(&mut body.clone());
     first.proto.block = std::mem::take(&mut first.block_sched);
     first.proto.warp = std::mem::take(&mut first.warp_sched);
     let mut used = first.printed.borrow().clone();
     loads_of(&first.proto, &mut used);
-    // Second walk: the same, with the proof at each load of one of those values.
-    let mut w = walker(Some(Rc::new(used)));
+    // Walk 3: the same, with the proof at each load of one of those values.
+    let mut w = walker(Some(scopes), Some(Rc::new(used)));
     w.block(&mut body);
     let _ = w.kernel;
     if !w.errors.is_empty() {
