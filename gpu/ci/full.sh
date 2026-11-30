@@ -4,7 +4,7 @@
 #   1. the fast tier
 #   2. the reference again: faial-subgroup is run on every twin and the result is compared
 #      with what is recorded (needs the OCaml toolchain; see gpu/tools/oracle.py)
-#   3. the 121 kernels written by hand against the model (regression for the trusted model
+#   3. the kernels written by hand against the model (regression for the trusted model
 #      and for the participation pass)
 #   4. the tests of the participation pass and the reproductions of its independent audit
 set -e -o pipefail
@@ -16,6 +16,7 @@ gpu/ci/fast.sh
 step "the reference, again (oracle.py self-test, conform.py verify-record)"
 python3 gpu/tools/oracle.py --self-test
 python3 gpu/tools/conform.py verify-record | tail -3
+python3 gpu/tools/conform.py benchmark --check
 
 step "hand-encoded kernels (gpu/tests/model/run.sh)"
 gpu/tests/model/run.sh | tail -1

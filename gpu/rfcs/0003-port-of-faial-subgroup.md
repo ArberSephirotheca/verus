@@ -42,9 +42,10 @@ schedules, phase invariants) and step 2 was left to Verus's default automation.
 
 The body is walked once, in execution order, with a symbolic state:
 
-- an **environment** mapping each local to a value over the parameters, the launch and the
-  enclosing loop variables, or to *unknown* (a value loaded from memory, a variable assigned
-  inside a loop, anything the walk does not understand);
+- an **environment** mapping each local to a value over the parameters, the launch, the
+  enclosing loop variables and the cells of buffers the kernel never stores to, or to
+  *unknown* (a value loaded from any other buffer, a variable assigned inside a loop,
+  anything the walk does not understand);
 - the **path**: the conditions entered so far;
 - the **counters**: block phase, warp phase and the positions in the block and warp
   schedules, as expressions over the variables of the enclosing barrier loops.
@@ -62,6 +63,22 @@ block_dim();` once, at the top level of the body) is known inside the loop as `s
 lo) * step`, and the expansion writes that as a loop invariant. `x & (2^k - 1)` is known as
 `x % 2^k`; the kernel keeps its `&` and Verus's bit-vector solver is asked to confirm the
 equality.
+
+**Loaded values.** Faial models a load as an uninterpreted function of its index (per
+array, and per number of stores to the array that precede the load in the program text), so
+two threads that load one cell get one value. The port has the first half of that: a load
+from a buffer parameter that the body never stores to is a value with a name, `Sym::Load`,
+which prints as the model's `l.run.grid().stable(buffer, index)`: the value the cell has
+for the whole launch. It can be an index, a loop bound, a condition and, when its cell is
+the same for the block or the warp, the guard of a barrier or a collective. Nothing of this
+is assumed. Where the protocol or a proof in the body mentions such a value, the body
+proves at the load that the model's rule applies (`grid_quiescent`: no thread of the grid
+may write the cell), with a lemma that the kernel's write footprint does not contain the
+buffer, and the launch contract asks for the buffer to be global. The walk runs twice for
+that: once to find out which loaded values the result mentions, once to write the proofs at
+their loads. A value loaded from a buffer the kernel stores to, or from a shared array, is
+unknown (Faial's versions have no counterpart yet; the model could name such values per
+block phase and per warp phase).
 
 What is unknown is over-approximated, as in Faial: an unknown index means any cell of the
 buffer; an unknown condition is dropped from the path. An unknown or thread-dependent guard
@@ -112,20 +129,22 @@ A lemma that fails is a potential race. It is reported at the store with both ac
 ## State
 
 Measured on 2026-11-29 by `gpu/tools/conform.py check` against faial-subgroup `3b41f9c1`
-(RFC 0004: its `faial-drf` and its `faial-sync`), on the 70 cases of `gpu/tests/kernels`
+(RFC 0004: its `faial-drf` and its `faial-sync`), on the 80 cases of `gpu/tests/kernels`
 (19 written after the reference's own examples, 32 covering items of the paper's benchmark;
 `BENCHMARK.md`):
 
-- **Protocols.** On every case for which both sides produce a protocol (56 cases, 138
-  concrete launches, 7,557 access events) the port's sites give exactly the events of the
+- **Protocols.** On every case for which both sides produce a protocol (65 cases, 163
+  concrete launches, 8,413 access events) the port's sites give exactly the events of the
   reference's protocol.
-- **Verdicts.** 61 agree. 5 differ and are classified in `DISAGREEMENTS.md` (the
-  classification was confirmed by the maintainer on 2026-11-29): two about
+- **Verdicts.** 71 agree. 5 differ and are classified in `DISAGREEMENTS.md`: two about
   stores of the same literal (the reference takes them as harmless; the model, like
-  Condition 1 as the paper states it, does not); two where the reference knows that threads
-  load the same value and the port does not (an index, and the guard of a barrier); one
-  where the reference accepts the paper's Figure 5 (a reduction in loops whose bounds depend
-  on the lane) and the port rejects it. 4 are constructs the port rejects by name.
+  Condition 1 as the paper states it, does not: intended, by the maintainer's decision);
+  one where the reference accepts the paper's Figure 5 (a reduction in loops whose bounds
+  depend on the lane) and the port rejects it; one where the reference rejects a warp
+  collective under a guard loaded from memory and the port accepts it; one where the
+  reference knows a value loaded from a buffer the kernel also stores to and the port does
+  not. The first three classifications are confirmed, the last two are proposals. 4 are
+  constructs the port rejects by name.
 
 The comparison has already paid for itself: on `faial/racy_mutation` the verdicts agreed
 and the events did not; the port had lost a branch condition (a literal assigned in a branch
@@ -145,12 +164,17 @@ Capabilities: `gpu/tests/kernels/CAPABILITIES.md`.
    shape (`nested-barrier-loops`). Supporting it means either proofs about such products
    everywhere a phase is used, or structural phases in the model. The second touches the
    trusted model.
-2. **Unknown values.** A fact about a value loaded from memory can only come from the host's
-   contract (for example "the row pointers are increasing") or from the model's rule that a
-   cell nobody stores to has one value for all threads. The syntax has no place for either
-   yet; today a loaded index is any cell and a loaded guard around a barrier is an error.
-   Decided on 2026-11-29: the model is to relate the values that threads of different warps
-   and blocks load from one cell, and the syntax is to use it. Not done yet.
+2. **Loaded values.** Decided on 2026-11-29: the model is to relate the values that threads
+   of different warps and blocks load from one cell, and the syntax is to use it. Done for
+   buffers the kernel never stores to (above; the model's two new statements are described
+   in `gpu/DESIGN.md` and are for the maintainer's review). Still open:
+   - values of buffers the kernel also stores to, and of shared arrays: the model names
+     them per block phase and per warp phase, the inference would have to show that no
+     store falls into the phase of the load (`DISAGREEMENTS.md`, KL6; the paper's Figure 4);
+   - facts about the contents of memory in a launch contract ("the entries of the page
+     table differ", "the row pointers increase"): nothing connects what the host knows
+     about a buffer with what a thread loads from it. This is the other half of launch
+     postconditions.
 3. **Stores of the same value.** The reference does not count two stores of one literal as a
    conflict; the model does. Decided on 2026-11-29: the model keeps Condition 1 as the paper
    states it, and the difference is intended (`DISAGREEMENTS.md`, KG2 and KF2).

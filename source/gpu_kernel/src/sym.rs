@@ -151,6 +151,10 @@ pub enum Sym {
     Gdim,
     /// The variable of an enclosing counted loop (index into `Protocol::binders`).
     Var(usize),
+    /// The value a thread loads from cell `index` of the global buffer `name`, a buffer the
+    /// kernel never stores to. Every thread of the launch that loads the cell gets the same
+    /// value (the model's `run.grid().stable(..)`), so two loads with equal indices are equal.
+    Load(String, Box<Sym>),
     Add(Box<Sym>, Box<Sym>),
     Sub(Box<Sym>, Box<Sym>),
     Mul(Box<Sym>, Box<Sym>),
@@ -236,7 +240,7 @@ impl Sym {
                 a.walk(f);
                 b.walk(f);
             }
-            Sym::Not(a) => a.walk(f),
+            Sym::Not(a) | Sym::Load(_, a) => a.walk(f),
             _ => {}
         }
     }
@@ -279,6 +283,7 @@ impl Sym {
             Sym::And(a, b) => Sym::And(r(a), r(b)),
             Sym::Or(a, b) => Sym::Or(r(a), r(b)),
             Sym::Not(a) => Sym::Not(r(a)),
+            Sym::Load(buf, a) => Sym::Load(buf.clone(), r(a)),
             Sym::Ite(c, a, b) => Sym::Ite(r(c), r(a), r(b)),
             other => other.clone(),
         };
@@ -405,6 +410,8 @@ pub fn nonneg(s: &Sym, lower_of: &dyn Fn(usize) -> Option<Sym>) -> bool {
     match s {
         Sym::Int(k) => *k >= 0,
         Sym::Param(_) | Sym::Tid | Sym::Warp | Sym::Bdim | Sym::Bidx | Sym::Gdim => true,
+        // a cell holds a `u32`
+        Sym::Load(..) => true,
         Sym::Var(v) => match lower_of(*v) {
             Some(lo) => nonneg(&lo, lower_of),
             None => false,
@@ -446,6 +453,7 @@ pub fn simp(s: Sym) -> Sym {
             let (a, b) = (simp(*a), simp(*b));
             Sym::Wrap(op, ty, Box::new(a), Box::new(b))
         }
+        Sym::Load(buf, a) => Sym::Load(buf, Box::new(simp(*a))),
         Sym::Cmp(op, a, b) => {
             let (a, b) = (simp(*a), simp(*b));
             // decide `a op b` when `a - b` is a constant
@@ -620,6 +628,11 @@ fn put(s: &Sym, n: &Names, out: &mut String) {
         Sym::Var(v) => {
             let _ = write!(out, "({} as int)", (n.var)(*v));
         }
+        Sym::Load(buf, a) => {
+            let _ = write!(out, "({}.run.grid().stable({}{}.id(), ", n.launch, n.param_prefix, buf);
+            put(a, n, out);
+            out.push_str(") as int)");
+        }
         Sym::Add(a, b) => bin("+", a, b, out),
         Sym::Sub(a, b) => bin("-", a, b, out),
         Sym::Mul(a, b) => bin("*", a, b, out),
@@ -704,6 +717,11 @@ fn put_json(s: &Sym, vn: &dyn Fn(usize) -> String, out: &mut String) {
         Sym::Bidx => var("blockIdx.x", "gpu-runtime", out),
         Sym::Gdim => var("gridDim.x", "gpu-runtime", out),
         Sym::Var(v) => var(&vn(*v), "loop-variable", out),
+        Sym::Load(buf, a) => {
+            let _ = write!(out, "{{\"kind\": \"load\", \"array\": \"{}\", \"index\": ", buf);
+            put_json(a, vn, out);
+            out.push('}');
+        }
         Sym::Add(a, b) => bin("binary", Some("add"), a, b, out),
         Sym::Sub(a, b) => bin("binary", Some("sub"), a, b, out),
         Sym::Mul(a, b) => bin("binary", Some("mul"), a, b, out),
@@ -786,6 +804,27 @@ mod tests {
         let e = add(mul(int(2), Sym::Var(3)), int(1));
         assert_eq!(e.subst(3, &int(4)), int(9));
         assert_eq!(e.vars(), vec![3]);
+    }
+
+    #[test]
+    fn a_loaded_value_is_an_atom_with_an_index() {
+        let var = |_: usize| String::new();
+        let load = |i: Sym| Sym::Load("a".into(), Box::new(i));
+        let e = add(load(Sym::Warp), Sym::Tid);
+        assert!(
+            verus(&e, &names(&var))
+                .contains("(l.run.grid().stable(self.a.id(), ((tid as int) / 32int)) as int)")
+        );
+        // two loads of one cell are one value; the index is part of the value
+        assert_eq!(const_diff(&add(load(int(0)), int(2)), &load(int(0))), Some(2));
+        assert_eq!(const_diff(&load(int(0)), &load(int(1))), None);
+        assert!(e.mentions(&|x| matches!(x, Sym::Warp)));
+        assert_eq!(load(Sym::Var(1)).subst(1, &int(7)), load(int(7)));
+        assert!(nonneg(&load(Sym::Tid), &|_| None));
+        assert_eq!(
+            json(&load(int(3)), &|_| String::new()),
+            "{\"kind\": \"load\", \"array\": \"a\", \"index\": {\"kind\": \"num\", \"value\": 3}}"
+        );
     }
 
     #[test]

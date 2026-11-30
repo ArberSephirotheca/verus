@@ -44,8 +44,12 @@ interpreted once per (block, thread), sequentially, with C semantics where the e
       with a stride, and for a multiplicative loop that does not start at a power of the base, it
       describes other values than the C loop takes); a warning is printed when a value the loop
       takes contradicts it.
+    - a `read` (the value a load yields) of an array to which the kernel has no write or atomic
+      access anywhere is the cell's value in the MEMORY IMAGE of the launch (below); its `version`
+      is not looked at. A `read` of any other array is an unknown value.
     - unknown values: a variable bound by `decl`, any other variable that is neither a kernel
-      parameter nor a launch variable, a `read`, a `call`, an `atomic_result`, `thread_unif`,
+      parameter nor a launch variable, a `read` of an array the kernel writes, a `call`, an
+      `atomic_result`, `thread_unif`,
       `pred`, a conversion to float, a division by zero, an out-of-range shift. An index that
       depends on one is "?". A condition that depends on one may hold: both branches of an `if` are
       run and a loop iteration is run. A loop whose bounds or step are unknown runs its body once
@@ -69,10 +73,19 @@ verus-gpu-protocol version 1: what `gpu-kernel emit-protocol` writes (gpu/rfcs/0
 Expressions are over mathematical integers: nodes var, num, binary, unary, if and, for conditions,
 bool, rel, and, or, not; no `signed` field and no `convert`; `div` and `mod` are Euclidean; and
 {"kind": "call", "name": "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "min" | "max",
-"bits": 32 | 64, "args": [a, b]} where the wrapping ones reduce modulo 2**bits. A site gives one
+"bits": 32 | 64, "args": [a, b]} where the wrapping ones reduce modulo 2**bits; and
+{"kind": "load", "array": NAME, "index": e}, the value loaded from a cell of a buffer the kernel
+never stores to: the cell's value in the memory image of the launch. A site gives one
 event for every assignment of its `binders` (lower <= name < upper, outermost first) under which
 every `guard` holds: phase `block_phase`, index `index` ("?" when null). `warp_phase`,
 `block_events` and `warp_events` are not read.
+
+The memory image. Both formats can name a value loaded from an array the kernel never writes
+(`read`, `load`), and their indices, conditions and loop bounds may depend on it. To compare them
+on a concrete launch, such a cell is given a value: memory_image(array, index, block_dim,
+grid_dim), a fixed pseudo-random number in 0 .. MEMORY_VALUES-1 that depends on nothing else. It
+stands for one arbitrary content of the memory, the same for both sides; the launches of a case
+differ in their dimensions and so see different contents.
 
 From Python:
     import events
@@ -88,12 +101,34 @@ import argparse
 import json
 import os
 import sys
+import zlib
 
 FAIAL_FORMAT = "faial-protocol"
 PORT_FORMAT = "verus-gpu-protocol"
 VERSION = 1
 DEFAULT_MAX_STEPS = 2000000   # loop iterations plus events of one run; a larger launch is refused
 DIFF_LISTING_CAP = 20
+MEMORY_VALUES = 5             # a cell of the memory image holds 0 .. MEMORY_VALUES-1
+
+
+def memory_image(array, index, block_dim, grid_dim):
+    """The value of cell `index` (a list of integers) of `array` in the memory image of the launch."""
+    key = "%s[%s]@%d,%d" % (array, ",".join(str(i) for i in index), block_dim, grid_dim)
+    return zlib.crc32(key.encode("utf-8")) % MEMORY_VALUES
+
+
+def _written_arrays(code, out):
+    """The arrays a faial-protocol code tree has a write or atomic access to."""
+    if isinstance(code, list):
+        for s in code:
+            _written_arrays(s, out)
+    elif isinstance(code, dict):
+        if code.get("kind") == "access" and code.get("mode") != "read":
+            out.add(code.get("array"))
+        for key in ("then", "else", "body"):
+            if key in code:
+                _written_arrays(code[key], out)
+    return out
 
 
 class EventsError(Exception):
@@ -321,6 +356,7 @@ class _Faial(object):
         self.config = config
         self.budget = budget
         self.code = _field(kernel, "code", "kernel '%s'" % self.name)
+        self.written = _written_arrays(self.code, set())   # a load from any other array has a value
         self.declared = {}   # name -> (var_kind, type), from the kernel's globals and locals
         for group in ("globals", "locals"):
             for p in kernel.get(group) or []:
@@ -516,7 +552,14 @@ class _Faial(object):
                 return (1 if value != 0 else 0, ctype)
             return (_wrap(value, 8 * ctype[0], ctype[1]), ctype)
         if kind == "read":
-            return (UNKNOWN, _scalar_type(e.get("type")))
+            ctype = _scalar_type(e.get("type"))
+            array = _field(e, "array", "read")
+            if array in self.written:
+                return (UNKNOWN, ctype)
+            index = [self._num(a, env)[0] for a in _field(e, "args", "read")]
+            if any(i is UNKNOWN for i in index):
+                return (UNKNOWN, ctype)
+            return (memory_image(array, index, self.config.block_dim, self.config.grid_dim), ctype)
         if kind == "call":
             return self._call(e, env)
         if kind == "if":
@@ -794,6 +837,10 @@ class _Port(object):
         if kind == "if":
             branch = "then" if self._bool(_field(e, "cond", "if"), env) else "else"
             return self._num(_field(e, branch, "if"), env)
+        if kind == "load":
+            index = self._num(_field(e, "index", "load"), env)
+            return memory_image(_field(e, "array", "load"), [index], self.config.block_dim,
+                                self.config.grid_dim)
         if kind == "call":
             name, args, bits = _field(e, "name", "call"), _field(e, "args", "call"), e.get("bits")
             if not isinstance(args, list) or len(args) != 2:
@@ -1260,8 +1307,9 @@ def _port_wrapguard():
 def _port_gather():
     i = _tb("add", _tb("mul", _P_BID, _P_BDIM), _P_TID)
     guard = [_tr("lt", i, _tv("n"))]
+    loaded = {"kind": "load", "array": "idx", "index": i}     # nobody writes idx
     return _pport([_psite("read", "idx", i, guard), _psite("read", "x", i, guard),
-                   _psite("write", "y", None, guard)], "gather", ["n"])
+                   _psite("write", "y", loaded, guard)], "gather", ["n"])
 
 
 def _test_exports(t):
@@ -1302,10 +1350,11 @@ def _test_exports(t):
         t.equal("strided, n = %d: `where` agrees with the loop, no warning" % n, config.warnings, [])
 
     gather = json.loads(_T_GATHER_B4)       # if (i < n) y[idx[i]] = x[i];
-    t.equal("gather, block-dim 4, n = 3: the written index is data",
+    t.equal("gather, block-dim 4, n = 3: the written index is what the memory image holds in idx",
             faial_events(gather, Config(4, params={"n": 3})),
-            _sorted([e for i in range(3) for e in ((0, i, 0, "idx", i, "read"), (0, i, 0, "x", i, "read"),
-                                                   (0, i, 0, "y", "?", "write"))]))
+            _sorted([e for i in range(3) for e in (
+                (0, i, 0, "idx", i, "read"), (0, i, 0, "x", i, "read"),
+                (0, i, 0, "y", memory_image("idx", [i], 4, 1), "write"))]))
 
     wrapguard = json.loads(_T_WRAPGUARD_B4)
     t.equal("wrapguard, block-dim 4, n = 2, written out: thread 0 wraps and stays out",
@@ -1326,10 +1375,14 @@ def _test_exports(t):
 
     # if (flag[t] > 0) y[t] = x[t]; else z[t] = x[t];   for (k = 0; k < flag[t]; k++) z[n + k] = 1;
     branches = faial_events(json.loads(_T_BRANCHES_B4), Config(4, params={"n": 7}))
-    t.equal("branches: both sides of a condition on data, and the body of a loop bounded by data, once",
+    flags = [memory_image("flag", [i], 4, 1) for i in range(4)]    # nobody writes flag
+    t.equal("branches: a condition and a loop bound on data follow the memory image",
             branches, _sorted([e for i in range(4) for e in (
-                (0, i, 0, "flag", i, "read"), (0, i, 0, "x", i, "read"), (0, i, 0, "y", i, "write"),
-                (0, i, 0, "z", i, "write"), (0, i, 0, "z", "?", "write"))]))
+                [(0, i, 0, "flag", i, "read"), (0, i, 0, "x", i, "read"),
+                 (0, i, 0, "y", i, "write") if flags[i] > 0 else (0, i, 0, "z", i, "write")]
+                + [(0, i, 0, "z", 7 + k, "write") for k in range(flags[i])])]))
+    t.equal("the memory image: values in range, and not all the same",
+            (all(0 <= f < MEMORY_VALUES for f in flags), len(set(flags)) > 1), (True, True))
 
     grid2d = json.loads(_T_GRID2D_B4)       # for (int j = n; j >= 0; j -= 2) m[t][j] = t;
     config = Config(4, params={"n": 4})
@@ -1655,7 +1708,7 @@ def _test_diff(t):
     for n in (0, 2, 9):
         t.equal("diff: wrapguard, n = %d" % n,
                 diff(json.loads(_T_WRAPGUARD_B4), _port_wrapguard(), Config(4, params={"n": n}))["equal"], True)
-    t.equal("diff: gather, both sides do not know the written index",
+    t.equal("diff: gather, both sides name the loaded index and see one memory image",
             diff(json.loads(_T_GATHER_B4), _port_gather(), Config(4, params={"n": 3})),
             {"equal": True, "events": 9})
 
@@ -1669,12 +1722,12 @@ def _test_diff(t):
         "only_port": {"count": 3, "events": [[0, 0, 0, "y", 1, "write"], [0, 1, 0, "y", 2, "write"],
                                              [0, 2, 0, "y", 3, "write"]]},
         "unknown_index": {"faial": 0, "port": 0}})
-    known = _port_gather()                                   # the port claims to know where it writes
-    known["kernels"][0]["sites"][2]["index"] = _tn(0)
-    result = diff(json.loads(_T_GATHER_B4), known, Config(4, params={"n": 3}))
+    unknown = _port_gather()                                 # the port does not know where it writes
+    unknown["kernels"][0]["sites"][2]["index"] = None
+    result = diff(json.loads(_T_GATHER_B4), unknown, Config(4, params={"n": 3}))
     t.equal("diff: an index only one side knows is a difference",
             (result["equal"], result["only_faial"]["count"], result["only_port"]["count"],
-             result["unknown_index"]), (False, 3, 3, {"faial": 3, "port": 0}))
+             result["unknown_index"]), (False, 3, 3, {"faial": 0, "port": 3}))
     many = _pport([_psite("read", "A", _tv("i", "loop-variable"), binders=[("i", _tn(0), _tn(50))])])
     result = diff(_tfaial([_ta("A", _tn(0), mode="read")]), many, Config(1))
     t.equal("diff: at most %d events listed per side" % DIFF_LISTING_CAP,

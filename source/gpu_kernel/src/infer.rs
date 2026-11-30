@@ -13,6 +13,13 @@
 //! Nothing here is trusted: the model checks every access against the footprint built from
 //! the sites and every barrier against the schedule (see gpu/DESIGN.md, rule 1).
 //!
+//! Values loaded from memory. A load from a buffer parameter that the body never stores to
+//! is a value with a name, `Sym::Load`: nobody writes the cell during the launch, so every
+//! thread that loads it gets the same value (faial-subgroup: a read is an uninterpreted
+//! function of its index). Where the result mentions such a value, the body proves at the
+//! load that it is that value, from the model's rule for a location nobody may write
+//! (`Buf::read`, `grid_quiescent`). A load from any other buffer is not a known value.
+//!
 //! Correspondence with faial-subgroup (gpu/rfcs/0003):
 //!   protocol extraction        -> `Walker::site`, the environment and the path
 //!   wellformed.ml              -> `Walker::if_expr`, `Walker::for_loop`: code around a
@@ -24,7 +31,9 @@ use crate::kernel::{Error, Kernel, ParamKind};
 use crate::sym::{self, CmpOp, Names, Sym, Ty, WrapOp, add, cmp, int, ite, mul, not, simp, sub};
 use proc_macro2::Span;
 use quote::format_ident;
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 use verus_syn::spanned::Spanned;
 use verus_syn::visit::{self, Visit};
 use verus_syn::visit_mut::{self, VisitMut};
@@ -181,6 +190,54 @@ pub struct Protocol {
     pub sites: Vec<Site>,
     pub block: Vec<Sched>,
     pub warp: Vec<Sched>,
+    /// The buffers of which the protocol or a proof in the body uses a loaded value. The
+    /// kernel stores to none of them, and they must be global buffers.
+    pub quiet: BTreeSet<String>,
+}
+
+/// The loaded values (`Sym::Load`) that a protocol mentions.
+fn loads_of(p: &Protocol, out: &mut BTreeSet<Sym>) {
+    fn note(s: &Sym, out: &mut BTreeSet<Sym>) {
+        s.walk(&mut |x| {
+            if matches!(x, Sym::Load(..)) {
+                out.insert(x.clone());
+            }
+        });
+    }
+    fn sched(items: &[Sched], out: &mut BTreeSet<Sym>) {
+        for it in items {
+            match it {
+                Sched::Ev(_) => {}
+                Sched::If { cond, then, els, .. } => {
+                    note(cond, out);
+                    sched(then, out);
+                    sched(els, out);
+                }
+                Sched::Loop { lo, trips, body, .. } => {
+                    note(lo, out);
+                    note(trips, out);
+                    sched(body, out);
+                }
+            }
+        }
+    }
+    for b in &p.binders {
+        for s in [&b.lo, &b.hi, &b.below].into_iter().flatten() {
+            note(s, out);
+        }
+    }
+    for s in &p.sites {
+        if let Some(ix) = &s.index {
+            note(ix, out);
+        }
+        for g in &s.guards {
+            note(g, out);
+        }
+        note(&s.bp, out);
+        note(&s.wp, out);
+    }
+    sched(&p.block, out);
+    sched(&p.warp, out);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -300,6 +357,32 @@ impl<'ast> Visit<'ast> for Assigned {
             }
         }
         visit::visit_expr_reference(self, r);
+    }
+}
+
+/// The names through which a piece of code stores: `NAME[..] = ..`.
+#[derive(Default)]
+struct Stored(HashSet<String>);
+
+impl<'ast> Visit<'ast> for Stored {
+    fn visit_expr_assign(&mut self, a: &'ast verus_syn::ExprAssign) {
+        if let Expr::Index(ix) = &*a.left {
+            if let Some(n) = local_name(&ix.expr) {
+                self.0.insert(n);
+            }
+        }
+        visit::visit_expr_assign(self, a);
+    }
+
+    fn visit_expr_binary(&mut self, b: &'ast ExprBinary) {
+        if is_assign_op(&b.op) {
+            if let Expr::Index(ix) = &*b.left {
+                if let Some(n) = local_name(&ix.expr) {
+                    self.0.insert(n);
+                }
+            }
+        }
+        visit::visit_expr_binary(self, b);
     }
 }
 
@@ -469,6 +552,15 @@ struct Walker<'k> {
     /// Depth of enclosing `while` loops: no event may occur there.
     in_while: usize,
     fresh: usize,
+    /// The names the body stores through. A load from a buffer parameter that is not among
+    /// them is a value with a name (`Sym::Load`).
+    stored: Rc<HashSet<String>>,
+    /// The loaded values that the protocol or a proof in the body mentions. `None` during
+    /// the first walk, which finds them out; in the second walk a load of one of them comes
+    /// with the proof that it is that value.
+    used: Option<Rc<BTreeSet<Sym>>>,
+    /// The loaded values printed into the body so far.
+    printed: Rc<RefCell<BTreeSet<Sym>>>,
 }
 
 fn uniform(s: &Sym, level: Level) -> bool {
@@ -573,8 +665,19 @@ impl<'k> Walker<'k> {
         }
     }
 
+    /// Is `buf` a buffer parameter that the body never stores to?
+    fn read_only(&self, buf: &str) -> bool {
+        !self.stored.contains(buf)
+            && self.kernel.params.iter().any(|p| p.kind == ParamKind::Buf && p.name == buf)
+    }
+
     /// Names for printing a value inside the kernel body.
     fn body_text(&self, s: &Sym) -> String {
+        s.walk(&mut |x| {
+            if matches!(x, Sym::Load(..)) {
+                self.printed.borrow_mut().insert(x.clone());
+            }
+        });
         let binders = &self.proto.binders;
         let var = |v: usize| binders[v].exec.to_string();
         let launch = format!("{}@.launch", TH);
@@ -902,18 +1005,52 @@ impl<'k> Walker<'k> {
                     return None;
                 };
                 let index = self.expr(&mut ix.index);
+                // Nobody writes a cell of a buffer parameter that the kernel never stores to,
+                // so the value loaded from a known cell has a name.
+                let loaded = match &index {
+                    Some(v) if v.ty != Ty::Bool && self.read_only(&buf) => {
+                        Some(Sym::Load(buf.clone(), Box::new(v.sym.clone())))
+                    }
+                    _ => None,
+                };
                 let (_, witness) = self.site(Mode::Read, buf.clone(), index, span);
                 let n = self.fresh;
                 self.fresh += 1;
                 let idx = Ident::new(&format!("idx__{}", n), span);
                 let (b, th) = (Ident::new(&buf, span), Ident::new(TH, span));
                 let index_expr = &ix.index;
-                *e = parse_quote_spanned! {span=> ({
-                    let #idx = #index_expr;
-                    #witness
-                    #b.read(#idx, #th)
-                })};
-                None
+                let used = match (&loaded, &self.used) {
+                    (Some(l), Some(used)) => used.contains(l),
+                    _ => false,
+                };
+                if used {
+                    // The result mentions this value: show the model that the load is it.
+                    self.proto.quiet.insert(buf.clone());
+                    let ld = Ident::new(&format!("ld__{}", n), span);
+                    let quiet = Ident::new(&format!("quiet__{}", buf), span);
+                    let msg = format!(
+                        "the kernel inference uses the value loaded from `{}` as one that every thread of the launch gets; that needs that no thread stores to `{}`, which could not be shown",
+                        buf, buf
+                    );
+                    *e = parse_quote_spanned! {span=> ({
+                        let #idx = #index_expr;
+                        #witness
+                        let #ld = #b.read(#idx, #th);
+                        proof {
+                            self.#quiet();
+                            #[verifier::custom_err(#msg)]
+                            assert(#th@.grid_quiescent(self.#b.id(), #idx as int));
+                        }
+                        #ld
+                    })};
+                } else {
+                    *e = parse_quote_spanned! {span=> ({
+                        let #idx = #index_expr;
+                        #witness
+                        #b.read(#idx, #th)
+                    })};
+                }
+                loaded.map(|sym| Val { sym, ty: Ty::U32 })
             }
             Expr::Assign(a) => {
                 if let Expr::Index(ix) = &mut *a.left {
@@ -2445,10 +2582,15 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     for s in &kernel.shared {
         scope.insert(s.name.to_string(), Slot::Buf);
     }
-    let mut w = Walker {
+    let mut body = kernel.body.clone();
+    body.stmts = early_exits(std::mem::take(&mut body.stmts));
+    let mut stored = Stored::default();
+    stored.visit_block(&body);
+    let stored = Rc::new(stored.0);
+    let walker = |used: Option<Rc<BTreeSet<Sym>>>| Walker {
         kernel,
         proto: Protocol::default(),
-        env: vec![scope],
+        env: vec![scope.clone()],
         path: Vec::new(),
         active: Vec::new(),
         c: Counters::zero(),
@@ -2457,9 +2599,19 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         errors: Vec::new(),
         in_while: 0,
         fresh: 0,
+        stored: stored.clone(),
+        used,
+        printed: Rc::new(RefCell::new(BTreeSet::new())),
     };
-    let mut body = kernel.body.clone();
-    body.stmts = early_exits(std::mem::take(&mut body.stmts));
+    // First walk, on a copy: which loaded values does the result mention?
+    let mut first = walker(None);
+    first.block(&mut body.clone());
+    first.proto.block = std::mem::take(&mut first.block_sched);
+    first.proto.warp = std::mem::take(&mut first.warp_sched);
+    let mut used = first.printed.borrow().clone();
+    loads_of(&first.proto, &mut used);
+    // Second walk: the same, with the proof at each load of one of those values.
+    let mut w = walker(Some(Rc::new(used)));
     w.block(&mut body);
     let _ = w.kernel;
     if !w.errors.is_empty() {

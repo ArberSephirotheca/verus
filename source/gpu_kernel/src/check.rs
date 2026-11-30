@@ -97,6 +97,12 @@ fn access(s: &Site) -> &'static str {
     if s.mode == Mode::Write { "store" } else { "load" }
 }
 
+/// Does the access depend on a value loaded from memory?
+fn loads(s: &Site) -> bool {
+    let load = |x: &Sym| x.mentions(&|y| matches!(y, Sym::Load(..)));
+    s.index.as_ref().is_some_and(load) || s.guards.iter().any(load) || load(&s.bp) || load(&s.wp)
+}
+
 fn decls(a: &Side, b: &Side) -> String {
     a.vars.iter().chain(b.vars.iter()).map(|v| format!(", {}: int", v)).collect()
 }
@@ -223,6 +229,10 @@ fn grid_lemma(p: &Protocol, a: &Site, b: &Site) -> String {
         .iter()
         .map(|s| s.to_string())
         .collect();
+        // two blocks of one launch load one value from one cell
+        if [a, b].iter().any(|s| loads(s)) {
+            facts.push("l1.run.grid() == l2.run.grid()".to_string());
+        }
         facts.extend(sa.atoms.iter().cloned());
         facts.extend(sb.atoms.iter().cloned());
         facts.extend(meet.iter().cloned());
@@ -399,8 +409,15 @@ impl Known<'_> {
 }
 
 /// The same for both threads and both blocks of a launch: a radix can only be made of these.
+/// (A loaded value is, when its cell is: every thread of the launch gets the same.)
 fn shared(f: &Sym) -> bool {
-    matches!(f, Sym::Param(_) | Sym::Bdim | Sym::Gdim)
+    match f {
+        Sym::Param(_) | Sym::Bdim | Sym::Gdim => true,
+        Sym::Load(_, index) => {
+            !index.mentions(&|x| matches!(x, Sym::Tid | Sym::Warp | Sym::Bidx | Sym::Var(_)))
+        }
+        _ => false,
+    }
 }
 
 fn permutations(items: &[Sym]) -> Vec<Vec<Sym>> {

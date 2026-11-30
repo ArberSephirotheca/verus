@@ -49,7 +49,7 @@ cd source && source ../tools/activate && vargo build --release
 # case, conformance against the recorded reference, the tampering check, the example
 gpu/ci/fast.sh
 
-# full tier: fast tier + the reference run again + the 121 hand-encoded kernels
+# full tier: fast tier + the reference run again + the hand-encoded kernels
 #            + the participation tests and audit reproductions
 gpu/ci/full.sh
 
@@ -68,6 +68,7 @@ source/target-verus/release/gpu-kernel emit-protocol FILE.rs
 # the reference: record what it says about new or changed cases; compare without it
 python3 gpu/tools/conform.py record [ID ...]     # needs faial-subgroup and its toolchain
 python3 gpu/tools/conform.py check  [ID ...]
+python3 gpu/tools/conform.py benchmark           # the result columns of tests/kernels/BENCHMARK.md
 ```
 
 Where the reference is: a checkout of faial-subgroup at the commit the records name, built
