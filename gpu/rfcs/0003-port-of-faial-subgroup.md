@@ -177,9 +177,9 @@ Measured on 2026-11-29 by `gpu/tools/conform.py check` against faial-subgroup `3
   depend on the lane) and the port rejects it; two where the reference rejects a warp
   operation under a guard loaded from memory and the port accepts it (one of them is the
   paper's Figure 4); one where a warp barrier orders a store before a guard of a block
-  barrier in a block of one warp, which the reference accepts and the port cannot show. The
-  first four classifications are confirmed, the last two are proposals. 4 are constructs the
-  port rejects by name.
+  barrier in a block of one warp, which the reference accepts and the port cannot show. All
+  six classifications are confirmed by the maintainer. 4 are constructs the port rejects by
+  name.
 
 The comparison has already paid for itself: on `faial/racy_mutation` the verdicts agreed
 and the events did not; the port had lost a branch condition (a literal assigned in a branch
