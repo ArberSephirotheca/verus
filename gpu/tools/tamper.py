@@ -78,6 +78,28 @@ EXPERIMENTS = [
         ],
         "barrier-uniformity",
     ),
+    (
+        "guard-loaded-elsewhere",
+        "loads/mode_guards_shuffle.rs",
+        "the warp schedule declares the guard as loaded from mode[0] by every warp; warp 1 loads mode[1]",
+        [
+            ("stable(self.mode.id(), (warp as int))", "stable(self.mode.id(), 0int)", None),
+        ],
+        "participation",
+    ),
+    (
+        "launch-value-of-any-buffer",
+        "loads/base_from_header.rs",
+        "the value loaded from `hdr` is used as the same in every block without asking that `hdr` is a "
+        "global buffer (a shared array has an instance per block), and without the check at the load",
+        [
+            (" && !self.hdr.shared() }", " }", 1),
+            ("#[verifier::custom_err(\"the kernel inference uses the value loaded from `hdr` as one that every "
+             "thread of the launch gets; that needs that no thread stores to `hdr`, which could not be shown\")] "
+             "assert (th__@.grid_quiescent(self.hdr.id(), idx__0 as int));", "", 1),
+        ],
+        "conformance",
+    ),
 ]
 
 

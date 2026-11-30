@@ -6,8 +6,9 @@ table says, item by item, what the kernel syntax makes of the same kernel: the k
 writes the CUDA-style body and a launch contract, everything else is inferred.
 
 *Port* is what Verus says about the case; *Reference* is what faial-subgroup says about its
-CUDA twin (`conform.py`; classes as in `rfcs/0004`). The table is generated from those two
-results, not written by hand.
+CUDA twin (`conform.py`; classes as in `rfcs/0004`). Those two columns and the count below
+the table are written by `conform.py benchmark` from the two results; the rest is written by
+hand.
 
 | Item | Kernel | Case | Port | Reference | |
 |---|---|---|---|---|---|
@@ -38,7 +39,7 @@ results, not written by hand.
 | X3 | barrier loop with a uniform bound | `barrier/loop_uniform.rs` | drf | no-accesses |  |
 | X4 | `drf-warp.cu` (documented, not checked, in the reference's own tests) | `faial/syncwarp_tree.rs` | drf | drf |  |
 | X5 | `racy-warp.cu` (likewise) | `warp/racy_syncwarp_tree.rs` | racy | racy |  |
-| X6 | read congruence: an index made of a loaded value | `faial/read_congruence.rs` | racy | drf | the port is weaker than the reference here; see DISAGREEMENTS, KF12 |
+| X6 | read congruence: an index made of a loaded value | `faial/read_congruence.rs` | drf | drf | the kernel never stores to the array, so every thread that loads a cell of it gets the same value, and the inference names it |
 | X7 | a warp barrier in a block of several warps | `warp/per_warp_broadcast.rs` | drf | drf |  |
 | X8 | the loop body of B8 moved into a helper function | (none) | | | not expressible: a kernel cannot call a function that accesses memory or synchronises |
 | X9 | rows of a symbolic stride | `block/row_ownership.rs` | drf | drf | the hand-encoded item needs non-linear hints for the race proof; here it is generated |
@@ -48,7 +49,7 @@ results, not written by hand.
 | G2 | iteration skew | `warp/fig5_lane_loops.rs` | nonuniform | drf | the same defect as B9p |
 | G3 | a block barrier in both arms of a thread-dependent branch | `barrier/convergent_if.rs` | nonuniform | nonuniform |  |
 
-32 of the 36 items have a case in the kernel syntax; on 29 of them the port and the reference are in the same class.
+32 of the 36 items have a case in the kernel syntax; on 30 of them the port and the reference are in the same class.
 
 Not in the table: the items of `gpu/tests/model` about the trusted pieces themselves (attacks
 on the thread handle and on the kernel profile, the regression items of the audit), tensor

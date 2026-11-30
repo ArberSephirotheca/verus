@@ -196,6 +196,31 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             launch_requires.push(quote!(#![verifier::custom_err(#msg)] #a.id() != #b.id(),));
         }
     }
+    // A buffer of which the kernel uses a loaded value as the same for every thread of the
+    // launch must be a global buffer: a shared array has an instance per block.
+    let mut quiet_facts = Vec::new();
+    let mut quiet_lemmas = Vec::new();
+    for b in &proto.quiet {
+        let ident = format_ident!("{}", b);
+        let msg = said(format!(
+            "launch of `{}`: the kernel uses values it loads from `{}`, so `{}` must be a global buffer, not a shared array",
+            name, b, b
+        ));
+        launch_requires.push(quote!(#![verifier::custom_err(#msg)] !#ident.shared(),));
+        quiet_facts.push(quote!(&& !self.#ident.shared()));
+        let lemma = format_ident!("quiet__{}", b);
+        let doc = format!(" No thread stores to `{}`: the kernel has no store to it.", b);
+        quiet_lemmas.push(quote! {
+            #[doc = #doc]
+            pub proof fn #lemma(&self)
+                ensures
+                    forall|l: Launch, cp: nat, bp: nat, wp: nat, t: nat, i: int|
+                        #![trigger self.wr(l, cp, bp, wp, t, self.#ident.id(), i)]
+                        !self.pre(l) || !self.wr(l, cp, bp, wp, t, self.#ident.id(), i),
+            {
+            }
+        });
+    }
     let mut contract_fns = Vec::new();
     let mut contract_calls = Vec::new();
     for (i, (clause, written)) in requires.iter().zip(kernel.requires.iter()).enumerate() {
@@ -390,6 +415,8 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
 
             #lemmas
 
+            #(#quiet_lemmas)*
+
             #(#sched_fns)*
 
             #[doc = #launch_doc]
@@ -408,7 +435,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
 
         impl #generics Protocol for #name #generics {
             open spec fn pre(&self, l: Launch) -> bool {
-                Self::contract(l #(, #self_args)*) #(#distinct)* #(#shared_facts)*
+                Self::contract(l #(, #self_args)*) #(#distinct)* #(#shared_facts)* #(#quiet_facts)*
             }
 
             open spec fn wr(&self, l: Launch, cp: nat, bp: nat, wp: nat, tid: nat, buf: nat, i: int) -> bool {

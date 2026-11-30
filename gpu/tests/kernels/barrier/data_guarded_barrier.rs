@@ -1,4 +1,5 @@
-// A barrier under a condition that depends on a value loaded from memory.
+// A barrier under a condition that depends on a value loaded from memory. The kernel never
+// stores to `flag`, so every thread loads the same value and takes the branch the same way.
 use crate::gpu::*;
 use vstd::prelude::*;
 
@@ -9,7 +10,7 @@ kernel fn k(flag: &Buf)
         grid_dim() == 1,
         1 <= flag.len(),
 {
-    if flag[0] > 0 { //~ ERROR[msg:the value of its condition is not known to the kernel inference]
+    if flag[0] > 0 {
         sync_threads();
     }
 }

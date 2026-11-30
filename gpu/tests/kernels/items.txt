@@ -15,6 +15,8 @@ KH1      rejected host/breaks_contract.rs
 KH2      rejected host/same_buffer_twice.rs
 KH3      rejected host/foreign_buffer.rs
 KH4      rejected host/wrong_shape.rs
+KH5      verifies host/loaded_flag.rs
+KH6      rejected host/loaded_flag_unknown_buffer.rs
 # ---- grid: several blocks, no barrier between them
 KG1      verifies grid/saxpy.rs
 KG2      rejected grid/racy_no_block_offset.rs
@@ -31,7 +33,7 @@ KS4      verifies barrier/pingpong.rs
 KS5      verifies barrier/uniform_if.rs
 KS6      rejected barrier/racy_uniform_if.rs
 KS7      rejected barrier/tid_guarded_barrier.rs
-KS8      rejected barrier/data_guarded_barrier.rs
+KS8      verifies barrier/data_guarded_barrier.rs
 KS9      rejected barrier/loop_tid_bound.rs
 KS10     rejected barrier/early_exit_before_barrier.rs
 KS11     verifies barrier/uniform_early_exit.rs
@@ -67,7 +69,7 @@ KF8      rejected faial/racy_shared_block_only.rs
 KF9      rejected faial/racy_grid_level.rs
 KF10     rejected faial/racy_reduce.rs
 KF11     verifies faial/syncwarp_tree.rs
-KF12     rejected faial/read_congruence.rs
+KF12     verifies faial/read_congruence.rs
 KF13     verifies faial/and1_odd.rs
 KF14     rejected faial/racy_and1_even.rs
 KF15     verifies faial/cond_assign.rs
@@ -75,6 +77,15 @@ KF16     verifies faial/ternary_guarded_read.rs
 KF17     verifies faial/loop_body_induct.rs
 KF18     rejected faial/racy_mutation.rs
 KF19     rejected faial/delin_gridstride.rs
+# ---- loads: values loaded from a buffer the kernel never stores to, as indices, loop bounds and guards
+KL1      verifies loads/base_from_header.rs
+KL2      rejected loads/page_per_block.rs
+KL3      verifies loads/mode_guards_shuffle.rs
+KL4      verifies loads/loaded_trip_count.rs
+KL5      rejected loads/per_thread_flag_barrier.rs
+KL6      rejected loads/stored_flag_barrier.rs
+KL7      verifies loads/csr_row_sum.rs
+KL8      verifies loads/loaded_stride.rs
 # ---- unsupported: rejected by name (DESIGN rule 2)
 KU1      rejected unsupported/while_barrier.rs
 KU2      rejected unsupported/early_return.rs

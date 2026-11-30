@@ -397,10 +397,93 @@ mod tests {
     }
 
     #[test]
-    fn a_loaded_index_is_any_cell() {
-        let a = analysed("kernel fn k(a: &Buf, out: &Buf) { out[a[thread_idx()]] = 1; }");
+    fn a_value_loaded_from_a_buffer_nobody_stores_to_has_a_name() {
+        // faial-subgroup: a read is an uninterpreted function of its index
+        let a = analysed(
+            "kernel fn k(a: &Buf, out: &Buf) {
+                let base = a[thread_idx() / 32];
+                if base < 1000 { out[base + thread_idx()] = 1; }
+            }",
+        );
         let p = &a.inferred.protocol;
-        assert!(p.sites.iter().find(|s| s.buf == "out").unwrap().index.is_none());
+        let store = &p.sites[1];
+        assert_eq!(
+            text(&a, store.index.as_ref().unwrap()),
+            "((tid as int) + (l.run.grid().stable(a.id(), ((tid as int) / 32int)) as int))"
+        );
+        assert_eq!(
+            text(&a, &store.guards[0]),
+            "((l.run.grid().stable(a.id(), ((tid as int) / 32int)) as int) < 1000int)"
+        );
+        // the body proves at the load that the value is that one, and the launch asks for a
+        // global buffer
+        assert!(p.quiet.contains("a") && !p.quiet.contains("out"));
+        let body = quote::ToTokens::to_token_stream(&a.inferred.body).to_string();
+        assert!(body.contains("quiet__a") && body.contains("grid_quiescent"), "{}", body);
+    }
+
+    #[test]
+    fn a_loaded_value_that_nothing_uses_costs_nothing() {
+        // saxpy loads x[i] and y[i] and only stores what it computed from them
+        let a = analysed(
+            "kernel fn k(n: u32, x: &Buf, y: &Buf) {
+                let i = thread_idx();
+                if i < n { y[i] = x[i].wrapping_add(y[i]); }
+            }",
+        );
+        assert!(a.inferred.protocol.quiet.is_empty());
+        let body = quote::ToTokens::to_token_stream(&a.inferred.body).to_string();
+        assert!(!body.contains("grid_quiescent"), "{}", body);
+    }
+
+    #[test]
+    fn a_value_loaded_from_a_buffer_the_kernel_stores_to_is_not_known() {
+        let a = analysed(
+            "kernel fn k(a: &Buf, out: &Buf) {
+                out[a[thread_idx()]] = 1;
+                if thread_idx() == 0 { a[0] = 2; }
+            }",
+        );
+        let p = &a.inferred.protocol;
+        assert!(p.sites.iter().any(|s| s.buf == "out" && s.index.is_none()));
+        assert!(p.quiet.is_empty());
+        // and so it cannot guard a barrier
+        let r = rejection(
+            "kernel fn k(flag: &Buf) {
+                if flag[0] > 0 { sync_threads(); }
+                flag[thread_idx()] = 1;
+            }",
+        );
+        assert!(r.contains("not known to the kernel inference"), "{}", r);
+        // nor can the cell of a shared array, of which every block has its own
+        let r = rejection(
+            "kernel fn k(y: &Buf) {
+                let s = shared_buf(4);
+                if s[0] > 0 { sync_threads(); }
+                y[thread_idx()] = 1;
+            }",
+        );
+        assert!(r.contains("not known to the kernel inference"), "{}", r);
+    }
+
+    #[test]
+    fn a_loaded_value_is_as_uniform_as_its_cell() {
+        // one cell for the block: a barrier may depend on it
+        analysed("kernel fn k(flag: &Buf) { if flag[0] > 0 { sync_threads(); } }");
+        // one cell per warp: a warp collective may, a barrier may not
+        analysed(
+            "kernel fn k(m: &Buf, y: &Buf) {
+                let mut v = thread_idx();
+                if m[thread_idx() / 32] == 1 { v = shfl_xor(v, 1); }
+                y[thread_idx()] = v;
+            }",
+        );
+        let r =
+            rejection("kernel fn k(m: &Buf) { if m[thread_idx() / 32] == 1 { sync_threads(); } }");
+        assert!(r.contains("its condition depends on the thread index"), "{}", r);
+        // one cell per thread: neither
+        let r = rejection("kernel fn k(m: &Buf) { if m[thread_idx()] == 1 { sync_warp(); } }");
+        assert!(r.contains("its condition depends on the thread index"), "{}", r);
     }
 
     #[test]

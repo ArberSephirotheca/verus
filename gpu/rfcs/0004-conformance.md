@@ -60,6 +60,15 @@ know is `?`. The two event sets must be equal. This compares what the port's inf
 concluded with what the original's concluded, without comparing formulas textually, and it
 makes the inference checkable before any race proof exists.
 
+Both protocols can name a value loaded from an array the kernel never writes (the
+reference's `read` node, the port's `load`), and indices, conditions and loop bounds may
+depend on it. For the execution such a cell gets a concrete value from a **memory image**:
+a fixed pseudo-random small number that depends on the array, the index and the launch
+dimensions, the same for both sides. It stands for one arbitrary content of memory; the
+launches of a case see different contents. A value loaded from an array the kernel writes
+stays unknown on the reference's side (a condition on it may hold or not), as the port does
+not name it.
+
 ## Protocol format of the port
 
 `gpu-kernel emit-protocol` writes JSON, format `verus-gpu-protocol` version 1. Expressions
@@ -67,7 +76,8 @@ use the node shapes of faial-subgroup's `faial-protocol` export
 (`documentation/protocol-json.md` there), with these differences: arithmetic is over
 mathematical integers (no `signed` field, no `convert` node; `div` and `mod` are Euclidean),
 and wrapping operations are `{"kind": "call", "name": "wrapping_add" | "wrapping_sub" |
-"wrapping_mul", "bits": N, "args": [..]}`.
+"wrapping_mul", "bits": N, "args": [..]}`. A value loaded from a buffer the kernel never
+stores to is `{"kind": "load", "array": NAME, "index": NEXP}`.
 
 ```json
 { "format": "verus-gpu-protocol", "version": 1,
@@ -98,7 +108,7 @@ is exported for reading and not compared yet.
 | Tier | When | What |
 |---|---|---|
 | fast (`gpu/ci/fast.sh`, about 4 minutes) | every change | unit tests of `gpu_kernel`; self-test of the event evaluator; every kernel-syntax case (verdict and blamed obligation); `conform.py check`: twins up to date, verdict classes and protocol events against the **recorded** reference; `tamper.py`: expansions edited the way a wrong inference would be are rejected by the model; the example under `gpu/examples` verifies |
-| full (`gpu/ci/full.sh`) | nightly, and before a rebase is accepted | fast tier; `conform.py verify-record`: the reference is run again and compared with the record; the 121 hand-encoded kernels; the participation tests; the audit reproductions |
+| full (`gpu/ci/full.sh`) | nightly, and before a rebase is accepted | fast tier; `conform.py verify-record`: the reference is run again and compared with the record; `conform.py benchmark --check`: the result columns of `BENCHMARK.md` are today's; the hand-encoded kernels against the model; the participation tests; the audit reproductions |
 | latest-Verus (`gpu/ci/latest-verus.sh`) | nightly | fetch upstream `main`, rebase a copy of the branch on it in a scratch worktree, build, full tier; the branch itself is not touched |
 
 The fast tier needs no OCaml: what the reference said is in the tree, with the commit that
@@ -114,7 +124,7 @@ Only the maintainer closes a row as intended.
 
 ## Limits of this measurement
 
-- Of the 60 cases, 19 were written after the reference's own examples (`faial/`), the rest
+- Of the 80 cases, 19 were written after the reference's own examples (`faial/`), the rest
   for the port. The reference has 439 example files; most of them exercise its C front end
   (pointers, records, templates, casts), which has no counterpart here. Agreement on these
   cases says the port and the reference agree where someone thought to look.
@@ -122,6 +132,7 @@ Only the maintainer closes a row as intended.
   the kernel's meaning would make the comparison meaningless for that case; the twins are
   short and are kept in the tree to be read.
 - The events are compared on small launches only, and only block phases; warp phases and
-  the schedules are not compared.
+  the schedules are not compared. Where they depend on loaded values, they are compared
+  under one content of memory per launch.
 - Participation is compared as a verdict only (`faial-sync` says "divergent" or not); the
   inferred schedules are not compared with anything of the reference.

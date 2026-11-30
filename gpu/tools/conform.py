@@ -18,6 +18,12 @@ usage:
                                         recorded events on every recorded launch.
                                   Exit status 0 iff every case agrees or its disagreement is listed
                                   in gpu/tests/kernels/DISAGREEMENTS.md.
+    conform.py benchmark [--check]
+                                  bring the two result columns and the count of
+                                  gpu/tests/kernels/BENCHMARK.md up to date: *Port* is what Verus
+                                  says about the row's case today, *Reference* the recorded class.
+                                  The other columns are written by hand. With --check nothing is
+                                  written; exit status 0 iff the file is up to date.
     options: --items FILE         default gpu/tests/kernels/items.txt
 
 Directives in a case file (comments anywhere in FILE.rs):
@@ -404,6 +410,44 @@ def check_cases(case_items):
     return 1 if bad else 0
 
 
+def benchmark(check_only):
+    """The Port and Reference columns of BENCHMARK.md, and its count, from today's results."""
+    path = os.path.join(KERNELS, "BENCHMARK.md")
+    lines = open(path).read().split("\n")
+    with_case = same = rows = 0
+    out = []
+    for line in lines:
+        # a row of the table: | Item | Kernel | Case | Port | Reference | note |
+        cells = line.split("|")
+        row = len(cells) == 8 and cells[1].strip() not in ("Item", "---") and line.startswith("| ")
+        m = re.search(r"`([a-z_0-9]+/[a-z_0-9]+\.rs)`", cells[3]) if row else None
+        rows += 1 if row else 0
+        if m:
+            case = os.path.join(KERNELS, m.group(1))
+            with open(case[:-3] + ".expect.json") as f:
+                ref = json.load(f)["reference"]["class"]
+            cls, _ = port_class(case)
+            with_case += 1
+            same += 1 if agree(ref, cls) else 0
+            cells[4], cells[5] = " %s " % cls, " %s " % ref
+            line = "|".join(cells)
+        elif re.match(r"\d+ of the \d+ items have a case in the kernel syntax", line):
+            line = ("%d of the %d items have a case in the kernel syntax; on %d of them the port and "
+                    "the reference are in the same class." % (with_case, rows, same))
+        out.append(line)
+    text = "\n".join(out)
+    if text == "\n".join(lines):
+        print("BENCHMARK.md is up to date: %d of %d items with a case, %d in the same class" % (with_case, rows, same))
+        return 0
+    if check_only:
+        print("BENCHMARK.md is out of date: run `conform.py benchmark`")
+        return 1
+    with open(path, "w") as f:
+        f.write(text)
+    print("BENCHMARK.md updated: %d of %d items with a case, %d in the same class" % (with_case, rows, same))
+    return 0
+
+
 def main():
     args = sys.argv[1:]
     items_path = os.path.join(KERNELS, "items.txt")
@@ -411,6 +455,8 @@ def main():
         i = args.index("--items")
         items_path = args[i + 1]
         del args[i:i + 2]
+    if args and args[0] == "benchmark":
+        return benchmark("--check" in args[1:])
     if not args or args[0] not in ("record", "verify-record", "check"):
         sys.stderr.write(__doc__)
         return 2

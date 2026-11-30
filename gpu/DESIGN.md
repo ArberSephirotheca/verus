@@ -71,6 +71,33 @@ How the port is kept honest: every kernel-syntax case is also printed as CUDA C,
 original faial-subgroup is run on that twin, and its verdict and its protocol are compared
 with the port's (`rfcs/0004`, `gpu/tools/conform.py`).
 
+## What the model says about values
+
+The model specifies safety, not results: what a kernel computes is not described, and a
+value loaded from memory is in general unknown. One thing is known, because control and
+indices can depend on it: **a location that nobody may write during an interval has one
+value throughout that interval**, so all threads that load it there get the same value.
+"May write" is read off the kernel's write footprints, which every store is checked against,
+and which are race free. `Buf::read` states it for three intervals:
+
+| Interval | Condition on the footprints | The value | The same for |
+|---|---|---|---|
+| a warp phase of one warp | `State::quiescent`: no thread of another warp in the block phase, no lane of this warp in the warp phase, no other block ever (global cells) | `run.stable(buf, i, cp, bp, warp, wp)` | the lanes of the warp |
+| a block phase of one block | `State::block_quiescent`: no thread of the block in the block phase, no other block ever (global cells) | `run.block_stable(buf, i, cp, bp)` | the threads of the block |
+| the launch, for a global cell | `State::grid_quiescent`: no thread of the grid, ever | `run.grid().stable(buf, i)` | every thread of every block |
+
+`run` belongs to one block; two blocks of one launch have the same `run.grid()`
+(`Launch::other_block`). The first row is as old as the model. The other two were added on
+2026-11-29, on the maintainer's decision that the model shall relate the values that threads
+of different warps and blocks load from one cell; they are the same statement for a coarser
+interval, and `gpu/tests/model/values/` holds their tests (what verifies with them, what
+must not, and that they prove nothing false). The kernel syntax uses the third, for buffers
+the kernel never stores to.
+
+Not said: what a cell holds. A kernel cannot yet require a fact about the contents of a
+buffer ("the entries differ", "the row pointers increase"), because nothing connects what
+the host knows about a buffer with what a thread loads from it.
+
 ## Rules that must keep holding
 
 1. **Nothing generated is trusted.** An expansion uses only what a kernel author could have
@@ -108,12 +135,17 @@ See `rfcs/0002` for the syntax and `gpu/tests/kernels/CAPABILITIES.md` for the l
 conformance suite enforces. In short: one-dimensional launches on one or several blocks;
 `u32` buffers and shared arrays; `if`, an early exit at the top of the body, counted `for`
 loops with or without a step, barrier-free `while` loops; `sync_threads`, `sync_warp` and the
-warp collectives under uniform control.
+warp collectives under uniform control; values loaded from buffers the kernel never stores
+to, as indices, loop bounds and guards.
 
 ## Not there yet
 
 - A backend: verified kernels are not yet compiled to PTX by this tree (experiments exist).
-- A launch postcondition: the host learns nothing about what a kernel wrote.
+- A launch postcondition: the host learns nothing about what a kernel wrote. And its
+  mirror image: a kernel cannot require anything of the contents of a buffer (a page table
+  without repeated entries, row pointers that stay inside the values).
+- Values loaded from a buffer the kernel also stores to, or from a shared array (the model
+  can name them per phase, the kernel syntax does not).
 - Typed buffers, floats as data with meaning, two- and three-dimensional launches.
 - Kernel functions calling kernel functions; exits from inside loops; `while` loops around
   barriers; barrier loops nested in barrier loops of symbolic length.
