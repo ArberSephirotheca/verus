@@ -30,6 +30,7 @@ race proof: they are inferred by a port of faial-subgroup and then checked by Ve
 | `tests/kernels/DISAGREEMENTS.md` | where the port and the original faial-subgroup differ |
 | `tests/kernels/BENCHMARK.md` | the paper's benchmark, item by item, in the kernel syntax |
 | `examples/engine_slice.rs` | host code and two kernels, verified in one run |
+| `notes/` | background: fact sheets on Verus's internals, written before the code |
 
 Try it:
 
