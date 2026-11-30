@@ -43,9 +43,9 @@ schedules, phase invariants) and step 2 was left to Verus's default automation.
 The body is walked once, in execution order, with a symbolic state:
 
 - an **environment** mapping each local to a value over the parameters, the launch, the
-  enclosing loop variables and the cells of buffers the kernel never stores to, or to
-  *unknown* (a value loaded from any other buffer, a variable assigned inside a loop,
-  anything the walk does not understand);
+  enclosing loop variables and loaded values that have a name (below), or to *unknown* (any
+  other loaded value, a variable assigned inside a loop, anything the walk does not
+  understand);
 - the **path**: the conditions entered so far;
 - the **counters**: block phase, warp phase and the positions in the block and warp
   schedules, as expressions over the variables of the enclosing barrier loops.
@@ -76,9 +76,35 @@ proves at the load that the model's rule applies (`grid_quiescent`: no thread of
 may write the cell), with a lemma that the kernel's write footprint does not contain the
 buffer, and the launch contract asks for the buffer to be global. The walk runs twice for
 that: once to find out which loaded values the result mentions, once to write the proofs at
-their loads. A value loaded from a buffer the kernel stores to, or from a shared array, is
-unknown (Faial's versions have no counterpart yet; the model could name such values per
-block phase and per warp phase).
+their loads.
+
+The second half, Faial's count of preceding stores, has a counterpart where it is needed
+for participation. A buffer the body also stores to, and a shared array, have no value for
+the whole launch, but the model names the value a cell has while a block is in one block
+phase (`run.block_stable`) and while a warp is in one warp phase (`run.stable`). Where a
+barrier or a collective depends on a value loaded from such a buffer (it occurs in the block
+or warp schedule: a guard, a loop bound), the load gets that name (`Sym::BlockLoad`,
+`Sym::WarpLoad`), and the body proves at the load that no store can fall on the cell in that
+interval (`block_quiescent`, `quiescent`). Which of the two names:
+
+- the block phase, if the block schedule mentions the value (the whole block must agree);
+- otherwise the block phase too, unless the body has a store to that buffer with the same
+  block-phase expression and another warp-phase expression: then a warp barrier is what
+  separates the store from the load, only the warp phase can be free of stores, and the warp
+  is all that has to agree (WarpDRF, Figure 4).
+
+This choice is syntactic and decides only what is to be proved. It needs one more walk, the
+first of three, in which every such load has the name of its block phase and which shows
+what the schedules mention. A value loaded from such a buffer that no barrier and no
+collective depends on stays unknown: naming it would oblige the kernel to prove something at
+the load that it may not be able to prove and did not need (`y[i] = table[y[i]]`). Faial's
+count and the port's phases are different keys for the same thing, so the comparison of the
+two protocols treats such a value as unknown on both sides (RFC 0004).
+
+**The warp size.** The port is for CUDA: a warp is 32 threads, `threadIdx.x / 32` (the last
+warp of a block may have fewer). The reference's `--subgroup-size=N` for other sizes is not
+ported, by the maintainer's decision of 2026-11-29; the suite runs the reference with
+`--subgroup-size=32`.
 
 What is unknown is over-approximated, as in Faial: an unknown index means any cell of the
 buffer; an unknown condition is dropped from the path. An unknown or thread-dependent guard
@@ -119,6 +145,14 @@ is not enough: it does not reason about products. Two things are done:
   solver with non-linear arithmetic on, over the flat facts of the query plus the equalities
   just derived.
 
+The body has the same difficulty in a smaller form. Verus's default mode recognises a
+product `a * b` only as another `a * b`; the footprint prints the factors in the order of the
+inference, and a kernel that computes `block_idx() * block_dim()` has them in the other.
+Whether the solver still saw the two as equal depended on the rest of the kernel (found with
+`loads/staged_flag_barrier.rs`: a store earlier in the body made the access after it fail).
+Before every access and every uniform guard whose protocol value contains a product of two
+unknowns, the body now states that the two orders are equal.
+
 Faial itself leaves products to its solver's default strategy for bounded non-linear integer
 problems, which Verus's single solver context cannot use. On the grid-stride loop the raw
 non-linear query ran out of resources after 47 seconds; with the digit proof the kernel
@@ -129,22 +163,23 @@ A lemma that fails is a potential race. It is reported at the store with both ac
 ## State
 
 Measured on 2026-11-29 by `gpu/tools/conform.py check` against faial-subgroup `3b41f9c1`
-(RFC 0004: its `faial-drf` and its `faial-sync`), on the 81 cases of `gpu/tests/kernels`
+(RFC 0004: its `faial-drf` and its `faial-sync`), on the 87 cases of `gpu/tests/kernels`
 (19 written after the reference's own examples, 32 covering items of the paper's benchmark;
 `BENCHMARK.md`):
 
-- **Protocols.** On every case for which both sides produce a protocol (66 cases, 166
-  concrete launches, 8,458 access events) the port's sites give exactly the events of the
+- **Protocols.** On every case for which both sides produce a protocol (73 cases, 181
+  concrete launches, 8,887 access events) the port's sites give exactly the events of the
   reference's protocol.
-- **Verdicts.** 72 agree. 5 differ and are classified in `DISAGREEMENTS.md`: two about
+- **Verdicts.** 77 agree. 6 differ and are classified in `DISAGREEMENTS.md`: two about
   stores of the same literal (the reference takes them as harmless; the model, like
   Condition 1 as the paper states it, does not: intended, by the maintainer's decision);
   one where the reference accepts the paper's Figure 5 (a reduction in loops whose bounds
-  depend on the lane) and the port rejects it; one where the reference rejects a warp
-  collective under a guard loaded from memory and the port accepts it; one where the
-  reference knows a value loaded from a buffer the kernel also stores to and the port does
-  not. The first three classifications are confirmed, the last two are proposals. 4 are
-  constructs the port rejects by name.
+  depend on the lane) and the port rejects it; two where the reference rejects a warp
+  operation under a guard loaded from memory and the port accepts it (one of them is the
+  paper's Figure 4); one where a warp barrier orders a store before a guard of a block
+  barrier in a block of one warp, which the reference accepts and the port cannot show. The
+  first four classifications are confirmed, the last two are proposals. 4 are constructs the
+  port rejects by name.
 
 The comparison has already paid for itself: on `faial/racy_mutation` the verdicts agreed
 and the events did not; the port had lost a branch condition (a literal assigned in a branch
@@ -167,10 +202,13 @@ Capabilities: `gpu/tests/kernels/CAPABILITIES.md`.
 2. **Loaded values.** Decided on 2026-11-29: the model is to relate the values that threads
    of different warps and blocks load from one cell, and the syntax is to use it. Done for
    buffers the kernel never stores to (above; the model's two new statements are described
-   in `gpu/DESIGN.md`; the maintainer accepted them on 2026-11-29). Still open:
-   - values of buffers the kernel also stores to, and of shared arrays: the model names
-     them per block phase and per warp phase, the inference would have to show that no
-     store falls into the phase of the load (`DISAGREEMENTS.md`, KL6; the paper's Figure 4);
+   in `gpu/DESIGN.md`; the maintainer accepted them on 2026-11-29), and, where a barrier or
+   a collective depends on the value, for buffers the kernel also stores to and for shared
+   arrays (above; no change of the model). Still open:
+   - such a value where nothing but an index or a condition around accesses depends on it:
+     it is unknown, where Faial has its count of preceding stores;
+   - a block of one warp in which a warp barrier orders a store before a guard of a block
+     barrier (`DISAGREEMENTS.md`, KL13);
    - facts about the contents of memory in a launch contract ("the entries of the page
      table differ", "the row pointers increase"): nothing connects what the host knows
      about a buffer with what a thread loads from it. This is the other half of launch

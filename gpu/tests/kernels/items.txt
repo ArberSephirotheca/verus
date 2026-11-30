@@ -57,7 +57,8 @@ KW13     rejected warp/racy_syncwarp_tree.rs
 KW14     verifies warp/per_warp_broadcast.rs
 KW15     rejected warp/reduce_result_index.rs
 KW16     rejected warp/aligned_guard.rs
-KW17     rejected warp/fig4_memory_guard.rs
+KW17     verifies warp/fig4_memory_guard.rs
+KW18     rejected warp/racy_fig4_two_warps.rs
 # ---- faial: kernels after faial-subgroup's own examples (examples/drf), same names
 KF1      verifies faial/one_write_per_thread.rs
 KF2      rejected faial/loop1.rs
@@ -84,9 +85,14 @@ KL2      rejected loads/page_per_block.rs
 KL3      verifies loads/mode_guards_shuffle.rs
 KL4      verifies loads/loaded_trip_count.rs
 KL5      rejected loads/per_thread_flag_barrier.rs
-KL6      rejected loads/stored_flag_barrier.rs
+KL6      verifies loads/stored_flag_barrier.rs
 KL7      verifies loads/csr_row_sum.rs
 KL8      verifies loads/loaded_stride.rs
+KL9      verifies loads/staged_flag_barrier.rs
+KL10     rejected loads/flag_stored_same_phase.rs
+KL11     verifies loads/stored_trip_count.rs
+KL12     verifies loads/flag_per_block_store.rs
+KL13     rejected loads/warp_ordered_block_guard.rs
 # ---- unsupported: rejected by name (DESIGN rule 2)
 KU1      rejected unsupported/while_barrier.rs
 KU2      rejected unsupported/early_return.rs

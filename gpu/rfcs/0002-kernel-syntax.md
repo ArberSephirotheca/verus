@@ -30,7 +30,7 @@ that is only correct on one block says `grid_dim() == 1`. There is no `ensures` 
 | Construct | Meaning |
 |---|---|
 | `thread_idx()`, `block_idx()`, `block_dim()`, `grid_dim()` | `threadIdx.x`, `blockIdx.x`, `blockDim.x`, `gridDim.x` |
-| `b[i]` | load from buffer `b`. If `b` is a parameter that the kernel never stores to, the value is one the expansion can reason with: every thread that loads the cell gets the same (see *Loaded values*) |
+| `b[i]` | load from buffer `b`. The value is one the expansion can reason with if `b` is a parameter that the kernel never stores to, and wherever a barrier or a collective depends on it (see *Loaded values*) |
 | `b[i] = e;` | store |
 | `let s = shared_buf(N);` | `__shared__` array of `N` cells, one instance per block (top of the body only) |
 | `sync_threads();` | `__syncthreads()` |
@@ -69,9 +69,39 @@ Nobody writes such a cell during the launch, so all threads that load it get one
 is the model's rule for a location nobody may write (`Buf::read`, `grid_quiescent`), and the
 expansion proves at each such load that the rule applies. What is known is that two loads of
 one cell agree, not what the cell holds: `out[table[block_idx()] * 16 + thread_idx()]` is
-race free only if the entries of `table` differ, and a kernel cannot require that yet. A
-value loaded from a buffer the kernel stores to somewhere, or from a shared array, is not
-known.
+race free only if the entries of `table` differ, and a kernel cannot require that yet.
+
+A buffer the kernel also stores to, and a shared array, have no value for the whole launch.
+Where a barrier or a collective depends on a value loaded from one (the guard of a branch or
+the bound of a loop around it), the expansion uses the value the cell has in the interval in
+which the group loads it:
+
+```rust
+if thread_idx() == 0 { s[0] = cfg[block_idx()]; }   // s: a shared array
+sync_threads();
+if s[0] > 0 { sync_threads(); }          // the value of s[0] in this block phase
+
+let r = g[0];                            // the value of g[0] in this warp phase
+if r == 0 { sync_warp(); if thread_idx() == 0 { g[0] = 1; } }   // WarpDRF, Figure 4
+```
+
+- **The block phase** (the model's `run.block_stable`): every thread of the block gets the
+  same value, and the expansion proves at the load that no thread can store to the cell
+  while the block is between the same two barriers (`block_quiescent`; for a global buffer
+  also: no other block stores to it at all).
+- **The warp phase** (`run.stable`): every lane of the warp gets the same value. It is used
+  when only warp operations depend on the value and the kernel stores to that buffer in the
+  same block phase on the other side of a warp barrier (the second example). The proof at the
+  load is then that no lane of the warp stores to the cell in the same warp phase, and no
+  thread of another warp in the same block phase (`quiescent`).
+
+The choice between the two is made from the syntax and decides only what has to be proved;
+Verus and the model check the proof, and a kernel whose store can fall on the cell is
+rejected at the load. Everywhere else a value loaded from such a buffer is not known, as
+before: an index that depends on it is any cell, and a condition on it does not narrow the
+footprint. One kernel is known to be rejected although its threads agree: a block of one warp
+in which a warp barrier, not a block barrier, orders the store before a guard of
+`sync_threads` (`loads/warp_ordered_block_guard.rs`, listed in `DISAGREEMENTS.md`).
 
 **Host.** Every kernel gets `NAME::launch(dev, grid_dim, block_dim, ARGS..)`. Its
 precondition is the kernel's `requires` for every block of that launch, plus: the launch
@@ -117,6 +147,10 @@ Generated code carries the source position of the construct it was generated for
   in the same phase" (or "between blocks: ... and no barrier orders two blocks");
 - a guard that is not uniform is reported at the condition, a rejected construct at the
   construct, with the capability's name;
+- a guard that depends on a loaded value which a store can change is reported at the load:
+  "a barrier or a warp collective depends on the value loaded from `flag` here, so every
+  thread of the block must get the same value; that needs that no thread can store to this
+  cell while the block is between the same two barriers, which could not be shown";
 - a host call that does not meet the launch contract is reported at the call, with the
   clause: "launch of `fill`: the kernel requires `block_dim() <= y.len()`, and this launch
   does not establish it for every block", "`x` and `y` must be distinct buffers", "the

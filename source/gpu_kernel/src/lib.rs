@@ -463,7 +463,9 @@ mod tests {
     }
 
     #[test]
-    fn a_value_loaded_from_a_buffer_the_kernel_stores_to_is_not_known() {
+    fn a_value_loaded_from_a_buffer_the_kernel_stores_to() {
+        // where no barrier and no collective depends on it, it is not a known value, and the
+        // kernel has nothing to prove at the load
         let a = analysed(
             "kernel fn k(a: &Buf, out: &Buf) {
                 out[a[thread_idx()]] = 1;
@@ -473,23 +475,106 @@ mod tests {
         let p = &a.inferred.protocol;
         assert!(p.sites.iter().any(|s| s.buf == "out" && s.index.is_none()));
         assert!(p.quiet.is_empty());
-        // and so it cannot guard a barrier
-        let r = rejection(
+        let body = quote::ToTokens::to_token_stream(&a.inferred.body).to_string();
+        assert!(!body.contains("quiescent"), "{}", body);
+
+        // a barrier depends on it: it is the value of the cell in that block phase, and the
+        // body proves at the load that no store falls on the cell in that phase
+        let a = analysed(
             "kernel fn k(flag: &Buf) {
                 if flag[0] > 0 { sync_threads(); }
-                flag[thread_idx()] = 1;
+                sync_threads();
+                if thread_idx() == 0 { flag[1] = 7; }
             }",
         );
-        assert!(r.contains("not known to the kernel inference"), "{}", r);
-        // nor can the cell of a shared array, of which every block has its own
-        let r = rejection(
+        let p = &a.inferred.protocol;
+        let store = p.sites.iter().find(|s| s.mode == infer::Mode::Write).unwrap();
+        assert_eq!(
+            text(&a, &store.bp),
+            "((if ((l.run.block_stable(flag.id(), 0int, 0nat, (0int) as nat) as int) > 0int) { 1int } else { 0int }) + 1int)"
+        );
+        assert!(p.quiet.is_empty());
+        let body = quote::ToTokens::to_token_stream(&a.inferred.body).to_string();
+        assert!(body.contains("block_quiescent") && !body.contains("grid_quiescent"), "{}", body);
+
+        // the same for a cell of a shared array, of which every block has its own
+        let a = analysed(
             "kernel fn k(y: &Buf) {
                 let s = shared_buf(4);
+                if thread_idx() == 0 { s[0] = 1; }
+                sync_threads();
                 if s[0] > 0 { sync_threads(); }
                 y[thread_idx()] = 1;
             }",
         );
-        assert!(r.contains("not known to the kernel inference"), "{}", r);
+        let body = quote::ToTokens::to_token_stream(&a.inferred.body).to_string();
+        assert!(body.contains("block_quiescent"), "{}", body);
+
+        // WarpDRF, Figure 4: the store comes after a warp barrier, in the same block phase.
+        // Only the warp phase of the load is free of stores, and the warp is all that has
+        // to agree on the guard of a warp barrier.
+        let a = analysed(
+            "kernel fn k(g: &Buf) {
+                let r = g[0];
+                if r == 0 {
+                    sync_warp();
+                    if thread_idx() == 0 { g[0] = thread_idx() + 1; }
+                }
+            }",
+        );
+        let p = &a.inferred.protocol;
+        let store = p.sites.iter().find(|s| s.mode == infer::Mode::Write).unwrap();
+        assert_eq!(
+            text(&a, &store.guards[0]),
+            "((l.run.stable(g.id(), 0int, 0nat, (0int) as nat, (((tid as int) / 32int)) as nat, (0int) as nat) as int) == 0int)"
+        );
+        let body = quote::ToTokens::to_token_stream(&a.inferred.body).to_string();
+        assert!(body.contains(". quiescent") && !body.contains("block_quiescent"), "{}", body);
+
+        // a value of the warp phase is the warp's: a barrier of the block cannot depend on it
+        // (here the block schedule asks for the value of the block phase, and Verus, not the
+        // inference, finds that the warp stores to the cell in that phase)
+        let a = analysed(
+            "kernel fn k(g: &Buf) {
+                let r = g[0];
+                sync_warp();
+                if thread_idx() == 0 { g[0] = 1; }
+                if r == 0 { sync_threads(); }
+            }",
+        );
+        let body = quote::ToTokens::to_token_stream(&a.inferred.body).to_string();
+        assert!(body.contains("block_quiescent"), "{}", body);
+    }
+
+    #[test]
+    fn a_product_is_shown_in_both_orders() {
+        // the footprint has the factors in the order of the inference, the kernel in its own;
+        // Verus's default mode sees a product only as the same product
+        let a = analysed(
+            "kernel fn k(y: &Buf) {
+                y[block_idx() * block_dim() + thread_idx()] = 1;
+            }",
+        );
+        let store = &a.inferred.protocol.sites[0];
+        assert_eq!(
+            text(&a, store.index.as_ref().unwrap()),
+            "((tid as int) + ((l.bdim as int) * (l.bidx as int)))"
+        );
+        let body: String = quote::ToTokens::to_token_stream(&a.inferred.body)
+            .to_string()
+            .split_whitespace()
+            .collect();
+        assert!(
+            body.contains(
+                "assert((th__@.launch.bdimasint)*(th__@.launch.bidxasint)==(th__@.launch.bidxasint)*(th__@.launch.bdimasint))by(nonlinear_arith);"
+            ),
+            "{}",
+            body
+        );
+        // nothing is added where there is no such product
+        let a = analysed("kernel fn k(y: &Buf) { y[2 * thread_idx() + 1] = 1; }");
+        let body = quote::ToTokens::to_token_stream(&a.inferred.body).to_string();
+        assert!(!body.contains("nonlinear_arith"), "{}", body);
     }
 
     #[test]

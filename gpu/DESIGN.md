@@ -92,7 +92,9 @@ and which are race free. `Buf::read` states it for three intervals:
 of different warps and blocks load from one cell, and accepted by the maintainer the same
 day; they are the same statement for a coarser interval, and `gpu/tests/model/values/` holds
 their tests (what verifies with them, what must not, and that they prove nothing false). The
-kernel syntax uses the third, for buffers the kernel never stores to.
+kernel syntax uses all three: the third for buffers the kernel never stores to, and the
+first two where a barrier or a collective depends on a value loaded from a buffer the kernel
+also stores to or from a shared array (`rfcs/0002`, *Loaded values*).
 
 Not said: what a cell holds. A kernel cannot yet require a fact about the contents of a
 buffer ("the entries differ", "the row pointers increase"), because nothing connects what
@@ -136,7 +138,8 @@ conformance suite enforces. In short: one-dimensional launches on one or several
 `u32` buffers and shared arrays; `if`, an early exit at the top of the body, counted `for`
 loops with or without a step, barrier-free `while` loops; `sync_threads`, `sync_warp` and the
 warp collectives under uniform control; values loaded from buffers the kernel never stores
-to, as indices, loop bounds and guards.
+to, as indices, loop bounds and guards; values loaded from other buffers and from shared
+arrays as guards and bounds of barriers and collectives.
 
 ## Not there yet
 
@@ -144,8 +147,9 @@ to, as indices, loop bounds and guards.
 - A launch postcondition: the host learns nothing about what a kernel wrote. And its
   mirror image: a kernel cannot require anything of the contents of a buffer (a page table
   without repeated entries, row pointers that stay inside the values).
-- Values loaded from a buffer the kernel also stores to, or from a shared array (the model
-  can name them per phase, the kernel syntax does not).
+- Values loaded from a buffer the kernel also stores to, or from a shared array, as
+  indices and as conditions around accesses (the model can name them per phase; the kernel
+  syntax does so only where a barrier or a collective depends on them).
 - Typed buffers, floats as data with meaning, two- and three-dimensional launches.
 - Kernel functions calling kernel functions; exits from inside loops; `while` loops around
   barriers; barrier loops nested in barrier loops of symbolic length.
