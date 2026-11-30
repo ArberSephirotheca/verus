@@ -129,14 +129,14 @@ A lemma that fails is a potential race. It is reported at the store with both ac
 ## State
 
 Measured on 2026-11-29 by `gpu/tools/conform.py check` against faial-subgroup `3b41f9c1`
-(RFC 0004: its `faial-drf` and its `faial-sync`), on the 80 cases of `gpu/tests/kernels`
+(RFC 0004: its `faial-drf` and its `faial-sync`), on the 81 cases of `gpu/tests/kernels`
 (19 written after the reference's own examples, 32 covering items of the paper's benchmark;
 `BENCHMARK.md`):
 
-- **Protocols.** On every case for which both sides produce a protocol (65 cases, 163
-  concrete launches, 8,413 access events) the port's sites give exactly the events of the
+- **Protocols.** On every case for which both sides produce a protocol (66 cases, 166
+  concrete launches, 8,458 access events) the port's sites give exactly the events of the
   reference's protocol.
-- **Verdicts.** 71 agree. 5 differ and are classified in `DISAGREEMENTS.md`: two about
+- **Verdicts.** 72 agree. 5 differ and are classified in `DISAGREEMENTS.md`: two about
   stores of the same literal (the reference takes them as harmless; the model, like
   Condition 1 as the paper states it, does not: intended, by the maintainer's decision);
   one where the reference accepts the paper's Figure 5 (a reduction in loops whose bounds
@@ -167,7 +167,7 @@ Capabilities: `gpu/tests/kernels/CAPABILITIES.md`.
 2. **Loaded values.** Decided on 2026-11-29: the model is to relate the values that threads
    of different warps and blocks load from one cell, and the syntax is to use it. Done for
    buffers the kernel never stores to (above; the model's two new statements are described
-   in `gpu/DESIGN.md` and are for the maintainer's review). Still open:
+   in `gpu/DESIGN.md`; the maintainer accepted them on 2026-11-29). Still open:
    - values of buffers the kernel also stores to, and of shared arrays: the model names
      them per block phase and per warp phase, the inference would have to show that no
      store falls into the phase of the load (`DISAGREEMENTS.md`, KL6; the paper's Figure 4);

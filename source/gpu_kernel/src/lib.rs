@@ -415,11 +415,37 @@ mod tests {
             text(&a, &store.guards[0]),
             "((l.run.grid().stable(a.id(), ((tid as int) / 32int)) as int) < 1000int)"
         );
-        // the body proves at the load that the value is that one, and the launch asks for a
-        // global buffer
+        // the body proves at the load that the value is that one
         assert!(p.quiet.contains("a") && !p.quiet.contains("out"));
         let body = quote::ToTokens::to_token_stream(&a.inferred.body).to_string();
         assert!(body.contains("quiet__a") && body.contains("grid_quiescent"), "{}", body);
+    }
+
+    #[test]
+    fn every_buffer_argument_is_a_global_buffer() {
+        // whether or not the kernel uses a value it loads from it; not the kernel's own
+        // shared arrays, which the launch allocates
+        let tokens = preprocess(
+            "kernel fn k(x: &Buf, y: &Buf) {
+                let s = shared_buf(64);
+                s[thread_idx()] = x[thread_idx()];
+                sync_threads();
+                y[thread_idx()] = s[thread_idx()];
+            }"
+            .parse()
+            .expect("the source lexes"),
+        );
+        let items = verus_syn::parse2::<Items>(tokens).expect("the source parses").0;
+        let (out, errors) = expand_stream(items);
+        assert!(errors.is_empty(), "rejected");
+        let text: String = out.to_string().split_whitespace().collect();
+        for b in ["x", "y"] {
+            // a clause of the launch, and a fact of the kernel's precondition
+            assert!(text.contains(&format!("!{}.shared(),", b)), "the launch of {}: {}", b, text);
+            assert!(text.contains(&format!("&&!self.{}.shared()", b)), "pre of {}: {}", b, text);
+        }
+        assert!(text.contains("self.s.shared()") && !text.contains("!self.s.shared()"), "{}", text);
+        assert!(text.contains("mustbeaglobalbuffer"), "{}", text);
     }
 
     #[test]

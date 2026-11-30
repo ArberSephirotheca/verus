@@ -1,10 +1,9 @@
 # RFC 0002: kernel syntax
 
-Status: draft, written and implemented while the maintainer was away. The choice between
-"expansion in the `verus!` macro" and "a new function mode inside the compiler" is open: on
-2026-11-29 the maintainer asked for a recommendation, which is in *Macro or compiler mode*
-below (stay with the expansion; what would change that). Everything under *Surface* is open
-to change.
+Status: implemented. Decided by the maintainer on 2026-11-29: the kernel syntax stays an
+expansion in the `verus!` macro (*Macro or compiler mode* below, with what would reopen the
+question), and every buffer parameter is a global buffer. Everything else under *Surface* is
+open to change.
 
 ## Surface
 
@@ -17,8 +16,10 @@ kernel fn NAME(PARAMS)
 ```
 
 **Parameters.** Scalars (`u32`, `u64`, `usize`, `bool`, ...) are passed by value. A device
-buffer is `&Buf` (cells are `u32`). Distinct buffer parameters must be distinct buffers; this
-is part of the launch contract and is checked at the launch, not assumed.
+buffer is `&Buf` (cells are `u32`). A buffer parameter is a global buffer (`Device::alloc`),
+as a pointer argument of a CUDA kernel is, and distinct buffer parameters are distinct
+buffers; both are part of the launch contract and are checked at the launch, not assumed.
+The kernel's shared arrays are its own (`shared_buf`, below).
 
 **The launch contract.** `requires` is a Verus specification over the parameters and the
 launch: `block_dim()`, `grid_dim()`, `block_idx()`. It must hold for every block. A kernel
@@ -74,9 +75,11 @@ known.
 
 **Host.** Every kernel gets `NAME::launch(dev, grid_dim, block_dim, ARGS..)`. Its
 precondition is the kernel's `requires` for every block of that launch, plus: the launch
-shape is legal, the buffers belong to `dev`, the buffer arguments are distinct, and a buffer
-of which the kernel uses a loaded value is a global buffer (`dev.alloc`), not a shared
-array. Shared arrays are allocated by the launch.
+shape is legal, and every buffer argument belongs to `dev`, is a global buffer (`dev.alloc`)
+and differs from the others. Shared arrays are allocated by the launch. A host function that
+passes on a buffer it was given therefore carries two facts per buffer in its own
+`requires`: `dev.allocated().contains(x.id())` and `!x.shared()`
+(`gpu/examples/engine_slice.rs`).
 
 **What a kernel file needs.** `use crate::gpu::*; use vstd::prelude::*;` (the expansion
 names the model's items without a path), and to be checked under the kernel profile
@@ -117,8 +120,8 @@ Generated code carries the source position of the construct it was generated for
 - a host call that does not meet the launch contract is reported at the call, with the
   clause: "launch of `fill`: the kernel requires `block_dim() <= y.len()`, and this launch
   does not establish it for every block", "`x` and `y` must be distinct buffers", "the
-  buffer `y` does not belong to this device", "the kernel uses values it loads from `flag`,
-  so `flag` must be a global buffer, not a shared array".
+  buffer `y` does not belong to this device", "`flag` must be a global buffer
+  (`Device::alloc`), not a shared array".
 
 ## Macro or compiler mode
 
@@ -140,16 +143,17 @@ The two ways to give Verus a kernel syntax:
 | Diagnostics | at the source position of the construct, with the wording of the expansion (done) | the compiler's own machinery |
 | A backend (PTX) | needs the compiler either way; the body the expansion writes is ordinary Rust that calls the model's operations | the same |
 
-Recommendation: **stay with the expansion.** The property this project stands on is rule 1
-of the design, "nothing generated is trusted", and the expansion has it by construction;
-the conformance suite and the tampering check are built on being able to read and edit what
-was generated. The second rule that decides is "stay on the latest Verus": the expansion
-costs nothing at a rebase. What the expansion cannot see has not been a limit yet: what was
-needed so far (integer types, literals, loop shapes, loaded values) is syntax, and Verus
-checks the generated code with full type information afterwards, so a wrong guess of the
-expansion is a verification error, never a wrong verdict.
+Decided on 2026-11-29, as recommended here: **stay with the expansion.** The property this
+project stands on is rule 1 of the design, "nothing generated is trusted", and the expansion
+has it by construction; the conformance suite and the tampering check are built on being
+able to read and edit what was generated. The second rule that decides is "stay on the
+latest Verus": the expansion costs nothing at a rebase. What the expansion cannot see has
+not been a limit yet: what was needed so far (integer types, literals, loop shapes, loaded
+values) is syntax, and Verus checks the generated code with full type information
+afterwards, so a wrong guess of the expansion is a verification error, never a wrong
+verdict.
 
-What would change the recommendation:
+What would reopen the question:
 
 1. kernels that call helper functions defined in other crates, or generic kernel code,
    become a requirement (summaries need resolved calls);
@@ -163,11 +167,10 @@ the expansion.
 
 ## Open
 
-- Should every buffer parameter be required to be a global buffer, not only those of which
-  a loaded value is used? In CUDA a kernel's pointer arguments are global memory and shared
-  arrays are declared inside the kernel, so the rule would cost nothing in meaning, and it
-  would make the launch contract the same for every kernel. It would add one fact
-  (`!x.shared()`) to host functions that pass buffers on.
+- The fact `!x.shared()` that host functions carry for every buffer they pass on exists
+  because the model has one type for global buffers and shared arrays. In the kernel syntax
+  a host never holds a shared array (the launch allocates them), so a type of its own for
+  them in the model would make the fact disappear. That is a change to the trusted model.
 - Facts about the contents of memory in a kernel's `requires` ("the entries of `table`
   differ", "the row pointers are increasing and stay below `nnz`"), and with them `ensures`.
   The model cannot connect a buffer's contents on the host with what a thread loads yet.

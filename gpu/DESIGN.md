@@ -89,10 +89,10 @@ and which are race free. `Buf::read` states it for three intervals:
 `run` belongs to one block; two blocks of one launch have the same `run.grid()`
 (`Launch::other_block`). The first row is as old as the model. The other two were added on
 2026-11-29, on the maintainer's decision that the model shall relate the values that threads
-of different warps and blocks load from one cell; they are the same statement for a coarser
-interval, and `gpu/tests/model/values/` holds their tests (what verifies with them, what
-must not, and that they prove nothing false). The kernel syntax uses the third, for buffers
-the kernel never stores to.
+of different warps and blocks load from one cell, and accepted by the maintainer the same
+day; they are the same statement for a coarser interval, and `gpu/tests/model/values/` holds
+their tests (what verifies with them, what must not, and that they prove nothing false). The
+kernel syntax uses the third, for buffers the kernel never stores to.
 
 Not said: what a cell holds. A kernel cannot yet require a fact about the contents of a
 buffer ("the entries differ", "the row pointers increase"), because nothing connects what

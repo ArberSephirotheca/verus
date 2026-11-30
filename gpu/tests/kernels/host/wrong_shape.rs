@@ -16,6 +16,7 @@ kernel fn per_block(x: &Buf)
 pub fn host(dev: &mut Device, x: &Buf, n: u32)
     requires
         old(dev).allocated().contains(x.id()),
+        !x.shared(),
         n == x.len(),
         0 < n <= 0xffff_ff00,
 {
