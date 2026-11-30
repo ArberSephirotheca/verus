@@ -100,6 +100,7 @@ tracked.
 | `gpu/tools/` | `harness.py`, `check.py` (Verus on one case), `oracle.py` (the reference on a twin), `events.py` (protocols executed on a launch), `conform.py` (the comparison), `tamper.py` (wrong expansions must be rejected) |
 | `gpu/examples/` | host code and kernels together |
 | `gpu/ci/` | the tiers |
+| `gpu/proto/` | prototypes of proposals to the model, each a copy of `gpu/lib/gpu.rs` with the proposal and kernels that check it (`values/`: RFC 0005). Not part of the model, not run by the tiers |
 | `gpu/notes/` | working notes of the feasibility study (2026-11-28): the two papers, faial-subgroup, Verus's internals, other verifiers, the compiler-side plan. Background, not maintained; see its `README.md` |
 
 ## Hand-over

@@ -1,0 +1,20 @@
+# The proposal of gpu/rfcs/0005-values.md on hand-written kernels. Same format and checker as
+# ../../tests/model/items.txt, with gpu_values.rs as the trusted module (./run.sh):
+#   ID  verifies|rejected  FILE
+# ---- what the proposal lets a kernel and its host prove
+P1       verifies p1_staged.rs
+P2       verifies p2_reduction.rs
+P3       verifies p3_index_from_contents.rs
+# ---- what it must not let them prove
+N1       rejected n1_promise_broken.rs
+N2       rejected n2_declared_not_stored.rs
+N3       rejected n3_own_store_then_load.rs
+N4       rejected n4_phase_not_left.rs
+N5       rejected n5_two_lanes_one_cell.rs
+N6       rejected n6_fabricated_launch.rs
+N7       rejected n7_no_contradiction.rs
+N8       rejected n8_host_wrong_value.rs
+N9       rejected n9_exit_phase.rs
+N10      rejected n10_load_after_other_lane.rs
+N11      rejected n11_contents_not_established.rs
+N12      rejected n12_reduction_wrong_total.rs
