@@ -942,7 +942,7 @@ Scalar fields of the kernel object (verbatim):
 }
 ```
 
-- The file was committed on 2026-06-29 (`fcdd6ca3`); the executable path in it is a build directory outside this checkout.
+- The file was committed on 2026-06-29 (`fcdd6ca3`), earlier than the state of the tool that the rest of this note describes (section 1 lists the later commits). It contains obligations for matrix stores (#4 and #15 below); the checker described in section 3.3 builds obligations for ordinary accesses only. The executable path in the file is a build directory outside this checkout.
 
 ### 6.2 What it shows
 
@@ -977,7 +977,7 @@ Shape of every goal (flattened conjunction):
 3. distinct threads: `threadIdx.x$T1 != threadIdx.x$T2 || threadIdx.y$T1 != threadIdx.y$T2 || threadIdx.z$T1 != threadIdx.z$T2`;
 4. for each task, the access's path condition and numeric aliases; thread-local names carry `$T1`/`$T2`, names shared by both tasks carry no suffix (`NCOLS`, `WG_SIZE`, `NWARPS`, `WARP_SIZE`, `D`, `D_PADDED`, `KQS_PADDED`, `FATTN_KQ_STRIDE`, `FRAG_M`, `KQ_STRIDE_TC`, `i0`, `k_VKQ_0`, `ic0`, `sequence`, `blockIdx.*`, `params.seq_len_kv`, `params.seq_len_q`);
 5. same index and non-negative index;
-6. only when the two accesses have different `S[...]` keys: not same subgroup.
+6. in the obligations marked "yes" in the table above: not same subgroup.
 
 Flattened conjuncts (task 1 side and shared facts; the task 2 side is the same with `$T2`) for representative obligations:
 
