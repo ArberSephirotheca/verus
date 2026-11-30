@@ -1,9 +1,10 @@
 # RFC 0002: kernel syntax
 
 Status: draft, written and implemented while the maintainer was away. The choice between
-"expansion in the `verus!` macro" and "a new function mode inside the compiler" was put to
-the maintainer and not answered; this RFC goes ahead with the first and says what would have
-to change for the second. Everything under *Surface* is open to change.
+"expansion in the `verus!` macro" and "a new function mode inside the compiler" is open: on
+2026-11-29 the maintainer asked for a recommendation, which is in *Macro or compiler mode*
+below (stay with the expansion; what would change that). Everything under *Surface* is open
+to change.
 
 ## Surface
 
@@ -28,7 +29,7 @@ that is only correct on one block says `grid_dim() == 1`. There is no `ensures` 
 | Construct | Meaning |
 |---|---|
 | `thread_idx()`, `block_idx()`, `block_dim()`, `grid_dim()` | `threadIdx.x`, `blockIdx.x`, `blockDim.x`, `gridDim.x` |
-| `b[i]` | load from buffer `b` |
+| `b[i]` | load from buffer `b`. If `b` is a parameter that the kernel never stores to, the value is one the expansion can reason with: every thread that loads the cell gets the same (see *Loaded values*) |
 | `b[i] = e;` | store |
 | `let s = shared_buf(N);` | `__shared__` array of `N` cells, one instance per block (top of the body only) |
 | `sync_threads();` | `__syncthreads()` |
@@ -51,10 +52,31 @@ uniform at that level: the same in every thread of the block (for `sync_threads`
 lane of the warp (for the warp operations). Nothing is annotated: the expansion works out the
 level, declares the guard to the model, and the model and the participation pass check it.
 
+**Loaded values.** A value loaded from a buffer parameter that the kernel never stores to
+may decide where the kernel stores, how often a loop runs, and whether a barrier is
+executed:
+
+```rust
+let base = hdr[0];                       // the same in every thread of the launch
+out[base + block_idx() * block_dim() + thread_idx()] = 1;
+if flag[0] > 0 { sync_threads(); }       // all threads of the block, or none
+for i in 0..len[0] { ..; sync_threads(); }
+if mode[thread_idx() / 32] == 1 { v = shfl_xor(v, 1); }   // the same in every lane of a warp
+```
+
+Nobody writes such a cell during the launch, so all threads that load it get one value; that
+is the model's rule for a location nobody may write (`Buf::read`, `grid_quiescent`), and the
+expansion proves at each such load that the rule applies. What is known is that two loads of
+one cell agree, not what the cell holds: `out[table[block_idx()] * 16 + thread_idx()]` is
+race free only if the entries of `table` differ, and a kernel cannot require that yet. A
+value loaded from a buffer the kernel stores to somewhere, or from a shared array, is not
+known.
+
 **Host.** Every kernel gets `NAME::launch(dev, grid_dim, block_dim, ARGS..)`. Its
 precondition is the kernel's `requires` for every block of that launch, plus: the launch
-shape is legal, the buffers belong to `dev`, the buffer arguments are distinct. Shared arrays
-are allocated by the launch.
+shape is legal, the buffers belong to `dev`, the buffer arguments are distinct, and a buffer
+of which the kernel uses a loaded value is a global buffer (`dev.alloc`), not a shared
+array. Shared arrays are allocated by the launch.
 
 **What a kernel file needs.** `use crate::gpu::*; use vstd::prelude::*;` (the expansion
 names the model's items without a path), and to be checked under the kernel profile
@@ -95,30 +117,60 @@ Generated code carries the source position of the construct it was generated for
 - a host call that does not meet the launch contract is reported at the call, with the
   clause: "launch of `fill`: the kernel requires `block_dim() <= y.len()`, and this launch
   does not establish it for every block", "`x` and `y` must be distinct buffers", "the
-  buffer `y` does not belong to this device".
+  buffer `y` does not belong to this device", "the kernel uses values it loads from `flag`,
+  so `flag` must be a global buffer, not a shared array".
 
-## Why an expansion in `verus!`
+## Macro or compiler mode
 
-- The result is ordinary Verus code, checked by the unmodified pipeline plus the
-  participation pass. A mistake in the expansion cannot make a racy kernel pass.
-- The change to upstream files is one call in `builtin_macros`. `kernel` is recognised on the
-  token stream (`kernel fn NAME` becomes a function with a marked name, which the expansion
-  picks up after parsing), so the parser fork (`dependencies/syn`) is not touched. Rebasing
-  on a new Verus stays cheap.
-- The expansion can be printed and read.
+The two ways to give Verus a kernel syntax:
 
-What it costs: the expansion sees syntax, not types. It knows the type of a parameter from
-its declaration and nothing about user-defined functions, so a call to one is a value it
-knows nothing about, and a kernel cannot call another kernel function yet.
+- **Expansion in `verus!`** (what exists). `kernel fn` is rewritten, before the compiler
+  sees it, into ordinary Verus items against the model.
+- **A compiler mode.** `kernel fn` reaches the compiler as a function with a mode of its
+  own; the inference runs after type checking, on resolved code, and the compiler generates
+  the obligations.
 
-**The alternative** is a `kernel` function mode handled after type checking, in the
-compiler: inference on typed, resolved code, obligations generated directly. It would lift
-the limits above and cost a much larger change to upstream files, to be redone at every
-rebase, and it would put the inference into the trusted compiler unless it also emitted
-checkable items.
+| | Expansion in `verus!` | Compiler mode |
+|---|---|---|
+| Is the inference trusted? | No. Its output is Verus source that Verus checks against the model, and it can be printed (`gpu-kernel expand`) and tampered with as a test (`tamper.py`) | Yes, unless the mode also writes its result out as items for Verus to check, which is the expansion again, built from another representation |
+| Change to upstream files | one call in `builtin_macros`; the parser fork is untouched | new syntax in the parser fork, a mode through `rust_verify` and `vir`, new verification conditions: files that upstream changes every week |
+| Rebase on a new Verus | nothing to do (one rebase so far, without a conflict) | the cost of the participation pass (11 upstream files), several times over |
+| Types and names | sees syntax only: the type of a parameter from its declaration, of a literal by unification; a name is whatever it is spelled | resolved names and types: user types, constants, generic code |
+| Calls to other functions | not understood yet. Kernel functions of the same `verus!` block can be inlined or summarised by the expansion; functions from elsewhere stay unknown values | summaries across modules and crates |
+| Diagnostics | at the source position of the construct, with the wording of the expansion (done) | the compiler's own machinery |
+| A backend (PTX) | needs the compiler either way; the body the expansion writes is ordinary Rust that calls the model's operations | the same |
+
+Recommendation: **stay with the expansion.** The property this project stands on is rule 1
+of the design, "nothing generated is trusted", and the expansion has it by construction;
+the conformance suite and the tampering check are built on being able to read and edit what
+was generated. The second rule that decides is "stay on the latest Verus": the expansion
+costs nothing at a rebase. What the expansion cannot see has not been a limit yet: what was
+needed so far (integer types, literals, loop shapes, loaded values) is syntax, and Verus
+checks the generated code with full type information afterwards, so a wrong guess of the
+expansion is a verification error, never a wrong verdict.
+
+What would change the recommendation:
+
+1. kernels that call helper functions defined in other crates, or generic kernel code,
+   become a requirement (summaries need resolved calls);
+2. buffers of user-defined element types whose layout the expansion has to know;
+3. a backend that needs kernel bodies in a compiler representation anyway.
+
+Even then the mode should produce checkable items (the first row of the table). The division
+that already exists stays: what only a whole-program view can see is a *check* in the
+compiler (the participation pass); what can be derived and then checked is *generated* by
+the expansion.
 
 ## Open
 
+- Should every buffer parameter be required to be a global buffer, not only those of which
+  a loaded value is used? In CUDA a kernel's pointer arguments are global memory and shared
+  arrays are declared inside the kernel, so the rule would cost nothing in meaning, and it
+  would make the launch contract the same for every kernel. It would add one fact
+  (`!x.shared()`) to host functions that pass buffers on.
+- Facts about the contents of memory in a kernel's `requires` ("the entries of `table`
+  differ", "the row pointers are increasing and stay below `nnz`"), and with them `ensures`.
+  The model cannot connect a buffer's contents on the host with what a thread loads yet.
 - The spelling of a launch. `NAME::launch(dev, g, b, args)` is what exists; a CUDA-like
   `launch NAME<<<g, b>>>(args)` is possible on the token stream.
 - Names. `sync_threads`, `shfl`, `reduce_sum`, `shared_buf`, `step_by` were chosen to read
