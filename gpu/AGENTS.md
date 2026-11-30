@@ -74,7 +74,8 @@ python3 gpu/tools/conform.py benchmark           # the result columns of tests/k
 Where the reference is: a checkout of faial-subgroup at the commit the records name, built
 (`dune build`). The tools look in `$FAIAL_SUBGROUP`, then in the line `FAIAL_SUBGROUP=DIR` of
 `gpu/local.env`, then in `faial-subgroup` next to this repository. `gpu/local.env` and
-`gpu/notes/` (working notes) belong to one machine and are not tracked.
+`gpu/notes-local/` (working notes that are not published) belong to one machine and are not
+tracked.
 
 ## Adding a case
 
@@ -99,6 +100,7 @@ Where the reference is: a checkout of faial-subgroup at the commit the records n
 | `gpu/tools/` | `harness.py`, `check.py` (Verus on one case), `oracle.py` (the reference on a twin), `events.py` (protocols executed on a launch), `conform.py` (the comparison), `tamper.py` (wrong expansions must be rejected) |
 | `gpu/examples/` | host code and kernels together |
 | `gpu/ci/` | the tiers |
+| `gpu/notes/` | working notes of the feasibility study (2026-11-28) on Verus's internals. Background, not maintained; see its `README.md` |
 
 ## Hand-over
 
