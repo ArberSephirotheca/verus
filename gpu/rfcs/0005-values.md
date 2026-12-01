@@ -234,8 +234,9 @@ copy: see *State* at the end.
 
 - **Warp barriers.** A value that a warp stores and loads on the two sides of `sync_warp`
   inside one block phase. The same construction one level down: a memory per warp and warp
-  phase for the cells the warp owns in the block phase. The flash-attention kernels have no
-  `__syncwarp`.
+  phase for the cells the warp owns in the block phase. FlashInfer's kernel has no
+  `__syncwarp`; where it passes words between the lanes of a warp through a shared array
+  (*The first kernel*, point 1), a kernel that verifies needs a barrier.
 - **Several blocks.** `launch_v` is for one block. With several, every global cell is read
   by all or written by one block (Condition 1 between blocks), every block has its own
   sequence of memories, and the run of the launch relates their first and last ones.
@@ -263,23 +264,67 @@ Decided: two layers.
 ## The first kernel
 
 Decided: the first kernel follows FlashInfer's batch prefill kernel over a paged key-value
-cache. The list below is the structure of `compute_attn_1rowblock` of flash-attn, which was
-read first; FlashInfer's kernel adds indices loaded from a page table, and its structure is
-to be recorded here when it has been read:
+cache (`BatchPrefillWithPagedKVCacheKernel` in `include/flashinfer/attention/prefill.cuh`).
+Its structure, as read in the public repository at commit `83cb8dac`, for head dimension
+128, 16-bit Q, K, V and output, and no RoPE (the other configurations are compile-time
+branches of the same template):
 
-- one block per tile of query rows of one sequence and head;
-- tiles of Q, K and V in shared arrays; a loop over the K/V tiles with two block barriers
-  per iteration; one more barrier before the output tile leaves through a shared array;
-- the number of iterations from the sequence lengths, which the host provides;
-- Q Kᵀ and P V on the tensor cores;
-- per row a maximum reduced inside the thread and then over four lanes with xor shuffles
-  (offsets 2 and 1); the row sum the same way, once, at the end; rescaling by `exp2`.
+- **Launch.** Grid (work items, 1, key-value heads); block (32, warps along Q, warps along
+  KV), always 128 threads. A work item is a request, a tile of query rows and a chunk of the
+  key-value rows, and comes from a plan that the host computes. Tiles of 128 or 64 query rows
+  use 4 x 1 warps, tiles of 16 use 1 x 4.
+- **What the kernel loads from the plan and uses as bounds and addresses:** the request,
+  tile and chunk of the block; the chunk size; the offsets of the requests in Q and in the
+  output; the page table. Row r of a request's key-value cache is at page
+  `indices[(indptr[request] * page_size + chunk_start + r) / page_size]`; the kernel checks
+  only that this index is below the end of the table. That two blocks store to different
+  output cells holds if the plan is consistent, and the kernel checks nothing of it: it is a
+  precondition about contents, of the kind of `p3_index_from_contents.rs`.
+- **Shared arrays** for the tiles of Q, K and V, in a swizzled layout, filled by all threads
+  with `cp.async` and read with `ldmatrix`. Rows past the bounds are not filled and are
+  read; what is computed from them is masked or not stored.
+- **The loop over the key-value tiles** has four block barriers per iteration (K visible; K
+  no longer read; V visible; V no longer read) with the copies of the next tile between
+  them, one barrier after the loop and one at the end. The number of iterations comes from
+  the lengths and the chunk. No barrier is under a condition; there is one early return,
+  taken by a whole block. No `__syncwarp`, no atomics.
+- **Q Kᵀ and P V** with `mma.sync` m16n8k16 into `f32`; per row a maximum, reduced inside
+  the thread and then over the four lanes that share the row with xor shuffles (2 and 1);
+  the row sum by a tensor-core product with ones; rescaling by `exp2`.
+- **Tiles of 16 only:** every warp along KV keeps its own maximum, sum and output for its
+  share of the key-value rows, and they are merged once, after the loop, through a shared
+  array and one block barrier.
+- **Output.** 16-bit values go through the shared array (stored as words, loaded and stored
+  to global memory 128 bits at a time), and a logarithm of the sum per row. With a chunked
+  key-value cache the results go to temporary arrays and a second kernel merges them.
 
-What the framework has of this: barrier loops with a loaded trip count, shared arrays,
-shuffles under uniform control. What it needs beyond this proposal: the points of the
-previous section. What a first version may replace without changing the structure (accepted
-by the maintainer), each to be said in the kernel's header: `cp.async` by ordinary loads and stores, the swizzled layout
-of the shared tiles by a plain one, the three-dimensional grid by a one-dimensional one.
+Three places of that kernel do not satisfy Condition 1 as this port checks it, so a kernel
+that verifies has to differ there:
+
+1. *The output through the shared array* (`write_o_reg_gmem`, 16-bit branch). Each lane
+   stores four words, then each lane loads 128-bit groups that contain words stored by other
+   lanes of its warp, and there is no barrier between the two. (Where `stmatrix` is used the
+   stores are one instruction of the whole warp; the loads still follow without a barrier.)
+   A barrier is needed: a block barrier fits the rule of this document, a warp barrier needs
+   the rule one level down.
+2. *One cell stored by four lanes*, with the same value: the per-row logarithm (its index
+   is computed from `lane / 4`), and the maximum and sum in the shared array of the merge.
+   One lane has to store.
+3. *Tiles of 16, the merge.* After its one barrier the warps along KV load the entries of
+   the first of them from a shared array, while that warp can already be storing the output
+   words of (1) into the same bytes (the two arrays are members of a union). What the
+   loading warps compute there is not used. A barrier is needed, or separate arrays.
+
+What the framework has: barrier loops with a loaded trip count, shared arrays, shuffles
+under uniform control, a precondition about contents (prototype). What it needs beyond this
+document: several blocks; cells of type `f32` and of the 16-bit types; the values of the
+tensor-core products; the plan, as verified host code or as a precondition the host proves.
+
+A first version takes the configuration with four warps along Q and one along KV (no merge
+across warps), and may replace three things without changing the structure (accepted by the
+maintainer), each to be said in the kernel's header: `cp.async` by ordinary loads and
+stores, the swizzled layout of the shared tiles by a plain one, the three-dimensional grid
+and block by one-dimensional ones.
 
 ## The host's streams
 
@@ -309,6 +354,11 @@ host loop is written.
 3. The rule for values in the model; `ensures` and declarations at barriers in the syntax;
    cells of type `f32`.
 4. The flash-attention kernel, in the structure above.
+
+Not on this path, and to be done when it is the cheapest way to more confidence: the proofs
+of *Why the rules hold* stated on the model's own definitions (a reference execution of a
+block in Verus, with `left_phase` and the load rule as its theorems), so that less of the
+value rule is trusted.
 
 ## State
 
