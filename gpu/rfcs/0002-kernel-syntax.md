@@ -171,7 +171,7 @@ The two ways to give Verus a kernel syntax:
 |---|---|---|
 | Is the inference trusted? | No. Its output is Verus source that Verus checks against the model, and it can be printed (`gpu-kernel expand`) and tampered with as a test (`tamper.py`) | Yes, unless the mode also writes its result out as items for Verus to check, which is the expansion again, built from another representation |
 | Change to upstream files | one call in `builtin_macros`; the parser fork is untouched | new syntax in the parser fork, a mode through `rust_verify` and `vir`, new verification conditions: files that upstream changes every week |
-| Rebase on a new Verus | nothing to do (two rebases so far; the one call never conflicted) | the cost of the participation pass (11 upstream files; the second rebase conflicted in two of them), several times over |
+| Rebase on a new Verus | nothing to do (three rebases so far; the one call never conflicted, also when upstream changed the macro crate around it) | the cost of the participation pass (11 upstream files; the second rebase conflicted in two of them), several times over |
 | Types and names | sees syntax only: the type of a parameter from its declaration, of a literal by unification; a name is whatever it is spelled | resolved names and types: user types, constants, generic code |
 | Calls to other functions | not understood yet. Kernel functions of the same `verus!` block can be inlined or summarised by the expansion; functions from elsewhere stay unknown values | summaries across modules and crates |
 | Diagnostics | at the source position of the construct, with the wording of the expansion (done) | the compiler's own machinery |
