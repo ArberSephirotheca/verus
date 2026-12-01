@@ -120,7 +120,9 @@ phase `bp`.
 
 `rfcs/0005` has the rule, why it holds, what stays an assumption, and the kernels that
 check it (`gpu/tests/model/phase_memory/`). It is in the model only: the kernel syntax does
-not write `next` yet, and `launch_v` launches one block.
+not write `next` yet, and `launch_v` launches one block. Both are proposed: `rfcs/0006` for
+a grid of blocks (with a prototype, `gpu/proto/grid_values/`), `rfcs/0007` for the kernel
+syntax.
 
 ## Rules that must keep holding
 
