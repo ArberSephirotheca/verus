@@ -5,6 +5,8 @@
 P1       verifies p1_staged.rs
 P2       verifies p2_reduction.rs
 P3       verifies p3_index_from_contents.rs
+P4       verifies p4_skip_and_overwrite.rs
+P5       verifies p5_two_launches.rs
 # ---- what it must not let them prove
 N1       rejected n1_promise_broken.rs
 N2       rejected n2_declared_not_stored.rs
@@ -18,3 +20,11 @@ N9       rejected n9_exit_phase.rs
 N10      rejected n10_load_after_other_lane.rs
 N11      rejected n11_contents_not_established.rs
 N12      rejected n12_reduction_wrong_total.rs
+N13      rejected n13_own_store_overwritten.rs
+N14      rejected n14_fabricated_handle.rs
+N15      rejected n15_other_instance.rs
+N16      rejected n16_old_run_after_upload.rs
+N17      rejected n17_precondition_about_the_future.rs
+# ---- why the two trusted rules are as they are: proofs, no kernels
+J1       verifies j1_guard_is_condition_1.rs
+J2       verifies j2_phase_composition.rs

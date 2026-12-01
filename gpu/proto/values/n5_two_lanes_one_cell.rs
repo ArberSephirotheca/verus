@@ -56,9 +56,7 @@ impl Kernel for K {
             self.s.write(0, 2, th);
         }
         th.sync_threads();
-        proof {
-            th.left_phase(0, self.s.id(), 0);
-        }
+        th.left_phase(Ghost(0), Ghost(self.s.id()), Ghost(0));
         let r = self.s.read(0, th);
         assert(r == 1 || r == 2); //~ ERROR[msg:assertion failed]
     }

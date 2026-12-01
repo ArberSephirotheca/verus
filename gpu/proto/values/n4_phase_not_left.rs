@@ -60,9 +60,7 @@ impl Kernel for K {
         let n = th.block_dim();
         let v = self.x.read(tid, th);
         self.s.write(tid, v, th);
-        proof {
-            th.left_phase(0, self.s.id(), (tid as int + 1) % (n as int)); //~ ERROR[values-left]
-        }
+        th.left_phase(Ghost(0), Ghost(self.s.id()), Ghost((tid as int + 1) % (n as int))); //~ ERROR[values-left]
         th.sync_threads();
 
         let j = (tid + 1) % n;
@@ -70,8 +68,8 @@ impl Kernel for K {
             let l = th@.launch;
             assert(self.wr(l, 0, 0, 0, j as nat, self.s.id(), j as int));
             assert(sole_writer(*self, l, 0, 0, j as nat, self.s.id(), j as int));
-            th.left_phase(0, self.s.id(), j as int);
         }
+        th.left_phase(Ghost(0), Ghost(self.s.id()), Ghost(j as int));
         let w = self.s.read(j, th);
         self.out.write(tid, w, th);
 

@@ -1,15 +1,18 @@
 # RFC 0005: the values in memory
 
-Status: proposal, with a prototype (`gpu/proto/values/`). Nothing of it is in the model
-(`gpu/lib/gpu.rs`) or in the kernel syntax. It is for the maintainer's review: it adds to the
-trusted model.
+Status: accepted by the maintainer on 2026-11-30, then amended in two places after a review
+(*Amendments after review*, below). The prototype is `gpu/proto/values/`. Nothing of it is in
+the model (`gpu/lib/gpu.rs`) or in the kernel syntax yet.
 
-Decided by the maintainer on 2026-11-30, and the frame of this proposal:
+Decided by the maintainer on 2026-11-30:
 
 - the goal is functional correctness as well as safety;
-- the first target is flash attention, in the structure of the real kernel;
+- the first target is flash attention, in the structure of the real kernel, and the real
+  kernel is FlashInfer's batch prefill kernel over a paged key-value cache;
 - "the result is correct" has two layers (*What "correct" means*, below);
-- what the kernel leaves in memory at a barrier may be declared by the kernel author.
+- what the kernel leaves in memory at a barrier may be declared by the kernel author;
+- the additions to the trusted model of this document;
+- a first version of the kernel may make the three replacements of *The first kernel*.
 
 ## What is missing
 
@@ -29,18 +32,22 @@ For one block, let M(p) be the memory at the instant the block enters block phas
 threads have executed p block barriers and none has executed more. M(0) is the memory at the
 start of the launch. Under Condition 1 and complete participation:
 
-- **Loads.** A thread in phase p that loads a cell gets its own last store of that phase to
-  the cell if there is one, and M(p) of the cell otherwise.
+- **Loads.** A thread in phase p that loads a cell which no other thread may store to in
+  phase p gets its own last store of that phase to the cell if there is one, and M(p) of the
+  cell otherwise.
 - **Phases.** If exactly one thread of the block may write a cell in phase p, M(p + 1) holds
   there what that thread left: its last store, or M(p) if it did not store. If no thread may
   write the cell, M(p + 1) and M(p) agree on it.
 
-Both follow from Condition 1 alone. A thread may load a cell in phase p only if no other
-thread may write it concurrently, so what it sees is the memory at the start of the phase
-plus its own stores; and two threads never write one cell concurrently. This is the
-reference execution of the WarpDRF theorem read at the level of values: inside a phase the
-threads do not see one another, and the phases follow one another as a function M(p + 1) =
-step(M(p)).
+Both rest on Condition 1, and on reading it exactly. Two accesses of one block phase are
+concurrent unless they are by two lanes of one warp in different warp phases. A thread that
+may access a cell therefore shares it with no store of another warp, and with no store of
+another lane of its warp in the same warp phase; a store of another lane of its warp behind
+a warp barrier is not excluded, and is the one case in which "no other thread may store to
+the cell" has to be asked for (`State::undisturbed`). With it, what the thread sees is the
+memory at the start of the phase plus its own stores. This is the reference execution of the
+WarpDRF theorem read at the level of values: inside a phase the threads do not see one
+another, and the phases follow one another as a function M(p + 1) = step(M(p)).
 
 It makes one mechanism of what could have been two. A thread proves, with the kernel body,
 only that its own stores are what the kernel promised. Everything global (a sum, the function
@@ -79,24 +86,27 @@ a thread in them.
 
 ## The additions to the trusted model, and why each is as it is
 
-`diff gpu/lib/gpu.rs gpu/proto/values/gpu_values.rs` is the whole of it: 255 lines added, of
-which 80 are comments, and one signature changed (`Buf::write`).
+`diff gpu/lib/gpu.rs gpu/proto/values/gpu_values.rs` is the whole of it: 264 lines added, of
+which 89 are comments, and one signature changed (`Buf::write`).
 
 1. **`Run::at(buf, i, cp, bp)`**, the memory M. A name, like `stable`.
 2. **`Thread::stores()`**: what the thread has stored since the block entered its block
    phase. `Buf::write` records the store, so it takes `&mut Thread` now; `sync_threads`
    empties the record; every other operation leaves it alone. Empty at the entry of the body.
-3. **`Buf::read`** gains the rule for loads. The side condition `State::undisturbed` asks
-   that no OTHER lane of the thread's warp may store to the cell in ANOTHER warp phase of
-   the block phase: that is the one store Condition 1 does not exclude, because a warp
-   barrier may order it before the load (`n10`).
+3. **`Buf::read`** gains the rule for loads: a cell that is `undisturbed` holds what the
+   thread `leaves` there (its last store, or M(p)). `State::undisturbed` asks that no OTHER
+   lane of the thread's warp may store to the cell in ANOTHER warp phase of the block phase:
+   that is the one store Condition 1 does not exclude, because a warp barrier may order it
+   before the load. The guard is needed whether the thread has stored to the cell (`n13`) or
+   not (`n10`). That it is all that has to be asked is proved (`j1`).
 4. **`Protocol::next`** and the obligation `keeps_promise` at `sync_threads` and at the end
    of `Kernel::body`. A cell that the footprint lets the thread write and that it did not
    store to counts with the value it had (`n2`): the footprint is a may-write, and the
    promise is about what is in the cell.
 5. **`step`, `sole_writer`, `no_writer`**: the rule for phases. It is silent about a cell
    that two lanes of one warp may write in different warp phases of one block phase (`n5`).
-6. **`Thread::left_phase`**: `step` for a phase the thread has left.
+6. **`Thread::left_phase`**: `step` for a phase the thread has left. An operation of the
+   handle (executable, no code), like the barriers and the loads.
 7. **`Protocol::last_phase`** and its check at the end of the body: the block phase every
    thread ends in. The host is told about every phase up to it.
 8. **`Device::mem`, `upload`, `download`, `starts_from`, `launch_v`**.
@@ -114,8 +124,93 @@ Three points decide whether this is sound, and each has a kernel that must not v
 - **A thread answers for the value it leaves, not for a value it stored once**: its last
   store, or the old value (`n1`, `n2`, `n3`).
 
+Three more follow from how the launch rule is written, and have their kernels too:
+
+- **The precondition is asked of every run that starts from the device's contents**, not of
+  one run. A contract may name any memory of the run, also a later one (`l.run.at` is defined
+  for every phase), and a host cannot choose a run that suits it: a precondition about what
+  the kernel will leave cannot be established (`n17`). For the same reason a promise that
+  names a later memory is harmless: the thread has to prove it for every run.
+- **The facts of a run are about the kernel instance that ran** (`n15`).
+- **What a run left is a fact about that run**, not about the device later (`n16`).
+
 `n7` and `n12` are the kernels that verify, with `assert(false)` added where every new fact is
 in scope, in the body and in the host: nothing false follows.
+
+## Amendments after review
+
+The proposal as first written was reviewed. Two things changed, both in the trusted part.
+
+1. **The load rule was unsound for a thread's own store.** It gave "the thread's own last
+   store" back without a guard, and asked for `undisturbed` only where the thread had not
+   stored. Another lane of the warp can overwrite the store behind a warp barrier:
+
+   ```c
+   if (tid == 0) s[0] = 1;
+   __syncwarp();
+   if (tid == 1) s[0] = 2;
+   __syncwarp();
+   if (tid == 0) out[0] = s[0];      // loads 2
+   ```
+
+   This is race free, the prototype proved `s[0] == 1` at the load, and since `out[0]` has
+   one writer the host would have been told that it holds 1. The guard is now on both cases
+   (`n13`). The sentence that hid the mistake was "a thread may load a cell only if no other
+   thread may write it concurrently, so it sees the memory at the start of the phase plus
+   its own stores": not concurrent is not the same as not in this phase.
+2. **`left_phase` was a lemma and is now an operation of the handle.** A lemma takes its
+   receiver as a ghost value, and a ghost value of the handle's type is not evidence that a
+   thread is in that state: proof code can name values of the type that no launch created
+   (`choose`), and the state the handle will have later. No kernel was found that gets a
+   false fact that way, because nothing in the model lets a proof show that such a value has
+   a given state; that is a weaker reason than the one the other operations have, which need
+   the handle itself. Proof code can no longer call it at all (`n14`).
+
+## Why the rules hold
+
+The model: as far as memory goes, one block phase of the reference execution is a sequence
+of stores in the order in which they take effect, each inside the footprint of its thread,
+and a load returns the memory at its place in the sequence. Nothing is assumed about the
+order. On this model the two rules are proved (`gpu/proto/values/j2_phase_composition.rs`,
+checked by Verus, no kernel in it):
+
+- `load_rule`: a cell that no other thread may store to holds, at a load, the thread's own
+  last store before the load, or the value at the entry of the phase; `guard_needed`: without
+  the hypothesis that is false, also for a thread that has stored to the cell;
+- `phase_composition`: if every thread leaves a promised value in every cell of its write
+  footprint (its last store, or the old value where it did not store), then at the end of
+  the phase a cell with one possible writer holds a promised value, and a cell with no
+  possible writer is unchanged. A cell with several possible writers gets no conclusion.
+
+`j1_guard_is_condition_1.rs` connects the hypothesis to the model's own definitions: for a
+thread that may access a cell, `undisturbed` and the kernel's proof of Condition 1
+(`race_free`) give that no other thread of the block may store to the cell in the whole
+block phase.
+
+The phases are put together by induction on the phase number. A thread proves its promise
+for phase p from the loads of phase p and from `step` of earlier phases, which it can get
+only after the barrier that ended them; so when the block leaves phase p, every fact a
+proof could use was true, and the promises of phase p are.
+
+What is not proved and stays an assumption of the model:
+
+- **That the machine behaves like the reference execution.** The WarpDRF theorem is
+  mechanised for a kernel of one warp whose reference execution terminates. The model applies
+  its conclusion to a block of several warps with block barriers, here as in the rules for
+  safety; for the values this is the statement that the memory of a block phase is a
+  sequence of stores as above, and that the block enters phase p + 1 when every thread has
+  executed p + 1 block barriers. (The phase is a count. That fits the machine: `bar.sync 0`
+  is one barrier of the block whatever the place in the code, and the schedule makes every
+  thread execute the same number of them.)
+- **That a cell always holds a value**, also one that was never stored to (an uninitialised
+  `__shared__` array): `M(0)` gives it one, and a thread that keeps a promise "with the value
+  the cell had" relies on it. True of the machine's memory; a compiler that treats such a
+  load as undefined would break it, so it is a requirement on the backend.
+- **Partial correctness.** The facts are about a launch that has finished. The launch rule
+  of the prototype returns when the kernel has; with asynchronous launches the facts about
+  the final memory belong to the synchronisation, not to the launch.
+- **The bookkeeping of `Thread::stores`** in the trusted operations (a store records, a block
+  barrier empties, nothing else changes it) is the thread's part of the sequence of stores.
 
 ## The prototype
 
@@ -127,7 +222,10 @@ complete checker (the same locks as for every kernel file).
 | `p1_staged.rs` | a thread loads what another stored before the barrier; the host knows `out` in terms of the `x` it uploaded |
 | `p2_reduction.rs` | a tree reduction in a barrier loop; the host downloads the sum (36 for 1..8) |
 | `p3_index_from_contents.rs` | a store at an index loaded from memory; the kernel requires distinct, in-bounds indices, the host establishes it |
-| `n1` to `n12` | the twelve rejections named above and in their headers |
+| `p4_skip_and_overwrite.rs` | a store that is overwritten and a store that is skipped: the promise is about the value left; the host knows that a cell nobody stored to is as it left it |
+| `p5_two_launches.rs` | two launches, the second on what the first left; the host knows the result in terms of what it uploaded |
+| `n1` to `n17` | the seventeen rejections named above and in their headers |
+| `j1`, `j2` | the two proofs of *Why the rules hold* |
 
 The kernels written by hand against the model (`gpu/tests/model`) were also run against the
 copy: see *State* at the end.
@@ -164,9 +262,10 @@ Decided: two layers.
 
 ## The first kernel
 
-The structure of the real kernel, as read from `compute_attn_1rowblock` of flash-attn (the
-other candidate is FlashInfer's batch prefill kernel over a paged key-value cache, which adds
-indices loaded from a page table; which of the two the first kernel follows is open):
+Decided: the first kernel follows FlashInfer's batch prefill kernel over a paged key-value
+cache. The list below is the structure of `compute_attn_1rowblock` of flash-attn, which was
+read first; FlashInfer's kernel adds indices loaded from a page table, and its structure is
+to be recorded here when it has been read:
 
 - one block per tile of query rows of one sequence and head;
 - tiles of Q, K and V in shared arrays; a loop over the K/V tiles with two block barriers
@@ -178,8 +277,8 @@ indices loaded from a page table; which of the two the first kernel follows is o
 
 What the framework has of this: barrier loops with a loaded trip count, shared arrays,
 shuffles under uniform control. What it needs beyond this proposal: the points of the
-previous section. What a first version may replace without changing the structure, each to
-be said in the kernel's header: `cp.async` by ordinary loads and stores, the swizzled layout
+previous section. What a first version may replace without changing the structure (accepted
+by the maintainer), each to be said in the kernel's header: `cp.async` by ordinary loads and stores, the swizzled layout
 of the shared tiles by a plain one, the three-dimensional grid by a one-dimensional one.
 
 ## The host's streams
@@ -213,10 +312,11 @@ host loop is written.
 
 ## State
 
-2026-11-30: three items verify and twelve are rejected where intended (`run.sh`).
+2026-11-30: five kernels and the two proofs verify, and seventeen kernels are rejected where
+intended (`run.sh`, 24 items).
 
-The 128 kernels written by hand against the model, checked against the copy instead: 117
-come out as before. The other 11 need an edit, of three kinds, which is what the proposal
+The 128 kernels written by hand against the model, checked against the copy instead (as
+first written, before the amendments, which do not touch them): 117 come out as before. The other 11 need an edit, of three kinds, which is what the proposal
 costs existing code:
 
 - 5 have a loop with stores and no invariant about the thread's state in it (the stores now

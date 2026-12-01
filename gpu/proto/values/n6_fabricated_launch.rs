@@ -68,8 +68,10 @@ impl Kernel for K {
             let l = th@.launch;
             assert(self.wr(l, 0, 0, 0, j as nat, self.s.id(), j as int));
             assert(sole_writer(*self, l, 0, 0, j as nat, self.s.id(), j as int));
-            th.left_phase(0, self.s.id(), j as int);
-            let fake = Launch { bdim: 64, ..l };
+        }
+        th.left_phase(Ghost(0), Ghost(self.s.id()), Ghost(j as int));
+        proof {
+            let fake = Launch { bdim: 64, ..th@.launch };
             assert(step(*self, fake, 0, 0, self.s.id(), 40)); //~ ERROR[msg:assertion failed]
         }
         let w = self.s.read(j, th);

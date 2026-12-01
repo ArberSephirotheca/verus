@@ -773,14 +773,22 @@ impl<K: Protocol> Thread<K> {
     /// `keeps_promise` there. So the memory of the next phase is the `step` of this one.
     /// The fact is about the launch this thread runs in (`self@.launch`), not about a
     /// `Launch` value that proof code can build.
+    ///
+    /// It is an operation of the handle like the others (executable, no code), not a lemma:
+    /// a lemma takes its receiver as a ghost value, and a ghost value of this type is not
+    /// evidence of anything (proof code can name one that no launch created, or the state
+    /// the handle will have later). An executable call needs the handle itself, in the
+    /// state it is in.
     #[verifier::external_body]
-    pub proof fn left_phase(&self, bp: nat, buf: nat, i: int)
+    pub fn left_phase(&self, bp: Ghost<nat>, buf: Ghost<nat>, i: Ghost<int>)
         requires
-            bp < self@.bphase,  // OBL[values-left: the block phase is not over for this thread]
+            bp@ < self@.bphase,  // OBL[values-left: the block phase is not over for this thread]
             self@.block_phases_only(),  // OBL[values-cluster: the rule for values is not stated for kernels with cluster barriers]
         ensures
-            step(self@.kernel, self@.launch, self@.cphase, bp, buf, i),
+            step(self@.kernel, self@.launch, self@.cphase, bp@, buf@, i@),
+        opens_invariants none
     {
+        unimplemented!()
     }
 
     // ---- launch queries -------------------------------------------------------------
@@ -1170,11 +1178,12 @@ impl Buf {
                 th@.bphase,
             ),
             th@.grid_quiescent(self.id(), i as int) ==> r == th@.launch.run.grid().stable(self.id(), i as int),
-            // PROPOSAL (values). What the thread stored itself in this block phase it loads
-            // back; any other cell still holds what it held when the block entered the phase.
-            th.stores().contains_key((self.id(), i as int)) ==> r == th.stores()[(self.id(), i as int)],
-            !th.stores().contains_key((self.id(), i as int)) && th@.undisturbed(self.id(), i as int) ==> r
-                == th@.launch.run.at(self.id(), i as int, th@.cphase, th@.bphase),
+            // PROPOSAL (values). A cell that nobody else can have stored to since the block
+            // entered the phase (`undisturbed`) holds what this thread stored there last, and
+            // what it held at the entry of the phase if the thread has not stored to it. The
+            // guard is on BOTH cases: another lane of the warp may have overwritten the
+            // thread's own store behind a warp barrier.
+            th@.undisturbed(self.id(), i as int) ==> r == th.leaves(self.id(), i as int),
         opens_invariants none
     {
         unimplemented!()

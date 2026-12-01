@@ -83,8 +83,8 @@ impl Kernel for Rotate {
             let l = th@.launch;
             assert(self.wr(l, 0, 0, 0, j as nat, self.s.id(), j as int));
             assert(sole_writer(*self, l, 0, 0, j as nat, self.s.id(), j as int));
-            th.left_phase(0, self.s.id(), j as int);
         }
+        th.left_phase(Ghost(0), Ghost(self.s.id()), Ghost(j as int));
         let w = self.s.read(j, th);
         assert(w == self.x0(th@.launch, j as int));
         self.out.write(tid, w, th);
