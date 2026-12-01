@@ -2219,9 +2219,10 @@ impl<'k> Walker<'k> {
         };
         let mut invariants: Vec<Expr> =
             vec![parse_quote_spanned! {span=> #v_lo <= #var && #var <= #v_hi }];
-        if let Some(h) = &head {
-            invariants.push(self.state_invariant(h, span));
-        }
+        // Without events in the body the thread is, in every iteration, where it was at
+        // the entry. The invariant is still needed: a store takes the handle mutably.
+        let h = head.clone().unwrap_or_else(|| self.c.clone());
+        invariants.push(self.state_invariant(&h, span));
         invariants.append(&mut induction_invariants);
         if let Some(inv) = &mut f.invariant {
             for mut user in inv.exprs.exprs.iter().cloned() {
@@ -2393,6 +2394,10 @@ impl<'k> Walker<'k> {
             parse_quote_spanned! {span=> 0 < #v_step },
             parse_quote_spanned! {span=> 0 <= #v_k },
         ];
+        // No events in a loop with a step: the thread stays where it is, and a store in the
+        // body takes the handle mutably.
+        let here = self.c.clone();
+        invariants.push(self.state_invariant(&here, span));
         let mut advance = proc_macro2::TokenStream::new();
         if let Some((value, next, step)) = &value_texts {
             invariants.push(parse_expr(
@@ -2610,9 +2615,10 @@ impl<'k> Walker<'k> {
             parse_quote_spanned! {span=> 0 <= #k && #k <= #trips_lit },
             parse_quote_spanned! {span=> (#x as int) == #table_expr },
         ];
-        if let Some(h) = &head {
-            invariants.push(self.state_invariant(h, span));
-        }
+        // Without events in the body the thread is, in every iteration, where it was at
+        // the entry. The invariant is still needed: a store takes the handle mutably.
+        let h = head.clone().unwrap_or_else(|| self.c.clone());
+        invariants.push(self.state_invariant(&h, span));
         if let Some(inv) = &mut w.invariant {
             for mut user in inv.exprs.exprs.iter().cloned() {
                 self.spec(&mut user);
@@ -2703,6 +2709,19 @@ impl<'k> Walker<'k> {
             q.visit_expr_mut(c);
         }
         self.errors.append(&mut q.errors);
+        // The loop has no events, so the thread stays where it is. It has to be said: a store
+        // in the body takes the handle mutably.
+        let here = self.c.clone();
+        let state = self.state_invariant(&here, span);
+        match &mut w.invariant {
+            Some(c) => c.exprs.exprs.push(state),
+            None => {
+                let carrier: Expr = parse_quote_spanned! {span=> while true invariant #state, {} };
+                if let Expr::While(carrier) = carrier {
+                    w.invariant = carrier.invariant;
+                }
+            }
+        }
     }
 }
 

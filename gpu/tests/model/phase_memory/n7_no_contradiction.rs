@@ -1,5 +1,5 @@
 // N7  rejected. The kernel of p1_staged.rs, which verifies, with `assert(false)` where every
-// fact of the proposal is in scope, in the body and in the host: the facts prove nothing false.
+// fact about values is in scope, in the body and in the host: the facts prove nothing false.
 use crate::gpu::*;
 use vstd::prelude::*;
 

@@ -96,9 +96,31 @@ kernel syntax uses all three: the third for buffers the kernel never stores to, 
 first two where a barrier or a collective depends on a value loaded from a buffer the kernel
 also stores to or from a shared array (`rfcs/0002`, *Loaded values*).
 
-Not said: what a cell holds. A kernel cannot yet require a fact about the contents of a
-buffer ("the entries differ", "the row pointers increase"), because nothing connects what
-the host knows about a buffer with what a thread loads from it.
+### Which value
+
+Since 2026-11-30 the model also says what a cell holds, for kernels without cluster
+barriers (`rfcs/0005`). `run.at(buf, i, cp, bp)` is the memory when the block enters block
+phase `bp`.
+
+- **Loads.** A cell that nobody else can have stored to in the block phase
+  (`State::undisturbed`) holds what the thread stored there last in this phase, or
+  `run.at` of the phase.
+- **The promise.** The kernel says, per block phase and cell, what the phase leaves there
+  (`Protocol::next`; the default promises nothing). Every thread proves at `sync_threads`
+  and at the end of the body that it keeps the promise for the cells of its own write
+  footprint, with the value it leaves: its last store, or the old value
+  (`Thread::keeps_promise`).
+- **Phases.** A thread that has left a phase, and the host after the launch, get its
+  `step`: a cell with one possible writer holds a promised value, a cell with none is
+  unchanged (`Thread::left_phase`, `launch_v`).
+- **The host.** `Device::mem`, `upload`, `download`. `launch_v` asks for the kernel's
+  precondition only of runs that start from the device's contents, so a kernel can require
+  a fact about the contents of a buffer ("the entries differ", "the row pointers increase"),
+  and it returns the run, so the host knows what the kernel left.
+
+`rfcs/0005` has the rule, why it holds, what stays an assumption, and the kernels that
+check it (`gpu/tests/model/phase_memory/`). It is in the model only: the kernel syntax does
+not write `next` yet, and `launch_v` launches one block.
 
 ## Rules that must keep holding
 
@@ -144,9 +166,10 @@ arrays as guards and bounds of barriers and collectives.
 ## Not there yet
 
 - A backend: verified kernels are not yet compiled to PTX by this tree (experiments exist).
-- A launch postcondition: the host learns nothing about what a kernel wrote. And its
-  mirror image: a kernel cannot require anything of the contents of a buffer (a page table
-  without repeated entries, row pointers that stay inside the values).
+- What a kernel computes, in the kernel syntax: the model has a launch postcondition and
+  preconditions about the contents of buffers (`rfcs/0005`), for one block; the syntax has
+  no `ensures` and no declarations at barriers yet, and the rule does not cover several
+  blocks, values across warp barriers, or cluster barriers.
 - Values loaded from a buffer the kernel also stores to, or from a shared array, as
   indices and as conditions around accesses (the model can name them per phase; the kernel
   syntax does so only where a barrier or a collective depends on them).

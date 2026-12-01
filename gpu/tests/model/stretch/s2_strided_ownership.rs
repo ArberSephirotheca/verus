@@ -48,6 +48,7 @@ impl Kernel for Strided {
         while i < self.n
             invariant
                 (i as int) % (bd as int) == tid,
+                th@ == old(th)@,
             decreases self.n + bd - i,
         {
             self.a.write(i, i, th);

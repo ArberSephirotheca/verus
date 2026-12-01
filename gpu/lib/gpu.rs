@@ -63,6 +63,15 @@ impl Run {
     /// it is block-uniform.
     pub uninterp spec fn block_stable(self, buf: nat, i: int, cp: nat, bp: nat) -> u32;
 
+    /// Values (RFC 0005). Value of location (buf, i) at the instant the observing block ENTERS
+    /// block phase `bp` (of cluster phase `cp`): all its threads have executed `bp` block
+    /// barriers and none has executed more; `bp == 0` is the start of the launch. Of a
+    /// `__shared__` buffer: the block's own instance. Unlike `block_stable` it has no
+    /// proviso: it is the memory at one instant, whoever stores to the cell afterwards. Phases
+    /// are counted up to one past the last: the block "enters" that one when all its threads
+    /// have finished. What is known about it: `Buf::read`, `Thread::left_phase`, `launch_v`.
+    pub uninterp spec fn at(self, buf: nat, i: int, cp: nat, bp: nat) -> u32;
+
     /// The run of the whole launch, of which the observing block's run is a part. All blocks
     /// of one launch have the same (`Launch::other_block`).
     pub uninterp spec fn grid(self) -> GridRun;
@@ -243,6 +252,25 @@ pub trait Protocol: Sized {
         true
     }
 
+    /// Values (RFC 0005). The kernel's promise about what it leaves in memory: `v` is a value
+    /// that cell (buf, i) may hold when the block LEAVES block phase `bp`. It is about the
+    /// cells that a thread of the block may write in that phase. Every thread proves it, when
+    /// it leaves the phase, for the cells of ITS OWN write footprint (`Thread::sync_threads`,
+    /// the end of `Kernel::body`); what the others left is then known to a thread that has
+    /// left the phase (`Thread::left_phase`) and to the host after the launch (`launch_v`).
+    /// The default promises nothing. (It is to memory what `operand_inv` is to collectives.)
+    open spec fn next(&self, l: Launch, cp: nat, bp: nat, buf: nat, i: int, v: u32) -> bool {
+        true
+    }
+
+    /// Values (RFC 0005). The block phase in which every thread of the block ends, i.e. the
+    /// number of block barriers it executes, if the kernel declares it. Checked at the end
+    /// of `Kernel::body`; needed by `launch_v`, which tells the host about every phase up to
+    /// this one.
+    open spec fn last_phase(&self, l: Launch) -> Option<nat> {
+        None
+    }
+
     /// Condition 1 inside one block, the two-thread obligation: whenever the footprints let
     /// two distinct threads of the block touch the same location, one of them writing, the two
     /// accesses are NOT concurrent under the checker's rule.
@@ -415,6 +443,44 @@ pub proof fn lemma_block_offset(b1: nat, t1: nat, b2: nat, t2: nat, d: nat)
     }
 }
 
+// ---- Values (RFC 0005): how the memory of one block phase becomes that of the next --------
+//
+// Under Condition 1 a cell is written, in one block phase, by threads that are pairwise not
+// concurrent: by one thread, or by lanes of one warp in different warp phases. `step` speaks
+// about the two simple cases and says nothing about the third.
+
+/// Thread `t` is the only thread of the block that may write (buf, i) in block phase `bp`.
+pub open spec fn sole_writer<K: Protocol>(k: K, l: Launch, cp: nat, bp: nat, t: nat, buf: nat, i: int) -> bool {
+    &&& t < l.bdim
+    &&& exists|q: nat| #[trigger] k.wr(l, cp, bp, q, t, buf, i)
+    &&& forall|t2: nat, q2: nat| t2 < l.bdim && t2 != t ==> !#[trigger] k.wr(l, cp, bp, q2, t2, buf, i)
+}
+
+/// No thread of the grid may write (buf, i) while the block is in block phase `bp`: no thread
+/// of the block in that phase, and for a global cell no thread of another block at any time.
+pub open spec fn no_writer<K: Protocol>(k: K, l: Launch, cp: nat, bp: nat, buf: nat, i: int) -> bool {
+    &&& forall|t: nat, q: nat| t < l.bdim ==> !#[trigger] k.wr(l, cp, bp, q, t, buf, i)
+    &&& (is_shared(buf) || forall|l2: Launch, c: nat, p: nat, q: nat, t: nat|
+        l.other_block(l2) && k.pre(l2) && t < l2.bdim ==> !#[trigger] k.wr(l2, c, p, q, t, buf, i))
+}
+
+/// The memory when the block enters phase `bp + 1`, from the memory when it entered `bp`:
+///  - a cell with a sole writer holds a value the kernel promised (`Protocol::next`): the
+///    writer proved the promise, when it left the phase, for the value it left there, and
+///    nobody else can have changed the cell;
+///  - a cell nobody may write holds what it held.
+pub open spec fn step<K: Protocol>(k: K, l: Launch, cp: nat, bp: nat, buf: nat, i: int) -> bool {
+    &&& (exists|t: nat| #[trigger] sole_writer(k, l, cp, bp, t, buf, i)) ==> k.next(
+        l,
+        cp,
+        bp,
+        buf,
+        i,
+        l.run.at(buf, i, cp, (bp + 1) as nat),
+    )
+    &&& no_writer(k, l, cp, bp, buf, i) ==> l.run.at(buf, i, cp, (bp + 1) as nat) == l.run.at(buf, i, cp, bp)
+}
+
 /// A kernel = a contract + a per-thread body. (Two traits because Verus's trait-cycle check
 /// rejects a method body that instantiates library generics with the impl it belongs to.)
 pub trait Kernel: Protocol {
@@ -427,11 +493,17 @@ pub trait Kernel: Protocol {
     fn body(&self, th: &mut Thread<Self>)
         requires
             old(th)@.at_entry(*self),
+            old(th).stores() == Map::<(nat, int), u32>::empty(),  // values (RFC 0005)
         ensures
             final(th)@.block_done(),  // OBL[barrier-uniformity: thread ends without completing the block schedule]
             final(th)@.warp_done(),  // OBL[participation: thread ends without completing its warp schedule]
             final(th)@.cluster_done(),  // OBL[cluster-uniformity: thread ends without completing the cluster schedule]
             final(th)@.syncs_done(),  // OBL[dsm-exited: thread ends before it has executed the number of cluster barriers that the contract declares (`csyncs`)]
+            // values (RFC 0005)
+            final(th).keeps_promise(),  // OBL[values: the thread ends a block phase leaving, in a cell of its write footprint, a value the kernel did not promise (`next`)]
+            final(th)@.kernel.last_phase(final(th)@.launch) is Some ==> final(th)@.bphase == final(th)@.kernel.last_phase(
+                final(th)@.launch,
+            ).unwrap(),  // OBL[values-phases: thread ends in another block phase than the contract declares (`last_phase`)]
         opens_invariants none  // OBL[device-code: kernel code may only call device-side operations (functions declared `opens_invariants none`)]
     ;
 }
@@ -608,6 +680,32 @@ impl<K: Protocol> State<K> {
         self.kernel.operand_inv(self.launch, self.warp(), self.wpc, lane, v)
     }
 
+    /// Values (RFC 0005). The kernel has no cluster barrier. The rule for values is stated
+    /// for block phases only; the cluster level is not part of this proposal.
+    pub open spec fn block_phases_only(self) -> bool {
+        self.kernel.csched(self.launch.cluster()).len() == 0
+    }
+
+    /// Values (RFC 0005). Apart from this thread itself, nobody can have stored to (buf, i)
+    /// since the block entered its current block phase, GIVEN that this thread may access the
+    /// cell now. Condition 1 then already excludes every thread of another warp (in the whole
+    /// block phase), every other lane of this warp in the current warp phase, and for a
+    /// global cell every other block. What it does not exclude, and what this predicate asks
+    /// for, is another lane of this thread's warp in another warp phase of the block phase.
+    pub open spec fn undisturbed(self, buf: nat, i: int) -> bool {
+        &&& self.block_phases_only()
+        &&& forall|t: nat, q: nat|
+            t < self.launch.bdim && t != self.tid && t / 32 == self.warp() && q != self.wphase ==> !#[trigger] self.kernel.wr(
+                self.launch,
+                self.cphase,
+                self.bphase,
+                q,
+                t,
+                buf,
+                i,
+            )
+    }
+
     /// State after a cluster event / block event / warp event.
     pub open spec fn cluster_step(self) -> Self {
         State { cpc: self.cpc + 1, ..self }
@@ -633,6 +731,60 @@ pub struct Thread<K> {
 
 impl<K: Protocol> Thread<K> {
     pub uninterp spec fn view(&self) -> State<K>;
+
+    // ---- Values (RFC 0005) ------------------------------------------------------------
+    /// What this thread has stored since the block entered its current block phase: the cells
+    /// and, for each, the value of its last store. Empty at the entry of the body
+    /// (`launch_v` and the other launch rules create the handle so) and after `sync_threads`.
+    pub uninterp spec fn stores(&self) -> Map<(nat, int), u32>;
+
+    /// The value this thread leaves in (buf, i) if it leaves the block phase now: its last
+    /// store, or what the cell held when the block entered the phase.
+    pub open spec fn leaves(&self, buf: nat, i: int) -> u32 {
+        if self.stores().contains_key((buf, i)) {
+            self.stores()[(buf, i)]
+        } else {
+            self@.launch.run.at(buf, i, self@.cphase, self@.bphase)
+        }
+    }
+
+    /// Every cell of this thread's write footprint for the current block phase is left with
+    /// a value the kernel promised (`Protocol::next`). A cell the footprint lets the thread
+    /// write and that it did not store to counts with the value it had.
+    pub open spec fn keeps_promise(&self) -> bool {
+        forall|buf: nat, i: int, q: nat| #[trigger]
+            self@.kernel.wr(self@.launch, self@.cphase, self@.bphase, q, self@.tid, buf, i) ==> self@.kernel.next(
+                self@.launch,
+                self@.cphase,
+                self@.bphase,
+                buf,
+                i,
+                self.leaves(buf, i),
+            )
+    }
+
+    /// A block phase that this thread has left is over for the whole block: the barrier that
+    /// ended it let all threads of the block pass together, and each of them proved
+    /// `keeps_promise` there. So the memory of the next phase is the `step` of this one.
+    /// The fact is about the launch this thread runs in (`self@.launch`), not about a
+    /// `Launch` value that proof code can build.
+    ///
+    /// It is an operation of the handle like the others (executable, no code), not a lemma:
+    /// a lemma takes its receiver as a ghost value, and a ghost value of this type is not
+    /// evidence of anything (proof code can name one that no launch created, or the state
+    /// the handle will have later). An executable call needs the handle itself, in the
+    /// state it is in.
+    #[verifier::external_body]
+    pub fn left_phase(&self, bp: Ghost<nat>, buf: Ghost<nat>, i: Ghost<int>)
+        requires
+            bp@ < self@.bphase,  // OBL[values-left: the block phase is not over for this thread]
+            self@.block_phases_only(),  // OBL[values-cluster: the rule for values is not stated for kernels with cluster barriers]
+        ensures
+            step(self@.kernel, self@.launch, self@.cphase, bp@, buf@, i@),
+        opens_invariants none
+    {
+        unimplemented!()
+    }
 
     // ---- launch queries -------------------------------------------------------------
     /// threadIdx.x
@@ -710,6 +862,7 @@ impl<K: Protocol> Thread<K> {
             old(self)@.cluster_ev(ClusterEv::Sync),  // OBL[cluster-uniformity: the cluster barrier is not the next event of the cluster schedule]
         ensures
             final(self)@ == (State { cphase: old(self)@.cphase + 1, ..old(self)@.cluster_step() }),
+            final(self).stores() == Map::<(nat, int), u32>::empty(),  // values (RFC 0005)
         opens_invariants none
     {
         unimplemented!()
@@ -721,8 +874,10 @@ impl<K: Protocol> Thread<K> {
     pub fn sync_threads(&mut self)
         requires
             old(self)@.block_ev(BlockEv::Sync),  // OBL[barrier-uniformity: __syncthreads is not the next event of the block schedule]
+            old(self).keeps_promise(),  // OBL[values: the thread ends a block phase leaving, in a cell of its write footprint, a value the kernel did not promise (`next`)]
         ensures
             final(self)@ == (State { bphase: old(self)@.bphase + 1, ..old(self)@.block_step() }),
+            final(self).stores() == Map::<(nat, int), u32>::empty(),  // values (RFC 0005)
         opens_invariants none
     {
         unimplemented!()
@@ -736,6 +891,7 @@ impl<K: Protocol> Thread<K> {
             old(self)@.warp_ev(WarpEv::Sync),  // OBL[participation: __syncwarp is not the next event of the warp schedule]
         ensures
             final(self)@ == (State { wphase: old(self)@.wphase + 1, ..old(self)@.warp_step() }),
+            final(self).stores() == old(self).stores(),  // values (RFC 0005)
         opens_invariants none
     {
         unimplemented!()
@@ -753,6 +909,7 @@ impl<K: Protocol> Thread<K> {
         ensures
             r == c,
             final(self)@ == old(self)@.cluster_step(),
+            final(self).stores() == old(self).stores(),  // values (RFC 0005)
         opens_invariants none
     {
         c
@@ -769,6 +926,7 @@ impl<K: Protocol> Thread<K> {
         ensures
             r == c,
             final(self)@ == old(self)@.block_step(),
+            final(self).stores() == old(self).stores(),  // values (RFC 0005)
         opens_invariants none
     {
         c
@@ -784,6 +942,7 @@ impl<K: Protocol> Thread<K> {
         ensures
             r == c,
             final(self)@ == old(self)@.warp_step(),
+            final(self).stores() == old(self).stores(),  // values (RFC 0005)
         opens_invariants none
     {
         c
@@ -800,6 +959,7 @@ impl<K: Protocol> Thread<K> {
             src < 32,
         ensures
             final(self)@ == old(self)@.warp_step(),
+            final(self).stores() == old(self).stores(),  // values (RFC 0005)
             old(self)@.launch.run.operand(old(self)@.warp(), old(self)@.wpc, old(self)@.lane()) == v,
             32 * old(self)@.warp() + src < old(self)@.launch.bdim ==> r == old(self)@.launch.run.operand(
                 old(self)@.warp(),
@@ -821,6 +981,7 @@ impl<K: Protocol> Thread<K> {
             mask < 32,
         ensures
             final(self)@ == old(self)@.warp_step(),
+            final(self).stores() == old(self).stores(),  // values (RFC 0005)
             old(self)@.launch.run.operand(old(self)@.warp(), old(self)@.wpc, old(self)@.lane()) == v,
             32 * old(self)@.warp() + xor_lane(old(self)@.lane(), mask) < old(self)@.launch.bdim ==> r
                 == old(self)@.launch.run.operand(
@@ -844,6 +1005,7 @@ impl<K: Protocol> Thread<K> {
             old(self)@.operand_ok(old(self)@.lane(), v),  // OBL[operand-inv: operand violates the declared operand invariant]
         ensures
             final(self)@ == old(self)@.warp_step(),
+            final(self).stores() == old(self).stores(),  // values (RFC 0005)
             old(self)@.launch.run.operand(old(self)@.warp(), old(self)@.wpc, old(self)@.lane()) == v,
             old(self)@.launch.warp_size(old(self)@.warp()) == 32 ==> r == reduce_result(
                 old(self)@.launch.run,
@@ -890,6 +1052,7 @@ impl<K: Protocol> Thread<K> {
             old(self)@.launch.warp_size(old(self)@.warp()) == 32,  // OBL[complete-warp: mma.sync needs a complete warp of 32 threads]
         ensures
             final(self)@ == old(self)@.warp_step(),
+            final(self).stores() == old(self).stores(),  // values (RFC 0005)
         opens_invariants none
     {
         unimplemented!()
@@ -1010,6 +1173,12 @@ impl Buf {
                 th@.bphase,
             ),
             th@.grid_quiescent(self.id(), i as int) ==> r == th@.launch.run.grid().stable(self.id(), i as int),
+            // Values (RFC 0005). A cell that nobody else can have stored to since the block
+            // entered the phase (`undisturbed`) holds what this thread stored there last, and
+            // what it held at the entry of the phase if the thread has not stored to it. The
+            // guard is on BOTH cases: another lane of the warp may have overwritten the
+            // thread's own store behind a warp barrier.
+            th@.undisturbed(self.id(), i as int) ==> r == th.leaves(self.id(), i as int),
         opens_invariants none
     {
         unimplemented!()
@@ -1055,11 +1224,17 @@ impl Buf {
 
     /// Write cell `i`. Conformance: the cell is in the thread's write footprint for its
     /// current phases.
+    ///
+    /// Values (RFC 0005). The store is recorded in the thread's `stores`, so the handle is
+    /// now `&mut`. Nothing else about the thread changes.
     #[verifier::external_body]
-    pub fn write<K: Protocol>(&self, i: u32, v: u32, th: &Thread<K>)
+    pub fn write<K: Protocol>(&self, i: u32, v: u32, th: &mut Thread<K>)
         requires
             i < self.len(),  // OBL[bounds: write index out of bounds]
-            th@.may_write(self.id(), i as int),  // OBL[conformance: write outside the declared footprint of the current phase]
+            old(th)@.may_write(self.id(), i as int),  // OBL[conformance: write outside the declared footprint of the current phase]
+        ensures
+            final(th)@ == old(th)@,
+            final(th).stores() == old(th).stores().insert((self.id(), i as int), v),
         opens_invariants none
     {
         unimplemented!()
@@ -1115,6 +1290,88 @@ impl Device {
     {
         unimplemented!()
     }
+}
+
+// ---- Values (RFC 0005): what the host knows of the contents of global buffers ---------------
+impl Device {
+    /// Contents of the global buffer `buf`, between launches.
+    pub uninterp spec fn mem(&self, buf: nat, i: int) -> u32;
+
+    /// Host to device, one cell (a stand-in for a copy of a slice).
+    #[verifier::external_body]
+    pub fn upload(&mut self, b: &Buf, i: u32, v: u32)
+        requires
+            old(self).allocated().contains(b.id()),
+            !b.shared(),
+            i < b.len(),
+        ensures
+            final(self).allocated() == old(self).allocated(),
+            forall|buf: nat, j: int| #[trigger]
+                final(self).mem(buf, j) == (if buf == b.id() && j == i {
+                    v
+                } else {
+                    old(self).mem(buf, j)
+                }),
+    {
+        unimplemented!()
+    }
+
+    /// Device to host, one cell.
+    #[verifier::external_body]
+    pub fn download(&self, b: &Buf, i: u32) -> (v: u32)
+        requires
+            self.allocated().contains(b.id()),
+            !b.shared(),
+            i < b.len(),
+        ensures
+            v == self.mem(b.id(), i as int),
+    {
+        unimplemented!()
+    }
+}
+
+/// The run of `l` starts from the contents the device has: what a thread loads from a global
+/// cell in block phase 0, before anybody stored to it, is what the host put there.
+pub open spec fn starts_from(l: Launch, dev: Device) -> bool {
+    forall|buf: nat, i: int|
+        dev.allocated().contains(buf) && !is_shared(buf) ==> #[trigger] l.run.at(buf, i, 0, 0) == dev.mem(buf, i)
+}
+
+/// `k<<<1, bdim>>>(..)` with what the launch does to memory: ONE block, a kernel without
+/// cluster barriers that declares its last block phase.
+///
+///  - The kernel's precondition is asked only of runs that start from the device's contents,
+///    so it can speak about what the buffers hold (`l.run.at(buf, i, 0, 0)`).
+///  - The run that took place is returned as a ghost value. For it the host knows the `step`
+///    of every block phase, the last included (every thread proved `keeps_promise` at the
+///    end of the body), and that the device now holds the memory after the last phase.
+///    These are facts about this one run; nothing is said about a `Launch` value that the
+///    host could build itself.
+#[verifier::external_body]
+pub fn launch_v<K: Kernel + Sync>(dev: &mut Device, k: &K, bdim: u32) -> (run: Ghost<Run>)
+    requires
+        0 < bdim <= 1024,  // OBL[launch: illegal block size]
+        forall|l: Launch|
+            l.gdim == 1 && l.bidx == 0 && l.bdim == bdim && l.cdim == 1 && starts_from(l, *old(dev)) ==> #[trigger] k.pre(
+                l,
+            ),  // OBL[launch-contract: the launch does not satisfy the kernel's precondition]
+        footprint_within(*k, 1, 1, bdim as nat, old(dev).allocated()),  // OBL[launch-buffers: the footprint mentions a buffer that this device did not allocate]
+        forall|l: Launch|
+            l.gdim == 1 && l.bidx == 0 && l.bdim == bdim && l.cdim == 1 ==> (#[trigger] k.last_phase(l)) is Some
+                && k.csched(l.cluster()).len() == 0,  // OBL[values-phases: the kernel does not declare its last block phase, or has cluster barriers]
+    ensures
+        final(dev).allocated() == old(dev).allocated(),
+        ({
+            let l = Launch { gdim: 1, bidx: 0, bdim: bdim as nat, cdim: 1, run: run@ };
+            let last = k.last_phase(l).unwrap();
+            &&& starts_from(l, *old(dev))
+            &&& forall|bp: nat, buf: nat, i: int| bp <= last ==> #[trigger] step(*k, l, 0, bp, buf, i)
+            &&& forall|buf: nat, i: int|
+                final(dev).allocated().contains(buf) && !is_shared(buf) ==> #[trigger] final(dev).mem(buf, i)
+                    == run@.at(buf, i, 0, (last + 1) as nat)
+        }),
+{
+    unimplemented!()
 }
 
 /// Every buffer that the footprints of `k` mention, for a launch of `gdim` blocks of `bdim`

@@ -31,8 +31,8 @@ impl Protocol for Evil {
 
 impl Kernel for Evil {
     fn body(&self, th: &mut Thread<Self>) {
-        let fake: Thread<Evil> = unsafe { core::mem::zeroed() }; //~ ERROR[msg:usage of an `unsafe` block]
-        self.out.write(0, 1, &fake);
+        let mut fake: Thread<Evil> = unsafe { core::mem::zeroed() }; //~ ERROR[msg:usage of an `unsafe` block]
+        self.out.write(0, 1, &mut fake);
     }
 }
 
