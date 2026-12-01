@@ -1,0 +1,23 @@
+# The proposal of gpu/rfcs/0006-values-on-a-grid.md on hand-written kernels. Same format and
+# checker as ../../tests/model/items.txt, with gpu_grid.rs as the trusted module (./run.sh):
+#   ID  verifies|rejected  FILE
+# ---- what the proposal lets a kernel and its host prove
+GP1      verifies gp1_rotate_on_a_grid.rs
+GP2      verifies gp2_in_place.rs
+GP3      verifies gp3_scatter_on_a_grid.rs
+GP4      verifies gp4_rounds_per_block.rs
+# ---- what it must not let them prove
+GN1      rejected gn1_cell_of_another_block.rs
+GN2      rejected gn2_block_outside_the_grid.rs
+GN3      rejected gn3_step_of_another_block.rs
+GN4      rejected gn4_contents_not_established.rs
+GN5      rejected gn5_no_contradiction.rs
+GN6      rejected gn6_host_wrong_value.rs
+GN7      rejected gn7_frame_of_a_written_cell.rs
+GN8      rejected gn8_load_from_another_blocks_cell.rs
+# ---- why the rule is as it is: proofs, no kernels
+GJ1      verifies gj1_reader_is_alone.rs
+GJ2      verifies gj2_blocks_interleaved.rs
+# ---- a target for the kernel syntax: what its expansion is to write for a kernel with values
+GT1      verifies gt1_expansion_target_rotate.rs
+GT2      rejected gt2_launch_claims_another_function.rs
