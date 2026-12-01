@@ -29,14 +29,18 @@ impl Protocol for Evil {
 }
 
 pub trait Hook {
-    fn call(&self, k: &Evil, th: &Thread<Evil>)
+    fn call(&self, k: &Evil, th: &mut Thread<Evil>)
+        ensures
+            final(th)@ == old(th)@,
         opens_invariants none
     ;
 }
 
 pub struct H {}
 
-pub fn apply<T: Hook>(h: &T, k: &Evil, th: &Thread<Evil>)
+pub fn apply<T: Hook>(h: &T, k: &Evil, th: &mut Thread<Evil>)
+    ensures
+        final(th)@ == old(th)@,
     opens_invariants none
 {
     h.call(k, th);
@@ -59,7 +63,7 @@ pub fn host() {
 } // verus!
 
 impl Hook for H {
-    fn call(&self, k: &Evil, th: &Thread<Evil>) {
+    fn call(&self, k: &Evil, th: &mut Thread<Evil>) {
         k.out.write(0, 1, th); //~ ERROR[bounds] //~ ERROR?[conformance]
     }
 }

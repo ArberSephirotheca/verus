@@ -31,8 +31,8 @@ impl Protocol for Evil {
 
 impl Kernel for Evil {
     fn body(&self, th: &mut Thread<Self>) {
-        let fake: Tracked<Thread<Evil>> = Tracked::assume_new(); //~ ERROR[msg:assume_new` is not supported]
-        self.out.write(0, 1, fake.borrow());
+        let mut fake: Tracked<Thread<Evil>> = Tracked::assume_new(); //~ ERROR[msg:assume_new` is not supported]
+        self.out.write(0, 1, fake.borrow_mut());
     }
 }
 

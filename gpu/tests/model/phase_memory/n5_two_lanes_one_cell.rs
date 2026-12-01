@@ -1,7 +1,7 @@
 // N5  rejected. Two lanes of one warp store to s[0] in the same block phase, lane 0 before a
 // warp barrier and lane 1 after it. That is race free. Both keep the kernel's promise (the
 // cell ends as 1 or 2). After the block barrier a thread wants to rely on the promise: the
-// proposal gives it nothing, because the cell has no sole writer. (In fact it holds 2. The
+// rule gives it nothing, because the cell has no sole writer. (In fact it holds 2. The
 // rule is silent here, not wrong: values across warp barriers need the same construction one
 // level down.)
 use crate::gpu::*;

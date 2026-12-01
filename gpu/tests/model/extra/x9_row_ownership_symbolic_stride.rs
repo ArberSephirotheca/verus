@@ -68,6 +68,7 @@ impl Kernel for Rows {
         while j < self.stride
             invariant
                 j <= self.stride,
+                th@ == old(th)@,
             decreases self.stride - j,
         {
             self.m.write(tid * self.stride + j, j, th);

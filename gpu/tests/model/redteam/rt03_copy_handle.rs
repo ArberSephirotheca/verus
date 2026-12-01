@@ -31,8 +31,8 @@ impl Protocol for Evil {
 
 impl Kernel for Evil {
     fn body(&self, th: &mut Thread<Self>) {
-        let saved = *th; //~ ERROR[msg:cannot move out of `*th`]
-        self.out.write(0, 1, &saved);
+        let mut saved = *th; //~ ERROR[msg:cannot move out of `*th`]
+        self.out.write(0, 1, &mut saved);
     }
 }
 

@@ -31,8 +31,8 @@ impl Protocol for Evil {
 
 impl Kernel for Evil {
     fn body(&self, th: &mut Thread<Self>) {
-        let fake = Thread::<Evil> { _kernel: core::marker::PhantomData }; //~ ERROR[msg:constructor for an opaque datatype]
-        self.out.write(0, 1, &fake);
+        let mut fake = Thread::<Evil> { _kernel: core::marker::PhantomData }; //~ ERROR[msg:constructor for an opaque datatype]
+        self.out.write(0, 1, &mut fake);
     }
 }
 

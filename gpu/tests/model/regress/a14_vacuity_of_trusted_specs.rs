@@ -15,6 +15,7 @@ verus! {
 pub fn p_sync_threads<K: Protocol>(th: &mut Thread<K>)
     requires
         old(th)@.block_ev(BlockEv::Sync),
+        old(th).keeps_promise(),
 {
     th.sync_threads();
     assert(false); //~ ERROR[msg:assertion failed]
@@ -170,6 +171,58 @@ pub fn p_read_not_quiescent<K: Protocol>(th: &mut Thread<K>, b: &Buf)
 {
     let x = b.read(0, th);
     assert(x == th@.launch.run.stable(b.id(), 0, th@.cphase, th@.bphase, th@.warp(), th@.wphase)); //~ ERROR[msg:assertion failed]
+}
+
+// ---- the operations of the rule for values (RFC 0005)
+// a store, then a load of the same cell that nobody else can have stored to
+#[verifier::block(convergent)]
+pub fn p_store_then_load<K: Protocol>(th: &mut Thread<K>, b: &Buf)
+    requires
+        0 < b.len(),
+        old(th)@.may_write(b.id(), 0),
+        old(th)@.undisturbed(b.id(), 0),
+{
+    b.write(0, 5, th);
+    let y = b.read(0, th);
+    assert(y == 5);  // holds
+    assert(false); //~ ERROR[msg:assertion failed]
+}
+
+// the step of a phase that the thread has left, for every cell
+#[verifier::block(convergent)]
+pub fn p_left_phase<K: Protocol>(th: &mut Thread<K>, buf: Ghost<nat>, i: Ghost<int>, j: Ghost<int>)
+    requires
+        old(th)@.launch.wf(),
+        old(th)@.kernel.pre(old(th)@.launch),
+        2 <= old(th)@.bphase,
+        old(th)@.block_phases_only(),
+{
+    th.left_phase(Ghost(0), buf, i);
+    th.left_phase(Ghost(0), buf, j);
+    th.left_phase(Ghost(1), buf, i);
+    assert(false); //~ ERROR[msg:assertion failed]
+}
+
+// a launch with what it does to memory, on an arbitrary kernel, then the contents
+pub fn p_launch_v<K: Kernel + Sync>(dev: &mut Device, k: &K, b: &Buf)
+    requires
+        forall|l: Launch| l.gdim == 1 && l.bidx == 0 && l.bdim == 32 && l.cdim == 1 ==> #[trigger] k.pre(l),
+        footprint_within(*k, 1, 1, 32, old(dev).allocated()),
+        forall|l: Launch|
+            l.gdim == 1 && l.bidx == 0 && l.bdim == 32 && l.cdim == 1 ==> (#[trigger] k.last_phase(l)) is Some && k.csched(
+                l.cluster(),
+            ).len() == 0,
+        old(dev).allocated().contains(b.id()),
+        !b.shared(),
+        1 < b.len(),
+{
+    dev.upload(b, 0, 7);
+    let run = launch_v(dev, k, 32);
+    let x = dev.download(b, 0);
+    dev.upload(b, 1, 9);
+    let y = dev.download(b, 1);
+    assert(y == 9);  // holds
+    assert(false); //~ ERROR[msg:assertion failed]
 }
 
 } // verus!

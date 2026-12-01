@@ -71,9 +71,11 @@ impl Kernel for Cav21 {
             decreases n - r,
         {
             let mut i: u32 = 0;
+            let ghost at_i = th@;
             while i < n
                 invariant
                     i <= n,
+                    th@ == at_i,
                 decreases n - i,
             {
                 let v = self.a.wrapping_mul(self.x.read(tid, th));
@@ -82,9 +84,11 @@ impl Kernel for Cav21 {
             }
             th.sync_threads();
             let mut j: u32 = 0;
+            let ghost at_j = th@;
             while j < n
                 invariant
                     j <= n,
+                    th@ == at_j,
                 decreases n - j,
             {
                 let v = self.y.read(tid + j, th); //~ ERROR[conformance]

@@ -26,8 +26,15 @@ Changes relative to `../footprint` (the library's obligations are unchanged):
   `cp` in front of `bp`. The existing items were changed mechanically (the new parameter,
   nothing else) and behave as before.
 
-Result of `./run.sh` with this tree's Verus: 128 items, 0
-mismatches; 32 verify, 96 are rejected, every one of them by Verus (or rustc). The 15 items that `../footprint` could reject
+* Values in memory (added later, items MP1 to MJ2, `phase_memory/`): the memory at the entry
+  of every block phase, the kernel's promise for a phase, and what a thread and the host may
+  rely on; five kernels and two proofs that verify, seventeen kernels that must not. See
+  `../../rfcs/0005-values.md`. For this, `Buf::write` takes the handle mutably; five existing
+  items with a store in a loop got an invariant about the thread's state, and five attacks
+  and one probe were adapted to the signature.
+
+Result of `./run.sh` with this tree's Verus: 152 items, 0
+mismatches; 39 verify, 113 are rejected, every one of them by Verus (or rustc). The 15 items that `../footprint` could reject
 only with the lint (G1 to G3, RT13, A02, A02b, A02c, A03, A03b, A03c, A04, N01, N03x, P4, M1n)
 are among them.
 
@@ -218,7 +225,7 @@ What is left out:
 
 ## Trusted base
 
-* `gpu.rs`: 31 `external_body` items, 7 uninterpreted spec functions, and the roles it assigns.
+* `gpu.rs`: 36 `external_body` items, 13 uninterpreted spec functions, and the roles it assigns.
 * The crate root that `harness.py` generates and the flags `--no-cheating --no-external-by-default`.
 * Verus with the participation pass, rustc, Z3. The argument for the pass is in
   `../../verus-patch/README.md`; it is on paper.

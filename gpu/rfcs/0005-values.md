@@ -1,8 +1,8 @@
 # RFC 0005: the values in memory
 
-Status: accepted by the maintainer on 2026-11-30, then amended in two places after a review
-(*Amendments after review*, below). The prototype is `gpu/proto/values/`. Nothing of it is in
-the model (`gpu/lib/gpu.rs`) or in the kernel syntax yet.
+Status: accepted by the maintainer on 2026-11-30, amended in two places after a review
+(*Amendments after review*, below), and in the model (`gpu/lib/gpu.rs`) since that day. Not
+in the kernel syntax yet. Its kernels are `gpu/tests/model/phase_memory/`.
 
 Decided by the maintainer on 2026-11-30:
 
@@ -69,7 +69,7 @@ phase (`l.run.at(buf', i', cp, bp)`). The default promises nothing. It is to mem
 | the kernel author | lemmas, no threads | what the steps add up to |
 | the host | `launch_v` | the `step` of every phase of the run that took place, the memory it started from and the memory it ended with |
 
-The reduction of the prototype shows the division. The promise of a round is "s[i] becomes
+The reduction (`p2_reduction.rs`) shows the division. The promise of a round is "s[i] becomes
 s[i] + s[i + stride]" in terms of the memory at the start of the round; a thread proves it for
 its own cell from the two values it loads and knows nothing about earlier rounds. That the
 rounds compute the sum of x, in the order the tree adds it, is `sum8_post`, 40 lines without
@@ -86,8 +86,8 @@ a thread in them.
 
 ## The additions to the trusted model, and why each is as it is
 
-`diff gpu/lib/gpu.rs gpu/proto/values/gpu_values.rs` is the whole of it: 264 lines added, of
-which 89 are comments, and one signature changed (`Buf::write`).
+The commit that put it into `gpu/lib/gpu.rs` shows the whole of it: 259 lines added, of
+which 84 are comments, and one signature changed (`Buf::write`).
 
 1. **`Run::at(buf, i, cp, bp)`**, the memory M. A name, like `stable`.
 2. **`Thread::stores()`**: what the thread has stored since the block entered its block
@@ -153,7 +153,7 @@ The proposal as first written was reviewed. Two things changed, both in the trus
    if (tid == 0) out[0] = s[0];      // loads 2
    ```
 
-   This is race free, the prototype proved `s[0] == 1` at the load, and since `out[0]` has
+   This is race free, the rule as first written proved `s[0] == 1` at the load, and since `out[0]` has
    one writer the host would have been told that it holds 1. The guard is now on both cases
    (`n13`). The sentence that hid the mistake was "a thread may load a cell only if no other
    thread may write it concurrently, so it sees the memory at the start of the phase plus
@@ -171,8 +171,8 @@ The proposal as first written was reviewed. Two things changed, both in the trus
 The model: as far as memory goes, one block phase of the reference execution is a sequence
 of stores in the order in which they take effect, each inside the footprint of its thread,
 and a load returns the memory at its place in the sequence. Nothing is assumed about the
-order. On this model the two rules are proved (`gpu/proto/values/j2_phase_composition.rs`,
-checked by Verus, no kernel in it):
+order. On this model the two rules are proved
+(`gpu/tests/model/phase_memory/j2_phase_composition.rs`, checked by Verus, no kernel in it):
 
 - `load_rule`: a cell that no other thread may store to holds, at a load, the thread's own
   last store before the load, or the value at the entry of the phase; `guard_needed`: without
@@ -206,16 +206,17 @@ What is not proved and stays an assumption of the model:
   `__shared__` array): `M(0)` gives it one, and a thread that keeps a promise "with the value
   the cell had" relies on it. True of the machine's memory; a compiler that treats such a
   load as undefined would break it, so it is a requirement on the backend.
-- **Partial correctness.** The facts are about a launch that has finished. The launch rule
-  of the prototype returns when the kernel has; with asynchronous launches the facts about
-  the final memory belong to the synchronisation, not to the launch.
+- **Partial correctness.** The facts are about a launch that has finished. `launch_v`
+  returns when the kernel has; with asynchronous launches the facts about the final memory
+  belong to the synchronisation, not to the launch.
 - **The bookkeeping of `Thread::stores`** in the trusted operations (a store records, a block
   barrier empties, nothing else changes it) is the thread's part of the sequence of stores.
 
-## The prototype
+## The kernels that check it
 
-`gpu/proto/values/run.sh` checks hand-written kernels against the copy of the model, with the
-complete checker (the same locks as for every kernel file).
+`gpu/tests/model/phase_memory/`, items MP1 to MJ2 of the model suite
+(`gpu/tests/model/run.sh`): kernels written by hand against the model, checked with the
+complete checker like every other item. The file names are used below.
 
 | Item | Shows |
 |---|---|
@@ -316,7 +317,7 @@ that verifies has to differ there:
    loading warps compute there is not used. A barrier is needed, or separate arrays.
 
 What the framework has: barrier loops with a loaded trip count, shared arrays, shuffles
-under uniform control, a precondition about contents (prototype). What it needs beyond this
+under uniform control, a precondition about contents (in the model). What it needs beyond this
 document: several blocks; cells of type `f32` and of the 16-bit types; the values of the
 tensor-core products; the plan, as verified host code or as a precondition the host proves.
 
@@ -362,16 +363,22 @@ value rule is trusted.
 
 ## State
 
-2026-11-30: five kernels and the two proofs verify, and seventeen kernels are rejected where
-intended (`run.sh`, 24 items).
+2026-11-30: in the model. The model suite has 152 items; the 24 of this document (MP1 to MP5,
+MN1 to MN17, MJ1, MJ2) are five kernels and two proofs that verify and seventeen kernels that
+are rejected where intended.
 
-The 128 kernels written by hand against the model, checked against the copy instead (as
-first written, before the amendments, which do not touch them): 117 come out as before. The other 11 need an edit, of three kinds, which is what the proposal
-costs existing code:
+What the change cost existing code. Of the 128 items that were there before, 117 came out as
+before without an edit. The other 11 needed one, of three kinds:
 
-- 5 have a loop with stores and no invariant about the thread's state in it (the stores now
-  change the handle, so the loop needs the line `th@ == ..` that loops with barriers
-  already have; the expansion of the kernel syntax will have to write it);
-- 5 are attacks whose code calls `write` with a handle that is not `&mut` (they are still
+- 5 have a loop with stores and no invariant about the thread's state in it (a store now
+  takes the handle mutably, so the loop needs the line `th@ == ..` that loops with barriers
+  already had);
+- 5 are attacks whose code called `write` with a handle that is not `&mut` (they were still
   rejected, for the new type error instead of the intended one);
-- 1 is a probe that calls `sync_threads` on an arbitrary kernel without the new precondition.
+- 1 is a probe that calls `sync_threads` on an arbitrary kernel and needed the new
+  precondition. It also got probes for the new operations: after a store and a load, after
+  `left_phase`, and after `launch_v` with uploads and downloads, `false` does not follow.
+
+The kernel syntax writes the invariant about the thread's state into every loop now, with
+or without events in the body. Nothing else in it changed: with the default `next` the new
+obligations are trivial, and every kernel in the kernel syntax is checked as before.
