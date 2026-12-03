@@ -7,6 +7,7 @@
 use crate::infer::{Inferred, Level, Mode, Protocol, Sched, SpecQueries, TH, item_len, sched_len};
 use crate::kernel::{Error, Kernel, ParamKind};
 use crate::sym::{self, Names, Sym, add, int};
+use crate::values::Step;
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use verus_syn::Expr;
@@ -376,6 +377,218 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
         name
     );
 
+    // ---- values (gpu/rfcs/0007) ---------------------------------------------------------
+    // What the stores leave in memory, as the promise of every block phase, and what the
+    // launch leaves on the device, as its postcondition. None of it is trusted.
+    let mut value_fns = Vec::new();
+    let mut value_impls = Vec::new();
+    let mut post_clauses: Vec<Expr> = Vec::new();
+    let mut post_proofs: Vec<Expr> = Vec::new();
+    let values_doc = match &inferred.values {
+        Ok(_) => " Its postcondition says, for every store of the kernel to a buffer argument, what the device holds in the cell that thread `t__` of block `b__` stores to, in terms of the device before the launch. `assert(K::BUF_cell(b, t))` asks it about one cell.".to_string(),
+        Err(why) => format!(" It has no postcondition about what the buffers hold afterwards: the kernel has {}.", why),
+    };
+    if let Ok(plan) = &inferred.values {
+        let no_var = |_: usize| "internal_error_loop_variable".to_string();
+        // a value in a specification function of the host's side: the launch is `l__`
+        // (only its shape is used), the thread `t__`, the parameters by name
+        let host = |s: &Sym| {
+            sym::verus(
+                s,
+                &Names { launch: "l__", tid: "t__", warp: None, var: &no_var, param_prefix: "" },
+            )
+        };
+        // the same inside a lemma of the kernel type: the parameters are fields
+        let inside = |s: &Sym| {
+            sym::verus(
+                s,
+                &Names {
+                    launch: "l__",
+                    tid: "t__",
+                    warp: None,
+                    var: &no_var,
+                    param_prefix: "self.",
+                },
+            )
+        };
+        let mut next_clauses: Vec<String> = Vec::new();
+        for s in &plan.stores {
+            let val = format_ident!("val_{}", s.site);
+            let alone = format_ident!("alone_{}", s.site);
+            let wr_k = format_ident!("wr_{}", s.site);
+            let b = format_ident!("{}", s.buf);
+            let bp = proc_macro2::Literal::i128_unsuffixed(s.bp);
+            let value = em.parse(&format!("({}) as u32", em.spec(&s.value, None)));
+            let line = proto.sites[s.site].span.start().line;
+            let doc = format!(
+                " What the store to `{}` at line {} of the kernel stores, as a function of the storing thread.",
+                s.buf, line
+            );
+            value_fns.push(quote! {
+                #[doc = #doc]
+                pub open spec fn #val(&self, l: Launch, tid: nat) -> u32 {
+                    #value
+                }
+
+                /// The thread of that store is the only thread of its block that may store to
+                /// the cell in the block phase: the kernel's race proof.
+                pub proof fn #alone(&self, l: Launch, tid: nat, i: int)
+                    requires
+                        l.wf(),
+                        self.pre(l),
+                        tid < l.bdim,
+                        self.#wr_k(l, 0, #bp, 0, tid, self.#b.id(), i),
+                    ensures
+                        sole_writer(*self, l, 0, #bp, tid, self.#b.id(), i),
+                {
+                    assert(self.wr(l, 0, #bp, 0, tid, self.#b.id(), i));
+                    assert forall|t2: nat, q2: nat| t2 < l.bdim && t2 != tid implies !#[trigger] self.wr(l, 0, #bp, q2, t2, self.#b.id(), i) by {
+                        if self.wr(l, 0, #bp, q2, t2, self.#b.id(), i) {
+                            self.race_free(l, tid, 0, #bp, 0, t2, 0, #bp, q2, self.#b.id(), i);
+                        }
+                    }
+                }
+            });
+            next_clauses.push(format!(
+                "(forall|t__: nat, q__: nat| #![trigger self.wr_{k}(l, cp, bp, q__, t__, buf, i)] t__ < l.bdim && self.wr_{k}(l, cp, bp, q__, t__, buf, i) ==> v == self.val_{k}(l, t__))",
+                k = s.site
+            ));
+        }
+        let next_body = em.parse(&if next_clauses.is_empty() {
+            "true".to_string()
+        } else {
+            next_clauses.join(" && ")
+        });
+        let last = proc_macro2::Literal::i128_unsuffixed(plan.last);
+        value_impls.push(quote! {
+            /// The promise of every block phase: a cell that a store of the kernel may write
+            /// holds the value of that store.
+            open spec fn next(&self, l: Launch, cp: nat, bp: nat, buf: nat, i: int, v: u32) -> bool {
+                #next_body
+            }
+
+            /// The number of block barriers.
+            open spec fn last_phase(&self, l: Launch) -> Option<nat> {
+                Some(#last)
+            }
+        });
+        // The postcondition speaks about the block and the thread by plain names
+        // (`grid_dim`, `b__`, `block_dim`, `t__`), not through a `Launch` value: a host
+        // instantiates it with literals, and the solver then computes a product such as
+        // `block_dim * block_idx` on two numbers. (Through the fields of a value it is a
+        // product of two terms that happen to be known, which the solver does not always
+        // work out.)
+        let plain = |text: String, mem: &str| -> String {
+            text.replace("(l__.bdim as int)", "(block_dim as int)")
+                .replace("(l__.bidx as int)", "(b__ as int)")
+                .replace("(l__.gdim as int)", "(grid_dim as int)")
+                .replace(&format!("({}.mem(", sym::MEM0), &format!("({}.mem(", mem))
+        };
+        for o in &plan.outputs {
+            let s = &plan.stores[o.store];
+            let p = format_ident!("{}", s.buf);
+            let cell = format_ident!("{}_cell", s.buf);
+            let holds = format_ident!("{}_holds", s.buf);
+            let conj = |f: &dyn Fn(&Sym) -> String| -> String {
+                if o.stored.is_empty() {
+                    "true".to_string()
+                } else {
+                    o.stored.iter().map(f).collect::<Vec<_>>().join(" && ")
+                }
+            };
+            // inside the lemma of the kernel type: about one block `l__`
+            let stored_in = em.parse(&conj(&inside));
+            let index_in = em.parse(&inside(&s.index));
+            let value_in = em.parse(&format!("({}) as u32", inside(&o.value)));
+            let mut steps = String::from("{ ");
+            for st in &o.steps {
+                match st {
+                    Step::Stored { site, buf, bp, thread, index } => {
+                        let (t, i) = (inside(thread), inside(index));
+                        steps.push_str(&format!(
+                            "assert(self.wr_{site}(l__, 0, {bp}, 0, ({t}) as nat, self.{buf}.id(), {i})); self.alone_{site}(l__, ({t}) as nat, {i}); assert(step(*self, l__, 0, {bp}, self.{buf}.id(), {i})); "
+                        ));
+                    }
+                    Step::Kept { buf, bp, index } => {
+                        let i = inside(index);
+                        steps.push_str(&format!(
+                            "assert(step(*self, l__, 0, {bp}, self.{buf}.id(), {i})); "
+                        ));
+                    }
+                }
+            }
+            steps.push_str(&format!(
+                "lemma_owner_alone(*self, l__, 0, {}, 0, t__, self.{}.id(), {}); }}",
+                s.bp,
+                s.buf,
+                inside(&s.index)
+            ));
+            let steps = em.parse(&steps);
+            let line = proto.sites[s.site].span.start().line;
+            let cell_doc = format!(
+                " A name for the cell of `{}` that thread `t` of block `b` stores to (line {} of the kernel): `assert` it to ask the postcondition of `launch` about that cell.",
+                s.buf, line
+            );
+            value_fns.push(quote! {
+                #[doc = #cell_doc]
+                pub open spec fn #cell(b: nat, t: nat) -> bool {
+                    true
+                }
+
+                /// The cell on the device after the launch, for thread `t__` of block `l__`: the
+                /// store of the thread, the stores of earlier phases that its value was loaded
+                /// from, and Condition 1 between blocks. `mem0__` is the device before.
+                pub proof fn #holds(&self, l__: Launch, mem0__: Device, after__: Device, t__: nat)
+                    requires
+                        l__.wf(),
+                        self.pre(l__),
+                        t__ < l__.bdim,
+                        block_ran(*self, l__, mem0__, after__),
+                        #(mem0__.allocated().contains(self.#param_bufs.id()),)*
+                        #(after__.allocated().contains(self.#param_bufs.id()),)*
+                        #stored_in,
+                    ensures
+                        after__.mem(self.#p.id(), #index_in) == #value_in,
+                #steps
+            });
+            // on the host's side
+            let clause = |mem: &str| -> (String, String, String) {
+                (
+                    plain(conj(&host), mem),
+                    plain(host(&s.index), mem),
+                    plain(format!("({}) as u32", host(&o.value)), mem),
+                )
+            };
+            let (st, ix, va) = clause("(*old(dev))");
+            post_clauses.push(em.parse(&format!(
+                "forall|b__: nat, t__: nat| #![trigger Self::{cell}(b__, t__)] Self::{cell}(b__, t__) && b__ < grid_dim && t__ < block_dim && ({st}) ==> final(dev).mem({p}.id(), {ix}) == {va}"
+            )));
+            let (st, ix, va) = clause("mem0__");
+            post_proofs.push(em.parse(&format!(
+                "{{ assert forall|b__: nat, t__: nat| #[trigger] Self::{cell}(b__, t__) && b__ < grid_dim && t__ < block_dim && ({st}) implies dev.mem({p}.id(), {ix}) == {va} by {{ k.{holds}(block_of(run__@, grid_dim as nat, b__, block_dim as nat), before__, *dev, t__); }} }}"
+            )));
+        }
+    }
+    let launch_doc = format!("{}{}", launch_doc, values_doc);
+    let launch_body = if inferred.values.is_ok() {
+        quote! {
+            let ghost mem0__ = *dev;
+            #(#shared_allocs)*
+            let k = #name { #(#param_names,)* #(#shared_inits,)* };
+            let ghost before__ = *dev;
+            let run__ = launch_grid_v(dev, &k, grid_dim, block_dim);
+            proof {
+                #(#post_proofs)*
+            }
+        }
+    } else {
+        quote! {
+            #(#shared_allocs)*
+            let k = #name { #(#param_names,)* #(#shared_inits,)* };
+            launch_grid(dev, &k, grid_dim, block_dim);
+        }
+    };
+
     let body = &inferred.body;
     // The race obligations: one lemma per pair of accesses (check.rs), used by the two
     // obligations of the model. What is left of the obligations themselves is reported at
@@ -425,6 +638,8 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
 
             #(#sched_fns)*
 
+            #(#value_fns)*
+
             #[doc = #launch_doc]
             #[allow(unused_variables)]
             pub fn launch(dev: &mut Device, grid_dim: u32, block_dim: u32 #(, #launch_params)*)
@@ -432,10 +647,9 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                     #(#launch_requires)*
                 ensures
                     #allocated_after,
+                    #(#post_clauses,)*
             {
-                #(#shared_allocs)*
-                let k = #name { #(#param_names,)* #(#shared_inits,)* };
-                launch_grid(dev, &k, grid_dim, block_dim);
+                #launch_body
             }
         }
 
@@ -453,6 +667,8 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             }
 
             #(#sched_impls)*
+
+            #(#value_impls)*
 
             #race_proofs
         }

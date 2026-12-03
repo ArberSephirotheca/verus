@@ -17,6 +17,7 @@ pub mod fmt;
 pub mod infer;
 pub mod kernel;
 pub mod sym;
+pub mod values;
 
 pub use kernel::Error;
 
@@ -449,17 +450,73 @@ mod tests {
     }
 
     #[test]
-    fn a_loaded_value_that_nothing_uses_costs_nothing() {
-        // saxpy loads x[i] and y[i] and only stores what it computed from them
+    fn a_loaded_value_costs_a_proof_only_where_something_uses_it() {
+        // saxpy loads x[i] and y[i] and stores what it computed from them. What it stores is
+        // part of what the kernel promises about memory, so the body shows that the load
+        // from `x`, a buffer nobody stores to, is the value of the launch.
         let a = analysed(
             "kernel fn k(n: u32, x: &Buf, y: &Buf) {
                 let i = thread_idx();
                 if i < n { y[i] = x[i].wrapping_add(y[i]); }
             }",
         );
+        assert!(a.inferred.values.is_ok(), "{:?}", a.inferred.values.as_ref().err());
+        assert!(a.inferred.protocol.quiet.contains("x"));
+        // A kernel whose values the inference does not follow (a store in a loop) has
+        // nothing to show at a load that no barrier and no index depends on.
+        let a = analysed(
+            "kernel fn k(n: u32, x: &Buf, y: &Buf) {
+                for j in 0..n { y[thread_idx() * n + j] = x[j].wrapping_add(1); }
+            }",
+        );
+        assert!(a.inferred.values.is_err());
         assert!(a.inferred.protocol.quiet.is_empty());
         let body = quote::ToTokens::to_token_stream(&a.inferred.body).to_string();
         assert!(!body.contains("grid_quiescent"), "{}", body);
+    }
+
+    #[test]
+    fn what_a_kernel_computes() {
+        // every block rotates its slice of x into out, through a shared array
+        let a = analysed(
+            "kernel fn rotate(x: &Buf, out: &Buf) {
+                let s = shared_buf(64);
+                let base = block_idx() * block_dim();
+                s[thread_idx()] = x[base + thread_idx()];
+                sync_threads();
+                out[base + thread_idx()] = s[(thread_idx() + 1) % block_dim()];
+            }",
+        );
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        assert_eq!(plan.last, 1);
+        assert_eq!(plan.stores.len(), 2);
+        assert_eq!(plan.outputs.len(), 1);
+        // out after the launch: x before it, at the rotated index, loaded through `s`
+        let value = format!("{:?}", plan.outputs[0].value);
+        assert!(value.starts_with("Mem(\"x\""), "{}", value);
+        assert_eq!(plan.outputs[0].steps.len(), 2, "{:?}", plan.outputs[0].steps);
+        // the body shows the promise before the barrier and at its end
+        let body: String = quote::ToTokens::to_token_stream(&a.inferred.body)
+            .to_string()
+            .split_whitespace()
+            .collect();
+        assert_eq!(body.matches("self.next(").count(), 2, "{}", body);
+
+        // kernels outside the first stage keep the launch they had, and say why
+        let why =
+            |src: &str| analysed(src).inferred.values.err().expect("the values are not followed");
+        let w = why("kernel fn k(y: &Buf) { y[thread_idx()] = 1; sync_warp(); }");
+        assert!(w.contains("warp barrier"), "{}", w);
+        let w =
+            why("kernel fn k(n: u32, y: &Buf) { for j in 0..n { y[thread_idx() * n + j] = j; } }");
+        assert!(w.contains("inside a loop"), "{}", w);
+        let w = why("kernel fn k(y: &Buf) { y[thread_idx()] = 1; y[thread_idx()] = 2; }");
+        assert!(w.contains("two stores"), "{}", w);
+        // a load after the thread's own store to the buffer, in the same phase, has no name
+        let w = why(
+            "kernel fn k(y: &Buf, z: &Buf) { y[thread_idx()] = 1; z[thread_idx()] = y[thread_idx()]; }",
+        );
+        assert!(w.contains("does not know"), "{}", w);
     }
 
     #[test]

@@ -131,6 +131,21 @@ EXPERIMENTS = [
         ],
         "participation",
     ),
+    (
+        "value-not-what-is-stored",
+        "values/rotate.rs",
+        "the kernel is said to copy without rotating: the value of the store to `out`, the lemma for its cell "
+        "and the postcondition of the launch all say out[i] == x[i], and the proof in the body that the thread "
+        "leaves the promised value is left out",
+        [
+            ("l.run.at(self.s.id(), (((tid as int) + 1int) % (l.bdim as int)), 0nat, (1int) as nat) as int)) as u32 }",
+             "l.run.at(self.s.id(), (tid as int), 0nat, (1int) as nat) as int)) as u32 }", 1),
+            ("(((t__ as int) + 1int) % (l__.bdim as int))", "(t__ as int)", None),
+            ("(((t__ as int) + 1int) % (block_dim as int))", "(t__ as int)", None),
+            ("implies self.next(l__, 0, 1, buf__, i__, th__.leaves(buf__, i__),) by {", "implies true by {", 1),
+        ],
+        "values",
+    ),
 ]
 
 

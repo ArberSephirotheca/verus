@@ -93,6 +93,13 @@ KL10     rejected loads/flag_stored_same_phase.rs
 KL11     verifies loads/stored_trip_count.rs
 KL12     verifies loads/flag_per_block_store.rs
 KL13     rejected loads/warp_ordered_block_guard.rs
+# ---- values: what a kernel computes (RFC 0007). The launch has a postcondition, and the host writes the call
+KV1      verifies values/rotate.rs
+KV2      verifies values/add_in_place.rs
+KV3      verifies values/guarded_copy.rs
+KV4      verifies values/carried_local.rs
+KV5      rejected values/rotate_wrong_claim.rs
+KV6      verifies values/no_postcondition.rs
 # ---- unsupported: rejected by name (DESIGN rule 2)
 KU1      rejected unsupported/while_barrier.rs
 KU2      rejected unsupported/early_return.rs

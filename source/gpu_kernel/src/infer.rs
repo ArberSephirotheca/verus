@@ -38,6 +38,7 @@
 
 use crate::kernel::{Error, Kernel, ParamKind};
 use crate::sym::{self, CmpOp, Names, Sym, Ty, WrapOp, add, cmp, int, ite, mul, not, simp, sub};
+use crate::values::{self, Plan};
 use proc_macro2::Span;
 use quote::format_ident;
 use std::cell::RefCell;
@@ -583,6 +584,18 @@ struct Walker<'k> {
     scoped_log: Vec<ScopedLoad>,
     /// Later walks: the buffer of each and how its value is named; `None` in the first walk.
     scopes: Option<Rc<Vec<(String, Option<Scope>)>>>,
+    /// The walk for values (`crate::values`): every load has a name, also one from a cell
+    /// the kernel may store to (`Sym::At`). The protocol of that walk is thrown away.
+    value_mode: bool,
+    /// Walk for values: the buffers this thread has stored to since the last block barrier.
+    /// A load from one of them may return the thread's own store, and gets no name.
+    stored_now: HashSet<String>,
+    /// Walk for values: what each store stores, by write site.
+    value_log: Vec<(usize, Option<Val>)>,
+    /// Last walk: the kernel's values, if the inference follows them. The body then shows,
+    /// before every block barrier and at its end, that the thread keeps the promise of the
+    /// phase.
+    plan: Option<Rc<Plan>>,
 }
 
 /// The interval for which the value of a load is named, when the cell is one that the kernel
@@ -833,6 +846,55 @@ impl<'k> Walker<'k> {
 
     /// Record an access. Returns the site and the statement that shows the model where the
     /// access is in the footprint (the values of the loop variables).
+    /// Before a block barrier and at the end of the body, in a kernel with values: every
+    /// cell this thread may store to in block phase `bp` holds, when the thread leaves the
+    /// phase, a value that the kernel promises for it (`Protocol::next`). The promise is one
+    /// clause per store, "a cell this store may write holds the store's value, whichever
+    /// thread stores". A cell this thread may write is written by no other thread in the
+    /// phase (the kernel's own race proof, said once per store so that the clause of that
+    /// store finds it), so what is left is the clause of this thread's own store, and Verus
+    /// has seen that store.
+    fn keeps_promise(&mut self, bp: &Sym, span: Span) -> proc_macro2::TokenStream {
+        let Some(k) = bp.as_int() else {
+            self.err(
+                span,
+                "internal error: a block phase that is not a constant in a kernel with values",
+            );
+            return proc_macro2::TokenStream::new();
+        };
+        let stores: Vec<Ident> = match &self.plan {
+            Some(plan) => plan
+                .stores
+                .iter()
+                .filter(|s| s.bp == k)
+                .map(|s| Ident::new(&format!("wr_{}", s.site), span))
+                .collect(),
+            None => Vec::new(),
+        };
+        let bp = proc_macro2::Literal::i128_unsuffixed(k);
+        let th = Ident::new(TH, span);
+        quote::quote_spanned! {span=>
+            proof {
+                let l__ = #th@.launch;
+                let t__ = #th@.tid;
+                assert forall|buf__: nat, i__: int, q__: nat| #[trigger] self.wr(l__, 0, #bp, q__, t__, buf__, i__) implies self.next(
+                    l__,
+                    0,
+                    #bp,
+                    buf__,
+                    i__,
+                    #th.leaves(buf__, i__),
+                ) by {
+                    #(
+                        assert forall|t2__: nat, q2__: nat| t2__ < l__.bdim && t2__ != t__ && #[trigger] self.#stores(l__, 0, #bp, q2__, t2__, buf__, i__) implies false by {
+                            self.race_free(l__, t__, 0, #bp, q__, t2__, 0, #bp, q2__, buf__, i__);
+                        }
+                    )*
+                }
+            }
+        }
+    }
+
     fn site(
         &mut self,
         mode: Mode,
@@ -936,6 +998,7 @@ impl<'k> Walker<'k> {
                 self.c.bpc = add(self.c.bpc.clone(), int(1));
                 if ev == Ev::Sync {
                     self.c.bp = add(self.c.bp.clone(), int(1));
+                    self.stored_now.clear();
                 }
             }
             Level::Warp => {
@@ -1166,7 +1229,19 @@ impl<'k> Walker<'k> {
                         if self.read_only(&buf) {
                             Some(Sym::Load(buf.clone(), Box::new(v.sym.clone())))
                         } else {
-                            self.scoped_load(&buf, &v.sym)
+                            let scoped = self.scoped_load(&buf, &v.sym);
+                            if scoped.is_none()
+                                && self.value_mode
+                                && !self.stored_now.contains(&buf)
+                            {
+                                Some(Sym::At(
+                                    buf.clone(),
+                                    Box::new(v.sym.clone()),
+                                    Box::new(self.c.bp.clone()),
+                                ))
+                            } else {
+                                scoped
+                            }
                         }
                     }
                     _ => None,
@@ -1251,9 +1326,27 @@ impl<'k> Walker<'k> {
                                 "a barrier or warp collective inside the index of a store",
                             );
                         }
-                        self.expr(&mut a.right);
+                        let stored_value = self.expr(&mut a.right);
                         let index = self.expr(&mut ix.index);
-                        let (_, witness) = self.site(Mode::Write, buf.clone(), index, span);
+                        let (site, witness) = self.site(Mode::Write, buf.clone(), index, span);
+                        if self.value_mode {
+                            self.value_log.push((site, stored_value));
+                            self.stored_now.insert(buf.clone());
+                        }
+                        // The value as the promise of the phase states it: products in
+                        // either order, as for an index.
+                        let value_hints = match self.plan.clone() {
+                            Some(plan) => match plan.stores.iter().find(|s| s.site == site) {
+                                Some(s) => self.product_hints(std::slice::from_ref(&s.value), span),
+                                None => proc_macro2::TokenStream::new(),
+                            },
+                            None => proc_macro2::TokenStream::new(),
+                        };
+                        let value_hints = if value_hints.is_empty() {
+                            value_hints
+                        } else {
+                            quote::quote_spanned! {span=> proof { #value_hints } }
+                        };
                         let n = self.fresh;
                         self.fresh += 1;
                         let (idx, val) = (
@@ -1266,6 +1359,7 @@ impl<'k> Walker<'k> {
                             let #val = #value_expr;
                             let #idx = #index_expr;
                             #witness
+                            #value_hints
                             #b.write(#idx, #val, #th);
                         }};
                         return None;
@@ -1575,10 +1669,20 @@ impl<'k> Walker<'k> {
                 for a in c.args.iter_mut() {
                     self.expr(a);
                 }
+                let phase = self.c.bp.clone();
                 self.event(ev, span);
                 let method = Ident::new(q, span);
                 let args = c.args.iter();
-                *e = parse_quote_spanned! {span=> #th.#method(#(#args),*)};
+                let call: Expr = parse_quote_spanned! {span=> #th.#method(#(#args),*)};
+                *e = if ev == Ev::Sync && self.plan.is_some() {
+                    let keeps = self.keeps_promise(&phase, span);
+                    parse_quote_spanned! {span=> {
+                        #keeps
+                        #call
+                    }}
+                } else {
+                    call
+                };
                 None
             }
             Some("shared_buf") => {
@@ -2772,6 +2876,8 @@ fn early_exits(stmts: Vec<Stmt>) -> Vec<Stmt> {
 pub struct Inferred {
     pub protocol: Protocol,
     pub body: Block,
+    /// The kernel's values (`crate::values`), or why the inference does not follow them.
+    pub values: Result<Plan, String>,
 }
 
 pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
@@ -2816,6 +2922,10 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         scoped_seq: 0,
         scoped_log: Vec::new(),
         scopes,
+        value_mode: false,
+        stored_now: HashSet::new(),
+        value_log: Vec::new(),
+        plan: None,
     };
     // Walk 1, on a copy: of the loads from cells the kernel may store to, which does a
     // barrier or a collective depend on, and for which interval is each of those named?
@@ -2831,14 +2941,39 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     first.proto.warp = std::mem::take(&mut first.warp_sched);
     let mut used = first.printed.borrow().clone();
     loads_of(&first.proto, &mut used);
+    // The walk for values, on a copy: what does every store store, with every load named?
+    let plan = {
+        let mut v = walker(Some(scopes.clone()), None);
+        v.value_mode = true;
+        v.block(&mut body.clone());
+        let log: Vec<(usize, Option<(Sym, Ty)>)> = std::mem::take(&mut v.value_log)
+            .into_iter()
+            .map(|(site, value)| (site, value.map(|x| (x.sym, x.ty))))
+            .collect();
+        values::plan(kernel, &first.proto, &first.c.bp, &v.proto, &log, v.errors.is_empty())
+    };
+    if let Ok(p) = &plan {
+        used.extend(p.loads.iter().cloned());
+    }
     // Walk 3: the same, with the proof at each load of one of those values.
     let mut w = walker(Some(scopes), Some(Rc::new(used)));
+    w.plan = plan.as_ref().ok().cloned().map(Rc::new);
     w.block(&mut body);
+    if w.plan.is_some() {
+        // the promise of the last phase
+        let span = kernel.name.span();
+        let phase = w.c.bp.clone();
+        let keeps = w.keeps_promise(&phase, span);
+        if let Some(Stmt::Expr(_, semi @ None)) = body.stmts.last_mut() {
+            *semi = Some(Default::default());
+        }
+        body.stmts.push(parse_quote_spanned! {span=> #keeps });
+    }
     let _ = w.kernel;
     if !w.errors.is_empty() {
         return Err(w.errors);
     }
     w.proto.block = std::mem::take(&mut w.block_sched);
     w.proto.warp = std::mem::take(&mut w.warp_sched);
-    Ok(Inferred { protocol: w.proto, body })
+    Ok(Inferred { protocol: w.proto, body, values: plan })
 }
