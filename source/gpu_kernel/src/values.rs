@@ -29,6 +29,9 @@ pub struct Store {
     pub bp: i128,
     pub index: Sym,
     pub guards: Vec<Sym>,
+    /// The variables of the counted loops around the store (indices into the protocol's
+    /// binders): none, or the one variable of a plain `for` loop.
+    pub binders: Vec<usize>,
     /// What the storing thread stores, every load named by the memory it reads.
     pub value: Sym,
     /// The buffer is an argument of the kernel (a global buffer), not a shared array.
@@ -39,9 +42,9 @@ pub struct Store {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
     /// Thread `thread` stored to cell `index` of `buf` in block phase `bp`, at write site
-    /// `site`, and is the only thread of the block that may have: the cell holds the value
-    /// of that store when the phase ends.
-    Stored { site: usize, buf: String, bp: i128, thread: Sym, index: Sym },
+    /// `site` (in the iteration `vars` of the loops around it), and is the only thread of
+    /// the block that may have: the cell holds the value of that store when the phase ends.
+    Stored { site: usize, buf: String, bp: i128, thread: Sym, index: Sym, vars: Vec<Sym> },
     /// No thread of the block stores to `buf` in block phase `bp`: the cell is unchanged.
     Kept { buf: String, bp: i128, index: Sym },
 }
@@ -149,6 +152,12 @@ impl Resolver<'_> {
                         Sym::Mem(buf.clone(), Box::new(i))
                     }
                     Some(s) => {
+                        if !s.binders.is_empty() {
+                            return Err(format!(
+                                "a load from `{}` after a store to it in a loop (which iteration of which thread stored to the cell is not worked out yet)",
+                                buf
+                            ));
+                        }
                         let Some(w) = sym::thread_of(&s.index, &i) else {
                             return Err(format!(
                                 "a load from `{}`: the thread that stored to the cell is not found (the index of the store is not `e + thread_idx()`)",
@@ -166,6 +175,7 @@ impl Resolver<'_> {
                             bp: s.bp,
                             thread: w.clone(),
                             index: i.clone(),
+                            vars: Vec::new(),
                         });
                         for q in (s.bp + 1)..p {
                             self.step(Step::Kept { buf: buf.clone(), bp: q, index: i.clone() });
@@ -240,8 +250,26 @@ pub fn plan(
     let is_param = |b: &str| kernel.params.iter().any(|p| p.kind == ParamKind::Buf && p.name == b);
     let mut stores: Vec<Store> = Vec::new();
     for s in proto.sites.iter().filter(|s| s.mode == Mode::Write) {
-        if !s.binders.is_empty() {
-            return Err(format!("a store to `{}` inside a loop", s.buf));
+        // a store in a loop: one plain `for` loop, and two iterations store to two cells
+        match s.binders.as_slice() {
+            [] => {}
+            [b] => {
+                let binder = &proto.binders[*b];
+                if !binder.plain || binder.lo.is_none() || binder.hi.is_none() {
+                    return Err(format!(
+                        "a store to `{}` inside a loop that is not `for v in lo..hi` with known bounds",
+                        s.buf
+                    ));
+                }
+                let coeff = s.index.as_ref().and_then(|ix| sym::var_coeff(ix, *b));
+                if coeff.is_none() {
+                    return Err(format!(
+                        "a store to `{}` inside a loop, at an index that is not `c * v + e` for the loop variable `v` and a constant `c`",
+                        s.buf
+                    ));
+                }
+            }
+            _ => return Err(format!("a store to `{}` inside nested loops", s.buf)),
         }
         let Some(index) = s.index.clone() else {
             return Err(format!("a store to `{}` at an index the inference does not know", s.buf));
@@ -249,6 +277,15 @@ pub fn plan(
         let (Some(bp), Some(0)) = (s.bp.as_int(), s.wp.as_int()) else {
             return Err(format!("a store to `{}` in a phase that is not a constant", s.buf));
         };
+        if s.guards
+            .iter()
+            .any(|g| g.mentions(&|x| matches!(x, Sym::Var(v) if !s.binders.contains(v))))
+        {
+            return Err(format!(
+                "a store to `{}` under a condition on the variable of another loop",
+                s.buf
+            ));
+        }
         if loaded(&index) || s.guards.iter().any(loaded) {
             return Err(format!(
                 "a store to `{}` whose index or condition depends on a loaded value",
@@ -266,7 +303,9 @@ pub fn plan(
         };
         let mut bad: Option<String> = None;
         value.walk(&mut |x| match x {
-            Sym::Var(_) => bad = Some("a loop variable".into()),
+            Sym::Var(v) if !s.binders.contains(v) => {
+                bad = Some("the variable of another loop".into())
+            }
             Sym::BlockLoad(..) | Sym::WarpLoad(..) => {
                 bad = Some("a loaded value that a barrier or a collective depends on".into())
             }
@@ -293,6 +332,7 @@ pub fn plan(
             bp,
             index,
             guards: s.guards.clone(),
+            binders: s.binders.clone(),
             value,
             param: is_param(&s.buf),
         });
@@ -312,6 +352,14 @@ pub fn plan(
         }
         let mut r =
             Resolver { stores: &stores, is_param: &is_param, steps: Vec::new(), conds: Vec::new() };
+        // the iteration is one of the loop's, and the store's conditions hold
+        for b in &s.binders {
+            let binder = &proto.binders[*b];
+            if let (Some(lo), Some(hi)) = (&binder.lo, &binder.hi) {
+                r.cond(cmp(CmpOp::Le, lo.clone(), Sym::Var(*b)));
+                r.cond(cmp(CmpOp::Lt, Sym::Var(*b), hi.clone()));
+            }
+        }
         for g in &s.guards {
             r.cond(g.clone());
         }
@@ -321,6 +369,7 @@ pub fn plan(
             bp: s.bp,
             thread: Sym::Tid,
             index: s.index.clone(),
+            vars: s.binders.iter().map(|b| Sym::Var(*b)).collect(),
         });
         for q in (s.bp + 1)..=last {
             r.step(Step::Kept { buf: s.buf.clone(), bp: q, index: s.index.clone() });

@@ -162,6 +162,8 @@ pub struct Binder {
     /// For a variable without an upper bound of its own (the iteration count of a loop
     /// with a step): a value it stays below, for tools that enumerate it.
     pub below: Option<Sym>,
+    /// The variable of `for v in lo..hi`: it takes every value from `lo` to `hi`, once.
+    pub plain: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -596,6 +598,12 @@ struct Walker<'k> {
     /// before every block barrier and at its end, that the thread keeps the promise of the
     /// phase.
     plan: Option<Rc<Plan>>,
+    /// Last walk, kernel with values: what is known about the thread's stores of the
+    /// current block phase (specification text over the body's names), for the invariants
+    /// of the loops that follow: after a store, its cell is among the thread's stores.
+    coverage: Vec<String>,
+    /// The buffers the thread has stored to in the current block phase.
+    phase_bufs: Vec<String>,
 }
 
 /// The interval for which the value of a load is named, when the cell is one that the kernel
@@ -846,14 +854,37 @@ impl<'k> Walker<'k> {
 
     /// Record an access. Returns the site and the statement that shows the model where the
     /// access is in the footprint (the values of the loop variables).
+    /// Walk for values: a loop may load in one iteration what it stored in another, so a
+    /// load from a buffer that the loop stores to gets no name.
+    fn note_loop_stores(&mut self, e: &Expr) {
+        if self.value_mode {
+            let mut st = Stored::default();
+            st.visit_expr(e);
+            self.stored_now.extend(st.0);
+        }
+    }
+
+    /// A value inside the kernel body, with the loop variable `v` under another name (for a
+    /// statement about every iteration).
+    fn body_text_at(&self, s: &Sym, v: usize, name: &str) -> String {
+        let binders = &self.proto.binders;
+        let var = |w: usize| if w == v { name.to_string() } else { binders[w].exec.to_string() };
+        let launch = format!("{}@.launch", TH);
+        let tid = format!("{}@.tid", TH);
+        sym::verus(
+            s,
+            &Names { launch: &launch, tid: &tid, warp: None, var: &var, param_prefix: "self." },
+        )
+    }
+
     /// Before a block barrier and at the end of the body, in a kernel with values: every
     /// cell this thread may store to in block phase `bp` holds, when the thread leaves the
-    /// phase, a value that the kernel promises for it (`Protocol::next`). The promise is one
-    /// clause per store, "a cell this store may write holds the store's value, whichever
-    /// thread stores". A cell this thread may write is written by no other thread in the
-    /// phase (the kernel's own race proof, said once per store so that the clause of that
-    /// store finds it), so what is left is the clause of this thread's own store, and Verus
-    /// has seen that store.
+    /// phase, a value that the kernel promises for it (`Protocol::next`). The promise is,
+    /// for every thread that may store to the cell, what that thread's stores promise
+    /// (`mine`). Another thread cannot store to a cell this thread may store to (the
+    /// kernel's own race proof). For this thread, the cell is among its stores, and
+    /// everything it stored is what its stores promise: Verus has seen the stores, and the
+    /// loops carry both facts in their invariants.
     fn keeps_promise(&mut self, bp: &Sym, span: Span) -> proc_macro2::TokenStream {
         let Some(k) = bp.as_int() else {
             self.err(
@@ -861,15 +892,6 @@ impl<'k> Walker<'k> {
                 "internal error: a block phase that is not a constant in a kernel with values",
             );
             return proc_macro2::TokenStream::new();
-        };
-        let stores: Vec<Ident> = match &self.plan {
-            Some(plan) => plan
-                .stores
-                .iter()
-                .filter(|s| s.bp == k)
-                .map(|s| Ident::new(&format!("wr_{}", s.site), span))
-                .collect(),
-            None => Vec::new(),
         };
         let bp = proc_macro2::Literal::i128_unsuffixed(k);
         let th = Ident::new(TH, span);
@@ -885,11 +907,18 @@ impl<'k> Walker<'k> {
                     i__,
                     #th.leaves(buf__, i__),
                 ) by {
-                    #(
-                        assert forall|t2__: nat, q2__: nat| t2__ < l__.bdim && t2__ != t__ && #[trigger] self.#stores(l__, 0, #bp, q2__, t2__, buf__, i__) implies false by {
+                    assert forall|t2__: nat, q2__: nat| t2__ < l__.bdim && #[trigger] self.wr(l__, 0, #bp, q2__, t2__, buf__, i__) implies self.mine(
+                        l__,
+                        t2__,
+                        #bp,
+                        buf__,
+                        i__,
+                        #th.leaves(buf__, i__),
+                    ) by {
+                        if t2__ != t__ {
                             self.race_free(l__, t__, 0, #bp, q__, t2__, 0, #bp, q2__, buf__, i__);
                         }
-                    )*
+                    }
                 }
             }
         }
@@ -999,6 +1028,8 @@ impl<'k> Walker<'k> {
                 if ev == Ev::Sync {
                     self.c.bp = add(self.c.bp.clone(), int(1));
                     self.stored_now.clear();
+                    self.coverage.clear();
+                    self.phase_bufs.clear();
                 }
             }
             Level::Warp => {
@@ -1354,6 +1385,35 @@ impl<'k> Walker<'k> {
                             Ident::new(&format!("val__{}", n), span),
                         );
                         let (b, th) = (Ident::new(&buf, span), Ident::new(TH, span));
+                        // What the thread's stores of the phase are, for the loops that
+                        // follow (their invariants have to carry it).
+                        let mut promised = proc_macro2::TokenStream::new();
+                        if let Some(plan) = self.plan.clone() {
+                            if let Some(s) = plan.stores.iter().find(|s| s.site == site) {
+                                if !self.phase_bufs.contains(&buf) {
+                                    self.phase_bufs.push(buf.clone());
+                                }
+                                if s.binders.is_empty() {
+                                    let fact = format!(
+                                        "self.wr_{k}_at({th}@.launch, {th}@.tid) ==> {th}.stores().contains_key((self.{buf}.id(), {idx}))",
+                                        k = site,
+                                        th = TH,
+                                        idx = self.body_text(&s.index)
+                                    );
+                                    self.coverage.push(fact);
+                                } else {
+                                    // In a loop: this store keeps the promise for its own
+                                    // cell (two iterations store to two cells). Said here,
+                                    // so that the invariant of the loop finds it.
+                                    let bp = proc_macro2::Literal::i128_unsuffixed(s.bp);
+                                    promised = quote::quote_spanned! {span=>
+                                        proof {
+                                            assert(self.mine(#th@.launch, #th@.tid, #bp, self.#b.id(), #idx as int, #val));
+                                        }
+                                    };
+                                }
+                            }
+                        }
                         let (index_expr, value_expr) = (&ix.index, &a.right);
                         *e = parse_quote_spanned! {span=> {
                             let #val = #value_expr;
@@ -1361,6 +1421,7 @@ impl<'k> Walker<'k> {
                             #witness
                             #value_hints
                             #b.write(#idx, #val, #th);
+                            #promised
                         }};
                         return None;
                     }
@@ -1402,10 +1463,12 @@ impl<'k> Walker<'k> {
                 self.block(&mut b.block)
             }
             Expr::ForLoop(_) => {
+                self.note_loop_stores(e);
                 self.for_loop(e);
                 None
             }
             Expr::While(_) => {
+                self.note_loop_stores(e);
                 self.while_loop(e);
                 None
             }
@@ -2212,6 +2275,7 @@ impl<'k> Walker<'k> {
             lo: lo_sym.clone(),
             hi: hi_sym.clone(),
             below: None,
+            plain: true,
         };
 
         let level = if levels.any() { Some(levels.coarsest()) } else { None };
@@ -2328,6 +2392,50 @@ impl<'k> Walker<'k> {
         let h = head.clone().unwrap_or_else(|| self.c.clone());
         invariants.push(self.state_invariant(&h, span));
         invariants.append(&mut induction_invariants);
+        // A kernel with values and stores in this loop: what the loop keeps true of the
+        // thread's stores of the block phase.
+        if let (Some(plan), None) = (self.plan.clone(), &head) {
+            let here: Vec<&values::Store> =
+                plan.stores.iter().filter(|s| s.binders == [this_loop]).collect();
+            if !here.is_empty() {
+                let bp = self.c.bp.as_int().unwrap_or(0);
+                let mut texts: Vec<String> = Vec::new();
+                // everything stored is what the thread's stores promise
+                texts.push(format!(
+                    "forall|buf__: nat, i__: int| #![trigger {th}.stores().contains_key((buf__, i__))] {th}.stores().contains_key((buf__, i__)) ==> self.mine({th}@.launch, {th}@.tid, {bp}, buf__, i__, {th}.stores()[(buf__, i__)])",
+                    th = TH
+                ));
+                // nothing is stored to a buffer the thread has no store to in this phase
+                let bufs: String = self
+                    .phase_bufs
+                    .iter()
+                    .map(|b| format!("buf__ == self.{}.id()", b))
+                    .collect::<Vec<_>>()
+                    .join(" || ");
+                texts.push(format!(
+                    "forall|buf__: nat, i__: int| #![trigger {th}.stores().contains_key((buf__, i__))] {th}.stores().contains_key((buf__, i__)) ==> ({bufs})",
+                    th = TH
+                ));
+                // the cells of the stores before the loop, and of its iterations so far
+                texts.extend(self.coverage.iter().cloned());
+                for s in &here {
+                    let idx = self.body_text_at(&s.index, this_loop, "j__");
+                    let fact = |upto: &str| {
+                        format!(
+                            "forall|j__: int| #![trigger self.wr_{k}_at({th}@.launch, {th}@.tid, j__)] self.wr_{k}_at({th}@.launch, {th}@.tid, j__){upto} ==> {th}.stores().contains_key((self.{b}.id(), {idx}))",
+                            k = s.site,
+                            th = TH,
+                            b = s.buf
+                        )
+                    };
+                    texts.push(fact(&format!(" && j__ < ({} as int)", var)));
+                    self.coverage.push(fact(""));
+                }
+                for t in texts {
+                    invariants.push(parse_expr(&t, span, &mut self.errors));
+                }
+            }
+        }
         if let Some(inv) = &mut f.invariant {
             for mut user in inv.exprs.exprs.iter().cloned() {
                 self.spec(&mut user);
@@ -2447,6 +2555,7 @@ impl<'k> Walker<'k> {
                     lo: Some(int(0)),
                     hi: None,
                     below: hi_sym.clone(),
+                    plain: false,
                 });
                 let value = add(lo.sym.clone(), mul(Sym::Var(b), step.sym.clone()));
                 let next = value.subst(b, &add(Sym::Var(b), int(1)));
@@ -2693,6 +2802,7 @@ impl<'k> Walker<'k> {
             lo: Some(int(0)),
             hi: Some(int(trips as i128)),
             below: None,
+            plain: false,
         };
         // the variable in iteration k (and, at k == trips, after the loop)
         let mut table = int(values[trips]);
@@ -2928,6 +3038,8 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         stored_now: HashSet::new(),
         value_log: Vec::new(),
         plan: None,
+        coverage: Vec::new(),
+        phase_bufs: Vec::new(),
     };
     // Walk 1, on a copy: of the loads from cells the kernel may store to, which does a
     // barrier or a collective depend on, and for which interval is each of those named?

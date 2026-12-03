@@ -112,8 +112,12 @@ without a postcondition, and the documentation of its `launch` says which point 
 - The number of block barriers is a constant: no barrier under a condition or in a loop.
 - No warp barrier (the model's rule is silent about a cell that two lanes of a warp store to
   on the two sides of one).
-- No store in a loop, and at most one store to a buffer in a block phase (one store in all,
-  for a buffer argument).
+- At most one store to a buffer in a block phase (one store in all, for a buffer argument).
+- A store in a loop (second stage): the loop is one plain `for v in lo..hi` with known
+  bounds and without barriers or collectives, not nested in another, and the index of the
+  store is `c * v + e` with a constant `c` that is not zero, so that two iterations store
+  to two cells. A load in such a loop from a buffer that the loop stores to has no name
+  (it may return what another iteration stored).
 - The index and the condition of a store do not depend on a loaded value.
 - The stored value is one the inference follows: built from loads, the launch, the thread
   and the parameters by the operations it knows. A local assigned in a loop is not; a load
@@ -123,10 +127,11 @@ without a postcondition, and the documentation of its `launch` says which point 
   an earlier block phase (through any number of phases in which nobody stores to the
   buffer), and the thread that stored is found if the index of that store is
   `e + thread_idx()`. A load from a shared array that no store precedes has no value to
-  follow back to.
+  follow back to, and a load is not yet followed back to a store in a loop (which iteration
+  of which thread stored to the cell is not worked out).
 
 Also not yet: an `ensures` written by the author (it is not accepted on a kernel); kinds B
-and C.
+and C; for a store in a loop, that the cells no iteration stores to hold what they held.
 
 What every kernel gets, followed or not: its `launch` says that a buffer argument the kernel
 has no store to holds what it held. So a host can chain launches: what it knows about an
@@ -143,6 +148,61 @@ addition that a cell of a buffer it stores to which no thread stores to holds wh
 4. Kind C: the names for memory in specifications; cells of type `f32` and of the 16-bit
    types come with it, because the kernel that needs kind C is flash attention.
 
+## Kinds B and C: what the author would write (proposal, not decided)
+
+The first two stages need nothing from the author. Kinds B and C do, and how it is written
+is a choice for the maintainer. The proposal, on the two examples that the model's suite has
+by hand (`gpu/tests/model/phase_memory/p2_reduction.rs`, a tree reduction;
+`gpu/tests/model/grid_memory/gp4_rounds_per_block.rs`, a number of rounds loaded from
+memory):
+
+```rust
+kernel fn sum8(x: &Buf, out: &Buf)
+    requires
+        grid_dim() == 1, block_dim() == 8, 8 <= x.len(), 1 <= out.len(),
+    ensures
+        out[0] == tree8(|i: int| old(x)[i]) by {
+            // the author's proof that the rounds add up to this
+        }
+{
+    let s = shared_buf(8);
+    s[thread_idx()] = x[thread_idx()];
+    sync_threads();
+    for r in 0..3 {
+        let stride = 4 >> r;
+        if thread_idx() < stride {
+            s[thread_idx()] = s[thread_idx()].wrapping_add(s[thread_idx() + stride]);
+        }
+        sync_threads();
+    }
+    if thread_idx() == 0 {
+        out[0] = s[0];
+    }
+}
+```
+
+1. **`ensures` on a kernel is a statement about one block**: what the block's cells hold
+   after its last phase (`out[e]`), in terms of the buffers before the launch (`old(x)[e]`)
+   and of the launch (`block_idx()`, ...). The `launch` then says it of every block.
+2. **Its proof, where the solver does not find it, follows the clause in `by { }`.** In it,
+   `at(buf, p)[i]` is the cell when the block enters block phase `p`, and the facts of the
+   stores are in scope as statements about every thread and iteration: for the store in the
+   loop above, "for r in 0..3 and t < stride(r): `at(s, r + 2)[t]` is `at(s, r + 1)[t]` plus
+   `at(s, r + 1)[t + stride(r)]`", and "a cell that no thread stores to in phase p is the
+   same in `at(buf, p + 1)` and `at(buf, p)`". The author adds what an induction needs
+   (helper lemmas over `at`). The alternative is a separate proof function with a signature
+   the expansion dictates; `by` keeps the claim and its proof in one place.
+3. **A value kept in a local across barriers (kind C) is named by a loop invariant of the
+   form `local == e`**, where `e` may use `entry(buf)[i]` and `old(buf)[i]`. Verus checks the
+   invariant like any other; the inference takes `e` as what the local holds at the head of
+   an iteration, and from there on follows it as in kind A. Nothing is written at the store.
+
+What the expansion has to learn for it: block phases that depend on a loop variable in the
+promise and in the proofs before the barriers (the walk has them already as values); what
+the thread's stores are at the head of a loop with barriers, including stores after the
+last barrier of the body, which belong to the phase the next iteration starts in; and the
+translation of `at`, `entry` and `old`.
+
 ## Decided by the maintainer (2026-12-02)
 
 - The postcondition that the expansion derives is always there, with or without an
@@ -153,22 +213,27 @@ addition that a cell of a buffer it stores to which no thread stores to holds wh
 
 ## State
 
-2026-12-02: the first stage (kind A) is in the expansion.
+2026-12-02: the first two stages (kind A, and stores in loops) are in the expansion.
 
 - `source/gpu_kernel/src/values.rs` decides whether a kernel is followed and works out, for
   every store to a buffer argument, the cell after the launch in terms of the device before.
   The inference gets the values of the stores from one more walk of the body, in which a
   load from a buffer the kernel stores to has a name (`Sym::At`, the model's `run.at`); the
   protocol of that walk is thrown away, so nothing about footprints and schedules changes.
-- The expansion of a followed kernel has the parts of the table above, and `launch` calls
-  `launch_grid_v`. Of the 93 cases the suite had then, 25 have a kernel that is followed; the
-  others fall back, most often because the number of barriers is not a constant (21), for a
-  warp barrier (9), a stored value the inference does not follow (9) or a store in a loop
-  (8). No case changed its verdict.
-- Cases `values/` (KV1 to KV9): a rotation per block through a shared array, an update in
+- The expansion of a followed kernel has the parts of the table above. The promise is
+  stated through `mine`: what the stores of one thread promise for a cell; `next` says it of
+  every thread that may store to the cell. In the body the thread shows before every barrier
+  and at the end that each cell it may store to is among its stores and that everything it
+  stored is what its stores promise. A loop with a store carries both in its invariant
+  (the cells of the iterations so far; the promise for everything stored so far).
+- For a store in a loop the postcondition of `launch` is per block, thread and iteration,
+  and `NAME::BUF_cell(b, t, v)` names the cell of iteration `v`.
+- Every `launch` calls `launch_grid_v` and says which buffers hold what they held.
+- Cases `values/` (KV1 to KV11): a rotation per block through a shared array, an update in
   place, a store under a condition, a value kept in a local across the barrier, a host that
   claims another value (rejected), a kernel that is not followed, two launches of which the
-  second works on what the first left, a cell that no thread stores to, and the input of a
-  kernel that is not followed. A tamper experiment
-  (`value-not-what-is-stored`): an expansion that says, consistently, that the kernel copies
-  without rotating, and leaves out the proof in the body, is rejected by the model.
+  second works on what the first left, a cell that no thread stores to, the input of a
+  kernel that is not followed, a row filled in a loop, a row copied in a loop. A tamper
+  experiment (`value-not-what-is-stored`): an expansion that says, consistently, that the
+  kernel copies without rotating, and leaves out the proof in the body, is rejected by the
+  model.
