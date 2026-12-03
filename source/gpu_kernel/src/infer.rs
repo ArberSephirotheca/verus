@@ -2878,6 +2878,8 @@ pub struct Inferred {
     pub body: Block,
     /// The kernel's values (`crate::values`), or why the inference does not follow them.
     pub values: Result<Plan, String>,
+    /// The block phase in which every thread ends: the number of block barriers it executes.
+    pub last_bp: Sym,
 }
 
 pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
@@ -2975,5 +2977,6 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     }
     w.proto.block = std::mem::take(&mut w.block_sched);
     w.proto.warp = std::mem::take(&mut w.warp_sched);
-    Ok(Inferred { protocol: w.proto, body, values: plan })
+    let last_bp = w.c.bp.clone();
+    Ok(Inferred { protocol: w.proto, body, values: plan, last_bp })
 }

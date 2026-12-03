@@ -126,7 +126,12 @@ let b = dev.download(&out, 3);           // known: x[2] as uploaded
 
 The author writes nothing for it. A kernel that is outside this (a store in a loop, a
 barrier under a condition, a warp barrier, a stored value the inference does not follow)
-is checked as before; its `launch` has no such postcondition and its documentation says why.
+is checked as before; its `launch` has no such clause and its documentation says why.
+
+The `launch` of every kernel says that a buffer argument the kernel has no store to holds
+what it held, and that of a followed kernel says the same of every cell that no thread
+stores to. A host can therefore launch one kernel on what another left
+(`gpu/tests/kernels/values/chained.rs`).
 
 **What a kernel file needs.** `use crate::gpu::*; use vstd::prelude::*;` (the expansion
 names the model's items without a path), and to be checked under the kernel profile

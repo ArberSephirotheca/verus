@@ -385,8 +385,8 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
     let mut post_clauses: Vec<Expr> = Vec::new();
     let mut post_proofs: Vec<Expr> = Vec::new();
     let values_doc = match &inferred.values {
-        Ok(_) => " Its postcondition says, for every store of the kernel to a buffer argument, what the device holds in the cell that thread `t__` of block `b__` stores to, in terms of the device before the launch. `assert(K::BUF_cell(b, t))` asks it about one cell.".to_string(),
-        Err(why) => format!(" It has no postcondition about what the buffers hold afterwards: the kernel has {}.", why),
+        Ok(_) => " Its postcondition says, for every store of the kernel to a buffer argument, what the device holds in the cell that thread `t__` of block `b__` stores to, in terms of the device before the launch (`assert(K::BUF_cell(b, t))` asks it about one cell), and that every other cell of the buffer arguments holds what it held.".to_string(),
+        Err(why) => format!(" Its postcondition says that a buffer argument the kernel has no store to holds what it held. It says nothing about the buffers the kernel stores to: the kernel has {}.", why),
     };
     if let Ok(plan) = &inferred.values {
         let no_var = |_: usize| "internal_error_loop_variable".to_string();
@@ -459,17 +459,11 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
         } else {
             next_clauses.join(" && ")
         });
-        let last = proc_macro2::Literal::i128_unsuffixed(plan.last);
         value_impls.push(quote! {
             /// The promise of every block phase: a cell that a store of the kernel may write
             /// holds the value of that store.
             open spec fn next(&self, l: Launch, cp: nat, bp: nat, buf: nat, i: int, v: u32) -> bool {
                 #next_body
-            }
-
-            /// The number of block barriers.
-            open spec fn last_phase(&self, l: Launch) -> Option<nat> {
-                Some(#last)
             }
         });
         // The postcondition speaks about the block and the thread by plain names
@@ -567,25 +561,56 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             post_proofs.push(em.parse(&format!(
                 "{{ assert forall|b__: nat, t__: nat| #[trigger] Self::{cell}(b__, t__) && b__ < grid_dim && t__ < block_dim && ({st}) implies dev.mem({p}.id(), {ix}) == {va} by {{ k.{holds}(block_of(run__@, grid_dim as nat, b__, block_dim as nat), before__, *dev, t__); }} }}"
             )));
+            // A cell of the buffer that no thread stores to holds what it held.
+            let guards = |mem: &str| -> String {
+                if s.guards.is_empty() {
+                    "true".to_string()
+                } else {
+                    plain(s.guards.iter().map(&host).collect::<Vec<_>>().join(" && "), mem)
+                }
+            };
+            let (gd, ix) = (guards("(*old(dev))"), plain(host(&s.index), "(*old(dev))"));
+            post_clauses.push(em.parse(&format!(
+                "forall|i__: int| #![trigger final(dev).mem({p}.id(), i__)] (forall|b__: nat, t__: nat| #![trigger Self::{cell}(b__, t__)] Self::{cell}(b__, t__) && b__ < grid_dim && t__ < block_dim && ({gd}) ==> {ix} != i__) ==> final(dev).mem({p}.id(), i__) == old(dev).mem({p}.id(), i__)"
+            )));
+            let (gd, ix) = (guards("mem0__"), plain(host(&s.index), "mem0__"));
+            post_proofs.push(em.parse(&format!(
+                "{{ assert forall|i__: int| (forall|b__: nat, t__: nat| #![trigger Self::{cell}(b__, t__)] Self::{cell}(b__, t__) && b__ < grid_dim && t__ < block_dim && ({gd}) ==> {ix} != i__) implies #[trigger] dev.mem({p}.id(), i__) == mem0__.mem({p}.id(), i__) by {{ assert forall|b__: nat| b__ < grid_dim implies never_writes(k, #[trigger] block_of(run__@, grid_dim as nat, b__, block_dim as nat), {p}.id(), i__) by {{ assert forall|c__: nat, p__: nat, q__: nat, t__: nat| t__ < block_dim implies !#[trigger] k.wr(block_of(run__@, grid_dim as nat, b__, block_dim as nat), c__, p__, q__, t__, {p}.id(), i__) by {{ assert(Self::{cell}(b__, t__)); }} }} }} }}"
+            )));
         }
     }
-    let launch_doc = format!("{}{}", launch_doc, values_doc);
-    let launch_body = if inferred.values.is_ok() {
-        quote! {
-            let ghost mem0__ = *dev;
-            #(#shared_allocs)*
-            let k = #name { #(#param_names,)* #(#shared_inits,)* };
-            let ghost before__ = *dev;
-            let run__ = launch_grid_v(dev, &k, grid_dim, block_dim);
-            proof {
-                #(#post_proofs)*
+    // Every kernel declares the block phase in which its threads end, so that every launch
+    // can say what it leaves in memory (`launch_grid_v`).
+    {
+        let last = em.parse(&format!("Some(({}) as nat)", em.spec(&inferred.last_bp, None)));
+        value_impls.push(quote! {
+            /// The number of block barriers every thread executes.
+            open spec fn last_phase(&self, l: Launch) -> Option<nat> {
+                #last
             }
+        });
+    }
+    // A buffer argument that the kernel has no store to holds what it held.
+    for b in &param_bufs {
+        if proto.sites.iter().any(|s| s.mode == Mode::Write && *b == s.buf) {
+            continue;
         }
-    } else {
-        quote! {
-            #(#shared_allocs)*
-            let k = #name { #(#param_names,)* #(#shared_inits,)* };
-            launch_grid(dev, &k, grid_dim, block_dim);
+        post_clauses.push(em.parse(&format!(
+            "forall|i__: int| #![trigger final(dev).mem({b}.id(), i__)] final(dev).mem({b}.id(), i__) == old(dev).mem({b}.id(), i__)"
+        )));
+        post_proofs.push(em.parse(&format!(
+            "{{ assert forall|i__: int| #[trigger] dev.mem({b}.id(), i__) == mem0__.mem({b}.id(), i__) by {{ assert forall|b__: nat| b__ < grid_dim implies never_writes(k, #[trigger] block_of(run__@, grid_dim as nat, b__, block_dim as nat), {b}.id(), i__) by {{}} }} }}"
+        )));
+    }
+    let launch_doc = format!("{}{}", launch_doc, values_doc);
+    let launch_body = quote! {
+        let ghost mem0__ = *dev;
+        #(#shared_allocs)*
+        let k = #name { #(#param_names,)* #(#shared_inits,)* };
+        let ghost before__ = *dev;
+        let run__ = launch_grid_v(dev, &k, grid_dim, block_dim);
+        proof {
+            #(#post_proofs)*
         }
     };
 

@@ -125,9 +125,15 @@ without a postcondition, and the documentation of its `launch` says which point 
   `e + thread_idx()`. A load from a shared array that no store precedes has no value to
   follow back to.
 
-Also not yet: an `ensures` written by the author (it is not accepted on a kernel); that a
-buffer nobody stores to is as it was (the model says it, the postcondition of `launch` does
-not repeat it); kinds B and C.
+Also not yet: an `ensures` written by the author (it is not accepted on a kernel); kinds B
+and C.
+
+What every kernel gets, followed or not: its `launch` says that a buffer argument the kernel
+has no store to holds what it held. So a host can chain launches: what it knows about an
+input is still known after a launch that only loads from it. (For this every kernel declares
+the number of block barriers its threads execute, `last_phase`, also where that is not a
+constant, and is launched with `launch_grid_v`.) A followed kernel's `launch` says in
+addition that a cell of a buffer it stores to which no thread stores to holds what it held.
 
 ## Order
 
@@ -155,12 +161,14 @@ not repeat it); kinds B and C.
   load from a buffer the kernel stores to has a name (`Sym::At`, the model's `run.at`); the
   protocol of that walk is thrown away, so nothing about footprints and schedules changes.
 - The expansion of a followed kernel has the parts of the table above, and `launch` calls
-  `launch_grid_v`. Of the 93 cases of the suite, 25 have a kernel that is followed; the
+  `launch_grid_v`. Of the 93 cases the suite had then, 25 have a kernel that is followed; the
   others fall back, most often because the number of barriers is not a constant (21), for a
   warp barrier (9), a stored value the inference does not follow (9) or a store in a loop
   (8). No case changed its verdict.
-- Cases `values/` (KV1 to KV6): a rotation per block through a shared array, an update in
+- Cases `values/` (KV1 to KV9): a rotation per block through a shared array, an update in
   place, a store under a condition, a value kept in a local across the barrier, a host that
-  claims another value (rejected), and a kernel that is not followed. A tamper experiment
+  claims another value (rejected), a kernel that is not followed, two launches of which the
+  second works on what the first left, a cell that no thread stores to, and the input of a
+  kernel that is not followed. A tamper experiment
   (`value-not-what-is-stored`): an expansion that says, consistently, that the kernel copies
   without rotating, and leaves out the proof in the body, is rejected by the model.
