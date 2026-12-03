@@ -1,8 +1,7 @@
 # RFC 0006: the values in memory, on a grid of blocks
 
-Status: proposal, with a prototype (`gpu/proto/grid_values/`). It extends RFC 0005. Nothing of
-it is in the model (`gpu/lib/gpu.rs`). It is for the maintainer's review: it changes the
-trusted model.
+Status: accepted by the maintainer on 2026-12-02, and in the model (`gpu/lib/gpu.rs`) since
+that day. It extends RFC 0005. Its kernels and proofs are `gpu/tests/model/grid_memory/`.
 
 ## What is missing
 
@@ -84,8 +83,8 @@ pub fn launch_grid_v<K: Kernel + GridProtocol + Sync>(dev: &mut Device, k: &K, g
 
 ## The changes to the trusted model
 
-`diff gpu/lib/gpu.rs gpu/proto/grid_values/gpu_grid.rs` is the whole of it: 137 lines
-added, of which 55 are comments, and 6 removed.
+The commit that put it into `gpu/lib/gpu.rs` shows the whole of it: 132 lines added, of
+which 50 are comments, and 6 removed.
 
 1. **`Run::at`** means the block's own view. No change for one block.
 2. **`no_writer`** loses "and for a global cell no thread of another block at any time".
@@ -124,7 +123,7 @@ added, of which 55 are comments, and 6 removed.
 
 On a model in which a launch is a sequence of stores of all blocks, in the order in which
 they take effect and each inside the footprint of its block
-(`gpu/proto/grid_values/gj2_blocks_interleaved.rs`, checked by Verus):
+(`gpu/tests/model/grid_memory/gj2_blocks_interleaved.rs`, checked by Verus):
 
 - `view_is_memory`: in a cell that no other block may store to, a block's view and memory
   agree after any number of the stores. So a load returns the view, and the device ends
@@ -174,11 +173,12 @@ afterwards. The new parts have shapes that do not depend on the kernel:
 
 They verify without a hint that is about rotation, and a launch that claims another
 function does not (`gt2`). This is evidence that the rule can be used from the kernel
-syntax without the author writing `next`; the expansion itself is not written.
+syntax without the author writing `next`. The expansion itself is RFC 0007.
 
 ## State
 
-2026-12-01: `gpu/proto/grid_values/run.sh`, 16 items, 0 mismatches.
+2026-12-02: in the model. Items GP1 to GT2 of the model suite (`gpu/tests/model/run.sh`,
+`grid_memory/`), 16 items. The file names are used below.
 
 | Item | Shows |
 |---|---|
@@ -190,5 +190,5 @@ syntax without the author writing `next`; the expansion itself is not written.
 | `gj1`, `gj2` | the two proofs of *Why it holds* |
 | `gt1`, `gt2` | the target for the kernel syntax, and a wrong one |
 
-What the proposal costs existing code: nothing. The 152 items of the model suite, checked
-against the copy instead of the model, all come out as before.
+What it cost existing code: nothing. The 152 items that the model suite had before come
+out as before.
