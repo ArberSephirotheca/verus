@@ -119,10 +119,15 @@ phase `bp`.
   and it returns the run, so the host knows what the kernel left.
 
 `rfcs/0005` has the rule, why it holds, what stays an assumption, and the kernels that
-check it (`gpu/tests/model/phase_memory/`). It is in the model only: the kernel syntax does
-not write `next` yet, and `launch_v` launches one block. Both are proposed: `rfcs/0006` for
-a grid of blocks (with a prototype, `gpu/proto/grid_values/`), `rfcs/0007` for the kernel
-syntax.
+check it (`gpu/tests/model/phase_memory/`).
+
+On a grid of several blocks (`rfcs/0006`, since 2026-12-02) `run.at` is a block's own view:
+the contents at the start of the launch with the stores of that block only. In the kernel
+the view is memory, because a block that may access a global cell is alone with it.
+`launch_grid_v` tells the host, for every block, that the view starts from the device's
+contents, the `step` of every block phase, and that the device holds the last view in every
+cell that no other block may store to (`block_ran`); a cell that no thread may write is as
+it was. Its kernels are `gpu/tests/model/grid_memory/`. The kernel syntax: `rfcs/0007`.
 
 ## Rules that must keep holding
 

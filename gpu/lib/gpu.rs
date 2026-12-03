@@ -70,6 +70,15 @@ impl Run {
     /// proviso: it is the memory at one instant, whoever stores to the cell afterwards. Phases
     /// are counted up to one past the last: the block "enters" that one when all its threads
     /// have finished. What is known about it: `Buf::read`, `Thread::left_phase`, `launch_v`.
+    ///
+    /// Values on a grid (RFC 0006). On a grid of several blocks this is the block's OWN VIEW of memory:
+    /// what a cell held at the start of the launch, with the stores of this block's threads
+    /// up to that instant, and without the stores of the other blocks. For every cell the
+    /// block may access the two are the same, because no other block may store to such a
+    /// cell (Condition 1 between blocks). For a cell that another block stores to, the view
+    /// is not what memory holds, and nothing lets a thread or the host take it for that: a
+    /// thread cannot load the cell, and the host is told about the device's memory only for
+    /// cells that no other block may store to (`launch_grid_v`).
     pub uninterp spec fn at(self, buf: nat, i: int, cp: nat, bp: nat) -> u32;
 
     /// The run of the whole launch, of which the observing block's run is a part. All blocks
@@ -92,7 +101,13 @@ impl GridRun {
     /// Value of the GLOBAL location (buf, i) during the launch, PROVIDED no thread of the
     /// grid may write it at any time (see `State::grid_quiescent`). Has no block, phase or
     /// thread parameter: every thread of the launch that loads the cell gets this value.
+    ///
+    /// Values on a grid (RFC 0006). It is what the cell held at the start of the launch (`starts_from`).
     pub uninterp spec fn stable(self, buf: nat, i: int) -> u32;
+
+    /// Values on a grid (RFC 0006). The run of block `bidx` of this launch. What is known about it:
+    /// `launch_grid_v`.
+    pub uninterp spec fn block(self, bidx: nat) -> Run;
 }
 
 pub ghost struct Launch {
@@ -456,12 +471,44 @@ pub open spec fn sole_writer<K: Protocol>(k: K, l: Launch, cp: nat, bp: nat, t: 
     &&& forall|t2: nat, q2: nat| t2 < l.bdim && t2 != t ==> !#[trigger] k.wr(l, cp, bp, q2, t2, buf, i)
 }
 
-/// No thread of the grid may write (buf, i) while the block is in block phase `bp`: no thread
-/// of the block in that phase, and for a global cell no thread of another block at any time.
+/// No thread of the block may write (buf, i) in block phase `bp`.
+///
+/// Values on a grid (RFC 0006). The condition "and for a global cell no thread of another block at any
+/// time" is gone: `Run::at` is the block's own view, which the other blocks do not change.
 pub open spec fn no_writer<K: Protocol>(k: K, l: Launch, cp: nat, bp: nat, buf: nat, i: int) -> bool {
-    &&& forall|t: nat, q: nat| t < l.bdim ==> !#[trigger] k.wr(l, cp, bp, q, t, buf, i)
-    &&& (is_shared(buf) || forall|l2: Launch, c: nat, p: nat, q: nat, t: nat|
-        l.other_block(l2) && k.pre(l2) && t < l2.bdim ==> !#[trigger] k.wr(l2, c, p, q, t, buf, i))
+    forall|t: nat, q: nat| t < l.bdim ==> !#[trigger] k.wr(l, cp, bp, q, t, buf, i)
+}
+
+/// Values on a grid (RFC 0006). No thread of ANOTHER block of the launch may write (buf, i), at any time.
+/// Then the device's memory and the block's own view agree on the cell.
+pub open spec fn others_quiet<K: Protocol>(k: K, l: Launch, buf: nat, i: int) -> bool {
+    forall|l2: Launch, c: nat, p: nat, q: nat, t: nat|
+        l.other_block(l2) && k.pre(l2) && t < l2.bdim ==> !#[trigger] k.wr(l2, c, p, q, t, buf, i)
+}
+
+/// Values on a grid (RFC 0006). No thread of this block may write (buf, i), at any time.
+pub open spec fn never_writes<K: Protocol>(k: K, l: Launch, buf: nat, i: int) -> bool {
+    forall|c: nat, p: nat, q: nat, t: nat| t < l.bdim ==> !#[trigger] k.wr(l, c, p, q, t, buf, i)
+}
+
+/// Values on a grid (RFC 0006). A block that may store to a global cell is alone with it: Condition 1
+/// between blocks (`GridProtocol::grid_free`). Proved, not assumed.
+pub proof fn lemma_owner_alone<K: GridProtocol>(k: K, l: Launch, cp: nat, bp: nat, wp: nat, t: nat, buf: nat, i: int)
+    requires
+        l.wf(),
+        k.pre(l),
+        t < l.bdim,
+        k.wr(l, cp, bp, wp, t, buf, i),
+        !is_shared(buf),
+    ensures
+        others_quiet(k, l, buf, i),
+{
+    assert forall|l2: Launch, c: nat, p: nat, q: nat, t2: nat|
+        l.other_block(l2) && k.pre(l2) && t2 < l2.bdim implies !#[trigger] k.wr(l2, c, p, q, t2, buf, i) by {
+        if k.wr(l2, c, p, q, t2, buf, i) {
+            k.grid_free(l, t, cp, bp, wp, l2, t2, c, p, q, buf, i);
+        }
+    }
 }
 
 /// The memory when the block enters phase `bp + 1`, from the memory when it entered `bp`:
@@ -1274,6 +1321,9 @@ impl Device {
             !b.shared(),
             !old(self).allocated().contains(b.id()),
             final(self).allocated() == old(self).allocated().insert(b.id()),
+            // Values on a grid (RFC 0006). An allocation does not change what the other buffers hold.
+            forall|buf: nat, i: int|
+                old(self).allocated().contains(buf) ==> #[trigger] final(self).mem(buf, i) == old(self).mem(buf, i),
     {
         unimplemented!()
     }
@@ -1287,6 +1337,9 @@ impl Device {
             b.shared(),
             !old(self).allocated().contains(b.id()),
             final(self).allocated() == old(self).allocated().insert(b.id()),
+            // Values on a grid (RFC 0006). An allocation does not change what the other buffers hold.
+            forall|buf: nat, i: int|
+                old(self).allocated().contains(buf) ==> #[trigger] final(self).mem(buf, i) == old(self).mem(buf, i),
     {
         unimplemented!()
     }
@@ -1332,9 +1385,14 @@ impl Device {
 
 /// The run of `l` starts from the contents the device has: what a thread loads from a global
 /// cell in block phase 0, before anybody stored to it, is what the host put there.
+///
+/// Values on a grid (RFC 0006). Second clause: so is the value that a cell nobody writes has for the
+/// whole launch (`GridRun::stable`), which is how a contract names what all blocks load.
 pub open spec fn starts_from(l: Launch, dev: Device) -> bool {
-    forall|buf: nat, i: int|
+    &&& forall|buf: nat, i: int|
         dev.allocated().contains(buf) && !is_shared(buf) ==> #[trigger] l.run.at(buf, i, 0, 0) == dev.mem(buf, i)
+    &&& forall|buf: nat, i: int|
+        dev.allocated().contains(buf) && !is_shared(buf) ==> #[trigger] l.run.grid().stable(buf, i) == dev.mem(buf, i)
 }
 
 /// `k<<<1, bdim>>>(..)` with what the launch does to memory: ONE block, a kernel without
@@ -1369,7 +1427,75 @@ pub fn launch_v<K: Kernel + Sync>(dev: &mut Device, k: &K, bdim: u32) -> (run: G
             &&& forall|buf: nat, i: int|
                 final(dev).allocated().contains(buf) && !is_shared(buf) ==> #[trigger] final(dev).mem(buf, i)
                     == run@.at(buf, i, 0, (last + 1) as nat)
+            // Values on a grid (RFC 0006). A cell that no thread may write is as it was. (It follows from
+            // the steps, phase by phase; said here so that the host need not go through them.)
+            &&& forall|buf: nat, i: int|
+                final(dev).allocated().contains(buf) && !is_shared(buf) && never_writes(*k, l, buf, i)
+                    ==> #[trigger] final(dev).mem(buf, i) == old(dev).mem(buf, i)
         }),
+{
+    unimplemented!()
+}
+
+// ---- Values on a grid (RFC 0006): a launch of several blocks, with what it does to memory -------------
+
+/// The launch as block `b` of the grid sees it.
+pub open spec fn block_of(run: GridRun, gdim: nat, b: nat, bdim: nat) -> Launch {
+    Launch { gdim, bidx: b, bdim, cdim: 1, run: run.block(b) }
+}
+
+/// What the host knows of one block `l` of a launch that took the device from `before` to
+/// `after`:
+///  - the block's view starts from the device's contents;
+///  - the `step` of every one of its block phases, the last included;
+///  - for a global cell that no OTHER block may store to, the device holds what the block's
+///    view ends with. (For a cell that another block stores to, this block's view says
+///    nothing about the device: ask that block.)
+pub open spec fn block_ran<K: Protocol>(k: K, l: Launch, before: Device, after: Device) -> bool {
+    let last = k.last_phase(l).unwrap();
+    &&& starts_from(l, before)
+    &&& forall|bp: nat, buf: nat, i: int| bp <= last ==> #[trigger] step(k, l, 0, bp, buf, i)
+    &&& forall|buf: nat, i: int|
+        after.allocated().contains(buf) && !is_shared(buf) && others_quiet(k, l, buf, i) ==> #[trigger] after.mem(buf, i)
+            == l.run.at(buf, i, 0, (last + 1) as nat)
+}
+
+/// `k<<<gdim, bdim>>>(..)` with what the launch does to memory: a grid of blocks without
+/// cluster dimensions, a kernel without cluster barriers that declares the last block phase
+/// of every block (it may differ from block to block).
+///
+///  - The kernel's precondition is asked, for every block, of the runs that start from the
+///    device's contents. Every block's view does (`Run::at`).
+///  - The run of the launch is returned as a ghost value. Its blocks are `run@.block(b)` for
+///    `b < gdim`, and for each of them the host knows `block_ran`, and the kernel's
+///    precondition, which it proved for every run that starts so.
+///  - A cell that no thread of the grid may write is as it was.
+/// These are facts about the blocks of this one run; nothing is said about a `Launch` value
+/// that the host could build itself, or about a block that the grid does not have.
+#[verifier::external_body]
+pub fn launch_grid_v<K: Kernel + GridProtocol + Sync>(dev: &mut Device, k: &K, gdim: u32, bdim: u32) -> (run: Ghost<GridRun>)
+    requires
+        0 < gdim,  // OBL[launch: illegal grid size]
+        0 < bdim <= 1024,  // OBL[launch: illegal block size]
+        forall|l: Launch|
+            l.gdim == gdim && l.bidx < gdim && l.bdim == bdim && l.cdim == 1 && starts_from(l, *old(dev)) ==> #[trigger] k.pre(
+                l,
+            ),  // OBL[launch-contract: the launch does not satisfy the kernel's precondition]
+        footprint_within(*k, gdim as nat, 1, bdim as nat, old(dev).allocated()),  // OBL[launch-buffers: the footprint mentions a buffer that this device did not allocate]
+        forall|l: Launch|
+            l.gdim == gdim && l.bidx < gdim && l.bdim == bdim && l.cdim == 1 ==> (#[trigger] k.last_phase(l)) is Some
+                && k.csched(l.cluster()).len() == 0,  // OBL[values-phases: the kernel does not declare its last block phase, or has cluster barriers]
+    ensures
+        final(dev).allocated() == old(dev).allocated(),
+        forall|b: nat|
+            #![trigger block_of(run@, gdim as nat, b, bdim as nat)]
+            b < gdim ==> block_of(run@, gdim as nat, b, bdim as nat).run.grid() == run@ && k.pre(
+                block_of(run@, gdim as nat, b, bdim as nat),
+            ) && block_ran(*k, block_of(run@, gdim as nat, b, bdim as nat), *old(dev), *final(dev)),
+        forall|buf: nat, i: int|
+            final(dev).allocated().contains(buf) && !is_shared(buf) && (forall|b: nat|
+                b < gdim ==> never_writes(*k, #[trigger] block_of(run@, gdim as nat, b, bdim as nat), buf, i))
+                ==> #[trigger] final(dev).mem(buf, i) == old(dev).mem(buf, i),
 {
     unimplemented!()
 }

@@ -164,3 +164,20 @@ MN16     rejected phase_memory/n16_old_run_after_upload.rs
 MN17     rejected phase_memory/n17_precondition_about_the_future.rs
 MJ1      verifies phase_memory/j1_guard_is_condition_1.rs
 MJ2      verifies phase_memory/j2_phase_composition.rs
+# ---- the values in memory on a grid of blocks (new, RFC 0006): a block's own view of memory (`Run::at`), what the host learns of every block (`launch_grid_v`, `block_ran`), and a target for the kernel syntax
+GP1      verifies grid_memory/gp1_rotate_on_a_grid.rs
+GP2      verifies grid_memory/gp2_in_place.rs
+GP3      verifies grid_memory/gp3_scatter_on_a_grid.rs
+GP4      verifies grid_memory/gp4_rounds_per_block.rs
+GN1      rejected grid_memory/gn1_cell_of_another_block.rs
+GN2      rejected grid_memory/gn2_block_outside_the_grid.rs
+GN3      rejected grid_memory/gn3_step_of_another_block.rs
+GN4      rejected grid_memory/gn4_contents_not_established.rs
+GN5      rejected grid_memory/gn5_no_contradiction.rs
+GN6      rejected grid_memory/gn6_host_wrong_value.rs
+GN7      rejected grid_memory/gn7_frame_of_a_written_cell.rs
+GN8      rejected grid_memory/gn8_load_from_another_blocks_cell.rs
+GJ1      verifies grid_memory/gj1_reader_is_alone.rs
+GJ2      verifies grid_memory/gj2_blocks_interleaved.rs
+GT1      verifies grid_memory/gt1_expansion_target_rotate.rs
+GT2      rejected grid_memory/gt2_launch_claims_another_function.rs

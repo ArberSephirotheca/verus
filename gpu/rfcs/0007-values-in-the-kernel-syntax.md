@@ -1,9 +1,10 @@
 # RFC 0007: what a kernel computes, in the kernel syntax
 
-Status: proposal, design only. Nothing of it is in the expansion (`source/gpu_kernel`). It
-needs RFC 0006 (a launch of several blocks that tells the host what the kernel left), because
-the kernel syntax launches every kernel on a grid. What exists is one target written by hand
-and checked: `gpu/proto/grid_values/gt1_expansion_target_rotate.rs`.
+Status: the design is accepted by the maintainer (2026-12-02), with the three choices at the
+end decided. It builds on RFC 0006 (a launch of several blocks that tells the host what the
+kernel left), because the kernel syntax launches every kernel on a grid. The target written
+by hand is `gpu/tests/model/grid_memory/gt1_expansion_target_rotate.rs`. What of it is in the
+expansion (`source/gpu_kernel`) is said under *State*.
 
 ## The question
 
@@ -66,7 +67,7 @@ terms of the memory at the start of the round. But what the rounds add up to is 
 expression: it is an induction. The author writes the `ensures` and a lemma that proves it
 from the rounds; the expansion supplies the rounds as lemmas ("after round r, `s[i]` is
 `s[i] + s[i + stride]` of before"). `gpu/tests/model/phase_memory/p2_reduction.rs` and
-`gpu/proto/grid_values/gp4_rounds_per_block.rs` show such lemmas by hand: 40 and 20 lines,
+`gpu/tests/model/grid_memory/gp4_rounds_per_block.rs` show such lemmas by hand: 40 and 20 lines,
 no thread in them.
 
 **C. A value carried in a local across barriers** (flash attention keeps the running
@@ -119,11 +120,14 @@ it has an `ensures`: then it is rejected, by name.
 4. Kind C: the names for memory in specifications; cells of type `f32` and of the 16-bit
    types come with it, because the kernel that needs kind C is flash attention.
 
-## For the maintainer to decide
+## Decided by the maintainer (2026-12-02)
 
-- Whether the postcondition that the expansion derives is always there (proposed), or only
-  when the kernel has an `ensures`.
-- Its form: per block and thread (proposed: it is what the proof gives, and what a kernel
-  with one cell per thread means), or per cell with the block and thread computed from the
-  index.
+- The postcondition that the expansion derives is always there, with or without an
+  `ensures` on the kernel.
+- It is stated per block and thread: it is what the proof gives, and what a kernel with one
+  cell per thread means.
 - The names `entry(buf)[i]` and `old(buf)[i]`.
+
+## State
+
+2026-12-02: nothing of it is in the expansion yet.
