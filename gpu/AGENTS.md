@@ -93,6 +93,7 @@ tracked.
 |---|---|
 | `gpu/DESIGN.md` | boundaries, trusted base, rules |
 | `gpu/rfcs/` | decisions with their reasons; a decided RFC is not edited, it is superseded |
+| `gpu/proto/` | prototypes of proposals to the model, each a copy of `gpu/lib/gpu.rs` with the proposal and the items that check it (`tensor_values/`: RFC 0008). Not part of the model, not run by the tiers |
 | `gpu/lib/gpu.rs` | the trusted model |
 | `source/gpu_kernel/` | kernel syntax: expansion and inference (untrusted) |
 | `gpu/tests/model/` | kernels written by hand against the model (regression for the model and the pass) |
