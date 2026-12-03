@@ -389,13 +389,14 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
         Err(why) => format!(" Its postcondition says that a buffer argument the kernel has no store to holds what it held. It says nothing about the buffers the kernel stores to: the kernel has {}.", why),
     };
     if let Ok(plan) = &inferred.values {
-        let no_var = |_: usize| "internal_error_loop_variable".to_string();
-        // a value in a specification function of the host's side: the launch is `l__`
-        // (only its shape is used), the thread `t__`, the parameters by name
+        let binders = &proto.binders;
+        let var_name = |v: usize| binders[v].name.clone();
+        // a value in the postcondition of `launch`: the launch is `l__` (replaced by plain
+        // names below), the thread `t__`, the parameters by name, a loop variable by its name
         let host = |s: &Sym| {
             sym::verus(
                 s,
-                &Names { launch: "l__", tid: "t__", warp: None, var: &no_var, param_prefix: "" },
+                &Names { launch: "l__", tid: "t__", warp: None, var: &var_name, param_prefix: "" },
             )
         };
         // the same inside a lemma of the kernel type: the parameters are fields
@@ -406,13 +407,16 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                     launch: "l__",
                     tid: "t__",
                     warp: None,
-                    var: &no_var,
+                    var: &var_name,
                     param_prefix: "self.",
                 },
             )
         };
-        let mut next_clauses: Vec<String> = Vec::new();
+        let mut mine_clauses: Vec<String> = Vec::new();
         for s in &plan.stores {
+            let vars: Vec<String> = s.binders.iter().map(|b| var_name(*b)).collect();
+            let var_idents: Vec<_> = vars.iter().map(|v| format_ident!("{}", v)).collect();
+            let call_vars: String = vars.iter().map(|v| format!(", {}", v)).collect();
             let val = format_ident!("val_{}", s.site);
             let alone = format_ident!("alone_{}", s.site);
             let wr_k = format_ident!("wr_{}", s.site);
@@ -421,12 +425,14 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             let value = em.parse(&format!("({}) as u32", em.spec(&s.value, None)));
             let line = proto.sites[s.site].span.start().line;
             let doc = format!(
-                " What the store to `{}` at line {} of the kernel stores, as a function of the storing thread.",
-                s.buf, line
+                " What the store to `{}` at line {} of the kernel stores, as a function of the storing thread{}.",
+                s.buf,
+                line,
+                if vars.is_empty() { "" } else { " and of the iteration" }
             );
             value_fns.push(quote! {
                 #[doc = #doc]
-                pub open spec fn #val(&self, l: Launch, tid: nat) -> u32 {
+                pub open spec fn #val(&self, l: Launch, tid: nat #(, #var_idents: int)*) -> u32 {
                     #value
                 }
 
@@ -449,19 +455,41 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                     }
                 }
             });
-            next_clauses.push(format!(
-                "(forall|t__: nat, q__: nat| #![trigger self.wr_{k}(l, cp, bp, q__, t__, buf, i)] t__ < l.bdim && self.wr_{k}(l, cp, bp, q__, t__, buf, i) ==> v == self.val_{k}(l, t__))",
-                k = s.site
-            ));
+            mine_clauses.push(if vars.is_empty() {
+                format!(
+                    "(self.wr_{k}(l, 0, bp, 0, tid, buf, i) ==> v == self.val_{k}(l, tid))",
+                    k = s.site
+                )
+            } else {
+                let decls: Vec<String> = vars.iter().map(|v| format!("{}: int", v)).collect();
+                format!(
+                    "(forall|{decls}| #![trigger self.wr_{k}_at(l, tid{call_vars})] self.wr_{k}_at(l, tid{call_vars}) && bp == {bp} && buf == self.{buf}.id() && i == {idx} ==> v == self.val_{k}(l, tid{call_vars}))",
+                    decls = decls.join(", "),
+                    k = s.site,
+                    bp = s.bp,
+                    buf = s.buf,
+                    idx = em.spec(&s.index, None)
+                )
+            });
         }
-        let next_body = em.parse(&if next_clauses.is_empty() {
+        let mine_body = em.parse(&if mine_clauses.is_empty() {
             "true".to_string()
         } else {
-            next_clauses.join(" && ")
+            mine_clauses.join(" && ")
         });
+        value_fns.push(quote! {
+            /// What the stores of thread `tid` in block phase `bp` promise for cell (buf, i):
+            /// if one of them is to that cell, the cell holds the value of that store.
+            pub open spec fn mine(&self, l: Launch, tid: nat, bp: nat, buf: nat, i: int, v: u32) -> bool {
+                #mine_body
+            }
+        });
+        let next_body = em.parse(
+            "forall|t__: nat, q__: nat| #![trigger self.wr(l, cp, bp, q__, t__, buf, i)] t__ < l.bdim && self.wr(l, cp, bp, q__, t__, buf, i) ==> self.mine(l, t__, bp, buf, i, v)",
+        );
         value_impls.push(quote! {
-            /// The promise of every block phase: a cell that a store of the kernel may write
-            /// holds the value of that store.
+            /// The promise of every block phase: a cell holds what the stores of every thread
+            /// that may store to it promise (`mine`).
             open spec fn next(&self, l: Launch, cp: nat, bp: nat, buf: nat, i: int, v: u32) -> bool {
                 #next_body
             }
@@ -480,6 +508,10 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
         };
         for o in &plan.outputs {
             let s = &plan.stores[o.store];
+            let vars: Vec<String> = s.binders.iter().map(|b| var_name(*b)).collect();
+            let var_idents: Vec<_> = vars.iter().map(|v| format_ident!("{}", v)).collect();
+            let call_vars: String = vars.iter().map(|v| format!(", {}", v)).collect();
+            let decl_vars: String = vars.iter().map(|v| format!(", {}: int", v)).collect();
             let p = format_ident!("{}", s.buf);
             let cell = format_ident!("{}_cell", s.buf);
             let holds = format_ident!("{}_holds", s.buf);
@@ -497,10 +529,17 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             let mut steps = String::from("{ ");
             for st in &o.steps {
                 match st {
-                    Step::Stored { site, buf, bp, thread, index } => {
+                    Step::Stored { site, buf, bp, thread, index, vars } => {
                         let (t, i) = (inside(thread), inside(index));
+                        if !vars.is_empty() {
+                            let vs: String =
+                                vars.iter().map(|v| format!(", {}", inside(v))).collect();
+                            steps.push_str(&format!(
+                                "assert(self.wr_{site}_at(l__, ({t}) as nat{vs})); "
+                            ));
+                        }
                         steps.push_str(&format!(
-                            "assert(self.wr_{site}(l__, 0, {bp}, 0, ({t}) as nat, self.{buf}.id(), {i})); self.alone_{site}(l__, ({t}) as nat, {i}); assert(step(*self, l__, 0, {bp}, self.{buf}.id(), {i})); "
+                            "assert(self.wr_{site}(l__, 0, {bp}, 0, ({t}) as nat, self.{buf}.id(), {i})); assert(self.wr(l__, 0, {bp}, 0, ({t}) as nat, self.{buf}.id(), {i})); self.alone_{site}(l__, ({t}) as nat, {i}); assert(step(*self, l__, 0, {bp}, self.{buf}.id(), {i})); "
                         ));
                     }
                     Step::Kept { buf, bp, index } => {
@@ -520,19 +559,21 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             let steps = em.parse(&steps);
             let line = proto.sites[s.site].span.start().line;
             let cell_doc = format!(
-                " A name for the cell of `{}` that thread `t` of block `b` stores to (line {} of the kernel): `assert` it to ask the postcondition of `launch` about that cell.",
-                s.buf, line
+                " A name for the cell of `{}` that thread `t__` of block `b__` stores to{} (line {} of the kernel): `assert` it to ask the postcondition of `launch` about that cell.",
+                s.buf,
+                if vars.is_empty() { "" } else { " in one iteration" },
+                line
             );
             value_fns.push(quote! {
                 #[doc = #cell_doc]
-                pub open spec fn #cell(b: nat, t: nat) -> bool {
+                pub open spec fn #cell(b__: nat, t__: nat #(, #var_idents: int)*) -> bool {
                     true
                 }
 
                 /// The cell on the device after the launch, for thread `t__` of block `l__`: the
                 /// store of the thread, the stores of earlier phases that its value was loaded
                 /// from, and Condition 1 between blocks. `mem0__` is the device before.
-                pub proof fn #holds(&self, l__: Launch, mem0__: Device, after__: Device, t__: nat)
+                pub proof fn #holds(&self, l__: Launch, mem0__: Device, after__: Device, t__: nat #(, #var_idents: int)*)
                     requires
                         l__.wf(),
                         self.pre(l__),
@@ -555,13 +596,17 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             };
             let (st, ix, va) = clause("(*old(dev))");
             post_clauses.push(em.parse(&format!(
-                "forall|b__: nat, t__: nat| #![trigger Self::{cell}(b__, t__)] Self::{cell}(b__, t__) && b__ < grid_dim && t__ < block_dim && ({st}) ==> final(dev).mem({p}.id(), {ix}) == {va}"
+                "forall|b__: nat, t__: nat{decl_vars}| #![trigger Self::{cell}(b__, t__{call_vars})] Self::{cell}(b__, t__{call_vars}) && b__ < grid_dim && t__ < block_dim && ({st}) ==> final(dev).mem({p}.id(), {ix}) == {va}"
             )));
             let (st, ix, va) = clause("mem0__");
             post_proofs.push(em.parse(&format!(
-                "{{ assert forall|b__: nat, t__: nat| #[trigger] Self::{cell}(b__, t__) && b__ < grid_dim && t__ < block_dim && ({st}) implies dev.mem({p}.id(), {ix}) == {va} by {{ k.{holds}(block_of(run__@, grid_dim as nat, b__, block_dim as nat), before__, *dev, t__); }} }}"
+                "{{ assert forall|b__: nat, t__: nat{decl_vars}| #[trigger] Self::{cell}(b__, t__{call_vars}) && b__ < grid_dim && t__ < block_dim && ({st}) implies dev.mem({p}.id(), {ix}) == {va} by {{ k.{holds}(block_of(run__@, grid_dim as nat, b__, block_dim as nat), before__, *dev, t__{call_vars}); }} }}"
             )));
-            // A cell of the buffer that no thread stores to holds what it held.
+            // A cell of the buffer that no thread stores to holds what it held. (For a store
+            // in a loop this is not said yet.)
+            if !vars.is_empty() {
+                continue;
+            }
             let guards = |mem: &str| -> String {
                 if s.guards.is_empty() {
                     "true".to_string()

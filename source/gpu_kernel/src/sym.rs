@@ -644,6 +644,17 @@ pub fn thread_of(index: &Sym, target: &Sym) -> Option<Sym> {
     Some(sub(target.clone(), rest))
 }
 
+/// The integer `c` if `index` is `c * v + rest` for the loop variable `v`, with a `rest` that
+/// does not mention `v`, and `c` is not zero: then two iterations have different indices.
+pub fn var_coeff(index: &Sym, v: usize) -> Option<i128> {
+    let mut l = lin(index);
+    let c = l.terms.remove(&Sym::Var(v))?;
+    if c == 0 || l.into_sym().mentions(&|x| matches!(x, Sym::Var(w) if *w == v)) {
+        return None;
+    }
+    Some(c)
+}
+
 /// The name under which the device before the launch is printed (`Sym::Mem`).
 pub const MEM0: &str = "mem0__";
 

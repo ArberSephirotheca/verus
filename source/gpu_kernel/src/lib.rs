@@ -462,11 +462,12 @@ mod tests {
         );
         assert!(a.inferred.values.is_ok(), "{:?}", a.inferred.values.as_ref().err());
         assert!(a.inferred.protocol.quiet.contains("x"));
-        // A kernel whose values the inference does not follow (a store in a loop) has
-        // nothing to show at a load that no barrier and no index depends on.
+        // A kernel whose values the inference does not follow (a warp barrier) has nothing
+        // to show at a load that no barrier and no index depends on.
         let a = analysed(
-            "kernel fn k(n: u32, x: &Buf, y: &Buf) {
-                for j in 0..n { y[thread_idx() * n + j] = x[j].wrapping_add(1); }
+            "kernel fn k(x: &Buf, y: &Buf) {
+                y[thread_idx()] = x[thread_idx()].wrapping_add(1);
+                sync_warp();
             }",
         );
         assert!(a.inferred.values.is_err());
@@ -507,8 +508,15 @@ mod tests {
             |src: &str| analysed(src).inferred.values.err().expect("the values are not followed");
         let w = why("kernel fn k(y: &Buf) { y[thread_idx()] = 1; sync_warp(); }");
         assert!(w.contains("warp barrier"), "{}", w);
+        // a store in a loop is followed when two iterations store to two cells
+        let a = analysed(
+            "kernel fn k(n: u32, y: &Buf) { for j in 0..n { y[thread_idx() * n + j] = j; } }",
+        );
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        assert_eq!(plan.stores[0].binders.len(), 1);
+        assert_eq!(plan.outputs.len(), 1);
         let w =
-            why("kernel fn k(n: u32, y: &Buf) { for j in 0..n { y[thread_idx() * n + j] = j; } }");
+            why("kernel fn k(n: u32, y: &Buf) { for j in 0..n { y[thread_idx() + j * n] = j; } }");
         assert!(w.contains("inside a loop"), "{}", w);
         let w = why("kernel fn k(y: &Buf) { y[thread_idx()] = 1; y[thread_idx()] = 2; }");
         assert!(w.contains("two stores"), "{}", w);

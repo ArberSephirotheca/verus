@@ -103,6 +103,8 @@ KV6      verifies values/no_postcondition.rs
 KV7      verifies values/chained.rs
 KV8      verifies values/untouched_cells.rs
 KV9      verifies values/unchanged_input.rs
+KV10     verifies values/rows.rs
+KV11     verifies values/copy_rows.rs
 # ---- unsupported: rejected by name (DESIGN rule 2)
 KU1      rejected unsupported/while_barrier.rs
 KU2      rejected unsupported/early_return.rs
