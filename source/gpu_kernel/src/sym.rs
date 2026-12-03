@@ -166,6 +166,15 @@ pub enum Sym {
     /// model's `run.stable(..)`); the value depends on the warp, so it counts as a mention
     /// of `Warp`.
     WarpLoad(String, Box<Sym>, Box<Sym>, Box<Sym>),
+    /// VALUES ONLY: it never occurs in a protocol (`crate::values`). The value of cell
+    /// `index` of buffer `name` in the block's own view of memory at the entry of block
+    /// phase `bp` (the third field): the model's `run.at(..)`. It is what a thread loads in
+    /// that phase from a cell that it has not stored to since the phase began and that no
+    /// other lane of its warp may store to in another warp phase.
+    At(String, Box<Sym>, Box<Sym>),
+    /// VALUES ONLY, on the host's side. The value of cell `index` of the global buffer
+    /// `name` on the device before the launch (printed as `MEM0.mem(..)`).
+    Mem(String, Box<Sym>),
     Add(Box<Sym>, Box<Sym>),
     Sub(Box<Sym>, Box<Sym>),
     Mul(Box<Sym>, Box<Sym>),
@@ -251,8 +260,8 @@ impl Sym {
                 a.walk(f);
                 b.walk(f);
             }
-            Sym::Not(a) | Sym::Load(_, a) => a.walk(f),
-            Sym::BlockLoad(_, a, bp) => {
+            Sym::Not(a) | Sym::Load(_, a) | Sym::Mem(_, a) => a.walk(f),
+            Sym::BlockLoad(_, a, bp) | Sym::At(_, a, bp) => {
                 a.walk(f);
                 bp.walk(f);
             }
@@ -313,6 +322,37 @@ impl Sym {
             Sym::Load(buf, a) => Sym::Load(buf.clone(), r(a)),
             Sym::BlockLoad(buf, a, bp) => Sym::BlockLoad(buf.clone(), r(a), r(bp)),
             Sym::WarpLoad(buf, a, bp, wp) => Sym::WarpLoad(buf.clone(), r(a), r(bp), r(wp)),
+            Sym::At(buf, a, bp) => Sym::At(buf.clone(), r(a), r(bp)),
+            Sym::Mem(buf, a) => Sym::Mem(buf.clone(), r(a)),
+            Sym::Ite(c, a, b) => Sym::Ite(r(c), r(a), r(b)),
+            other => other.clone(),
+        };
+        simp(out)
+    }
+
+    /// The value with nodes replaced: `f` gives the replacement of a node, or `None` to go
+    /// on into its children.
+    pub fn replace(&self, f: &dyn Fn(&Sym) -> Option<Sym>) -> Sym {
+        if let Some(s) = f(self) {
+            return s;
+        }
+        let r = |s: &Sym| Box::new(s.replace(f));
+        let out = match self {
+            Sym::Add(a, b) => Sym::Add(r(a), r(b)),
+            Sym::Sub(a, b) => Sym::Sub(r(a), r(b)),
+            Sym::Mul(a, b) => Sym::Mul(r(a), r(b)),
+            Sym::Div(a, b) => Sym::Div(r(a), r(b)),
+            Sym::Mod(a, b) => Sym::Mod(r(a), r(b)),
+            Sym::Wrap(op, ty, a, b) => Sym::Wrap(*op, *ty, r(a), r(b)),
+            Sym::Cmp(op, a, b) => Sym::Cmp(*op, r(a), r(b)),
+            Sym::And(a, b) => Sym::And(r(a), r(b)),
+            Sym::Or(a, b) => Sym::Or(r(a), r(b)),
+            Sym::Not(a) => Sym::Not(r(a)),
+            Sym::Load(buf, a) => Sym::Load(buf.clone(), r(a)),
+            Sym::BlockLoad(buf, a, bp) => Sym::BlockLoad(buf.clone(), r(a), r(bp)),
+            Sym::WarpLoad(buf, a, bp, wp) => Sym::WarpLoad(buf.clone(), r(a), r(bp), r(wp)),
+            Sym::At(buf, a, bp) => Sym::At(buf.clone(), r(a), r(bp)),
+            Sym::Mem(buf, a) => Sym::Mem(buf.clone(), r(a)),
             Sym::Ite(c, a, b) => Sym::Ite(r(c), r(a), r(b)),
             other => other.clone(),
         };
@@ -440,7 +480,7 @@ pub fn nonneg(s: &Sym, lower_of: &dyn Fn(usize) -> Option<Sym>) -> bool {
         Sym::Int(k) => *k >= 0,
         Sym::Param(_) | Sym::Tid | Sym::Warp | Sym::Bdim | Sym::Bidx | Sym::Gdim => true,
         // a cell holds a `u32`
-        Sym::Load(..) | Sym::BlockLoad(..) | Sym::WarpLoad(..) => true,
+        Sym::Load(..) | Sym::BlockLoad(..) | Sym::WarpLoad(..) | Sym::At(..) | Sym::Mem(..) => true,
         Sym::Var(v) => match lower_of(*v) {
             Some(lo) => nonneg(&lo, lower_of),
             None => false,
@@ -483,6 +523,8 @@ pub fn simp(s: Sym) -> Sym {
             Sym::Wrap(op, ty, Box::new(a), Box::new(b))
         }
         Sym::Load(buf, a) => Sym::Load(buf, Box::new(simp(*a))),
+        Sym::Mem(buf, a) => Sym::Mem(buf, Box::new(simp(*a))),
+        Sym::At(buf, a, bp) => Sym::At(buf, Box::new(simp(*a)), Box::new(simp(*bp))),
         Sym::BlockLoad(buf, a, bp) => Sym::BlockLoad(buf, Box::new(simp(*a)), Box::new(simp(*bp))),
         Sym::WarpLoad(buf, a, bp, wp) => {
             Sym::WarpLoad(buf, Box::new(simp(*a)), Box::new(simp(*bp)), Box::new(simp(*wp)))
@@ -588,6 +630,23 @@ pub fn const_diff(a: &Sym, b: &Sym) -> Option<i128> {
     lin(&Sym::Sub(Box::new(a.clone()), Box::new(b.clone()))).as_konst()
 }
 
+/// The thread whose `index` is `target`, if `index` is `threadIdx.x + rest` with a `rest`
+/// that is the same for every thread of the block: `target - rest`.
+pub fn thread_of(index: &Sym, target: &Sym) -> Option<Sym> {
+    let mut l = lin(index);
+    if l.terms.remove(&Sym::Tid) != Some(1) {
+        return None;
+    }
+    let rest = l.into_sym();
+    if rest.mentions(&|x| matches!(x, Sym::Tid | Sym::Warp | Sym::WarpLoad(..))) {
+        return None;
+    }
+    Some(sub(target.clone(), rest))
+}
+
+/// The name under which the device before the launch is printed (`Sym::Mem`).
+pub const MEM0: &str = "mem0__";
+
 // ---------------------------------------------------------------------------------------
 // Printing
 // ---------------------------------------------------------------------------------------
@@ -684,6 +743,18 @@ fn put(s: &Sym, n: &Names, out: &mut String) {
             out.push_str(") as nat, (");
             put(wp, n, out);
             out.push_str(") as nat) as int)");
+        }
+        Sym::At(buf, a, bp) => {
+            let _ = write!(out, "({}.run.at({}{}.id(), ", n.launch, n.param_prefix, buf);
+            put(a, n, out);
+            out.push_str(", 0nat, (");
+            put(bp, n, out);
+            out.push_str(") as nat) as int)");
+        }
+        Sym::Mem(buf, a) => {
+            let _ = write!(out, "({}.mem({}{}.id(), ", MEM0, n.param_prefix, buf);
+            put(a, n, out);
+            out.push_str(") as int)");
         }
         Sym::Add(a, b) => bin("+", a, b, out),
         Sym::Sub(a, b) => bin("-", a, b, out),
@@ -790,6 +861,8 @@ fn put_json(s: &Sym, vn: &dyn Fn(usize) -> String, out: &mut String) {
             put_json(wp, vn, out);
             out.push('}');
         }
+        // (a value of `crate::values`; no protocol contains one)
+        Sym::At(..) | Sym::Mem(..) => out.push_str("{\"kind\": \"values-only\"}"),
         Sym::Add(a, b) => bin("binary", Some("add"), a, b, out),
         Sym::Sub(a, b) => bin("binary", Some("sub"), a, b, out),
         Sym::Mul(a, b) => bin("binary", Some("mul"), a, b, out),

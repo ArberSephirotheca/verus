@@ -127,7 +127,13 @@ the view is memory, because a block that may access a global cell is alone with 
 `launch_grid_v` tells the host, for every block, that the view starts from the device's
 contents, the `step` of every block phase, and that the device holds the last view in every
 cell that no other block may store to (`block_ran`); a cell that no thread may write is as
-it was. Its kernels are `gpu/tests/model/grid_memory/`. The kernel syntax: `rfcs/0007`.
+it was. Its kernels are `gpu/tests/model/grid_memory/`.
+
+In the kernel syntax (`rfcs/0007`, first stage since 2026-12-02) the author writes nothing
+for this: where every store is an expression of loaded values, the expansion writes `next`
+and the proofs, and `NAME::launch` gets a postcondition that says, for every store to a
+buffer argument, what the cell holds afterwards in terms of the device before. A kernel
+outside that stage is checked as before and its `launch` says why it has no postcondition.
 
 ## Rules that must keep holding
 
@@ -173,10 +179,10 @@ arrays as guards and bounds of barriers and collectives.
 ## Not there yet
 
 - A backend: verified kernels are not yet compiled to PTX by this tree (experiments exist).
-- What a kernel computes, in the kernel syntax: the model has a launch postcondition and
-  preconditions about the contents of buffers (`rfcs/0005`), for one block; the syntax has
-  no `ensures` and no declarations at barriers yet, and the rule does not cover several
-  blocks, values across warp barriers, or cluster barriers.
+- What a kernel computes, beyond the first stage of `rfcs/0007`: stores in loops, barrier
+  loops (the rounds as lemmas, the author's `ensures` and proof), values carried in locals
+  across barriers, an `ensures` written by the author, preconditions about the contents of
+  buffers in the kernel syntax. In the model: values across warp barriers, cluster barriers.
 - Values loaded from a buffer the kernel also stores to, or from a shared array, as
   indices and as conditions around accesses (the model can name them per phase; the kernel
   syntax does so only where a barrier or a collective depends on them).

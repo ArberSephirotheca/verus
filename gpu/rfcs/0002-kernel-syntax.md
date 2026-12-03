@@ -111,6 +111,23 @@ passes on a buffer it was given therefore carries two facts per buffer in its ow
 `requires`: `dev.allocated().contains(x.id())` and `!x.shared()`
 (`gpu/examples/engine_slice.rs`).
 
+**What the launch says afterwards** (RFC 0007). Where every store of the kernel is an
+expression of loaded values, `NAME::launch` has a postcondition: for every store to a buffer
+argument `BUF`, and every block `b__` and thread `t__` that stores, the cell holds afterwards
+the stored expression with every load followed back to the device as it was before the
+launch. `NAME::BUF_cell(b, t)` names the cell of thread `t` of block `b`; it is always true,
+and a host asserts it to ask the postcondition about that cell:
+
+```rust
+rotate::launch(&mut dev, 2, 2, &x, &out);
+assert(rotate::out_cell(1, 1));          // block 1, thread 1
+let b = dev.download(&out, 3);           // known: x[2] as uploaded
+```
+
+The author writes nothing for it. A kernel that is outside this (a store in a loop, a
+barrier under a condition, a warp barrier, a stored value the inference does not follow)
+is checked as before; its `launch` has no such postcondition and its documentation says why.
+
 **What a kernel file needs.** `use crate::gpu::*; use vstd::prelude::*;` (the expansion
 names the model's items without a path), and to be checked under the kernel profile
 (`gpu/tools/harness.py`).
@@ -134,8 +151,15 @@ prints them):
   assertion that tells the model which loop iteration it is in), every uniform guard
   declared, and every counted loop turned into a `while` loop with its invariants.
 - `NAME::launch`.
+- For a kernel whose values are followed (RFC 0007): per store `val_N` (what it stores, as a
+  function of the storing thread) and `alone_N` (its thread is the only writer of the cell
+  in the block phase); `Protocol::next` and `last_phase`; in the body, before every block
+  barrier and at the end, the proof that the thread leaves what `next` promises; per store
+  to a buffer argument `BUF_cell` and the lemma `BUF_holds` (the cell on the device after the
+  launch, for one block); and the postcondition of `launch`, proved from those lemmas.
 
-All of it is derived by the port of RFC 0003. Nothing in it is trusted (DESIGN rule 1).
+All of it is derived by the port of RFC 0003 and by `values.rs`. Nothing in it is trusted
+(DESIGN rule 1).
 
 ## Diagnostics
 

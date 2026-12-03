@@ -45,15 +45,20 @@ postcondition, one clause per store to a buffer argument: for every block b and 
     out[b * block_dim + t] == x[b * block_dim + (t + 1) % block_dim]        (x as before the launch)
 
 which is the right-hand side of the last assignment with every load followed back, through
-the store of the phase before that it reads, to the buffers as they were before the launch.
+the store of an earlier phase that it reads, to the buffers as they were before the launch.
 A host:
 
 ```rust
 dev.upload(&x, 0, 10);  // .. 11, 12, 13
 rotate::launch(&mut dev, 2, 2, &x, &out);
+assert(rotate::out_cell(0, 0));  // block 0, thread 0
 let a = dev.download(&out, 0);
 assert(a == 11);
 ```
+
+`rotate::out_cell(b, t)` is a name for the cell of `out` that thread `t` of block `b` stores
+to. It is always true; asserting it is how a host asks the postcondition about that cell (the
+clause is a statement about every block and thread, and the solver needs to be told which).
 
 An `ensures` on the kernel is optional: a clause the author prefers to the derived one (in
 other words, for all cells instead of per block and thread), which the launch function then
@@ -99,18 +104,30 @@ In the target, the parts that are new have a shape that does not depend on the k
 None of it is trusted: a wrong value function fails the proof in the body, a wrong cell
 lemma or postcondition fails its own proof (`gt2`).
 
-## What the first version would not do, and say so
+## What the first version does not do, and says so
 
-- two stores of one thread to one cell in one block phase, or two lanes of a warp storing to
-  one cell on the two sides of a warp barrier (the model's rule is silent there);
-- a load from a cell that was stored to two or more barriers earlier (it needs "unchanged
-  since", over a number of phases that may not be a constant);
-- finding the thread that stored to a loaded cell when the store's index is not of the form
-  `e + thread_idx()`;
-- kinds B and C.
+A kernel is followed if all of this holds; otherwise it keeps the launch function it had,
+without a postcondition, and the documentation of its `launch` says which point failed.
 
-A kernel outside it keeps the launch function it has today, without a postcondition, unless
-it has an `ensures`: then it is rejected, by name.
+- The number of block barriers is a constant: no barrier under a condition or in a loop.
+- No warp barrier (the model's rule is silent about a cell that two lanes of a warp store to
+  on the two sides of one).
+- No store in a loop, and at most one store to a buffer in a block phase (one store in all,
+  for a buffer argument).
+- The index and the condition of a store do not depend on a loaded value.
+- The stored value is one the inference follows: built from loads, the launch, the thread
+  and the parameters by the operations it knows. A local assigned in a loop is not; a load
+  from a buffer after the thread's own store to it in the same block phase is not (it may
+  return that store).
+- For the postcondition: a loaded cell is followed back to the last store to its buffer in
+  an earlier block phase (through any number of phases in which nobody stores to the
+  buffer), and the thread that stored is found if the index of that store is
+  `e + thread_idx()`. A load from a shared array that no store precedes has no value to
+  follow back to.
+
+Also not yet: an `ensures` written by the author (it is not accepted on a kernel); that a
+buffer nobody stores to is as it was (the model says it, the postcondition of `launch` does
+not repeat it); kinds B and C.
 
 ## Order
 
@@ -130,4 +147,20 @@ it has an `ensures`: then it is rejected, by name.
 
 ## State
 
-2026-12-02: nothing of it is in the expansion yet.
+2026-12-02: the first stage (kind A) is in the expansion.
+
+- `source/gpu_kernel/src/values.rs` decides whether a kernel is followed and works out, for
+  every store to a buffer argument, the cell after the launch in terms of the device before.
+  The inference gets the values of the stores from one more walk of the body, in which a
+  load from a buffer the kernel stores to has a name (`Sym::At`, the model's `run.at`); the
+  protocol of that walk is thrown away, so nothing about footprints and schedules changes.
+- The expansion of a followed kernel has the parts of the table above, and `launch` calls
+  `launch_grid_v`. Of the 93 cases of the suite, 25 have a kernel that is followed; the
+  others fall back, most often because the number of barriers is not a constant (21), for a
+  warp barrier (9), a stored value the inference does not follow (9) or a store in a loop
+  (8). No case changed its verdict.
+- Cases `values/` (KV1 to KV6): a rotation per block through a shared array, an update in
+  place, a store under a condition, a value kept in a local across the barrier, a host that
+  claims another value (rejected), and a kernel that is not followed. A tamper experiment
+  (`value-not-what-is-stored`): an expansion that says, consistently, that the kernel copies
+  without rotating, and leaves out the proof in the body, is rejected by the model.
