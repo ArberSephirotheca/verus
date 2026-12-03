@@ -1,0 +1,17 @@
+# The proposal of gpu/rfcs/0008-float-and-tensor-values.md on hand-written kernels. Same
+# format and checker as ../../tests/model/items.txt, with gpu_tensor.rs as the trusted module
+# (./run.sh):
+#   ID  verifies|rejected  FILE
+# ---- what the proposal lets a kernel and its host prove
+TP1      verifies tp1_float_saxpy.rs
+TP2      verifies tp2_mma_tile.rs
+TP3      verifies tp3_accumulate.rs
+# ---- what it must not let them prove
+TN1      rejected tn1_float_not_a_number.rs
+TN2      rejected tn2_wrong_element_supplied.rs
+TN3      rejected tn3_result_in_the_wrong_cell.rs
+TN4      rejected tn4_host_claims_another_row.rs
+TN5      rejected tn5_no_contradiction.rs
+TN6      rejected tn6_others_not_known_before.rs
+# ---- why the layout is as it is: a proof, no kernel
+TJ1      verifies tj1_layout.rs
