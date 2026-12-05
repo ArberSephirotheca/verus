@@ -69,7 +69,7 @@ interpreted once per (block, thread), sequentially, with C semantics where the e
   grid has one block), so --block-dim and --grid-dim must be the ones faial-drf was run with; a
   mismatch is an error.
 
-verus-gpu-protocol version 1: what `gpu-kernel emit-protocol` writes (gpu/rfcs/0004-conformance.md).
+verus-gpu-protocol version 1: what `gpu-kernel emit-protocol` writes (source/gpu_kernel/src/export.rs).
 Expressions are over mathematical integers: nodes var, num, binary, unary, if and, for conditions,
 bool, rel, and, or, not; no `signed` field and no `convert`; `div` and `mod` are Euclidean; and
 {"kind": "call", "name": "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "min" | "max",

@@ -20,10 +20,9 @@ different warps and blocks load from one cell, and the port uses it. KL6 (`loads
 `if (flag[0] > 0)` in a kernel that stores to `flag[1]` two barriers later) by a change of the
 port alone: where a barrier or a collective depends on a value loaded from a buffer the
 kernel stores to, the inference now names it as the value the cell has in that block phase or
-warp phase, and Verus proves at the load that no store falls on the cell there
-(`gpu/rfcs/0002-kernel-syntax.md`, *Loaded values*). That change also made the
-port accept the paper's Figure 4, which is the row KW17, and showed the limit that is the
-row KL13.
+warp phase, and Verus proves at the load that no store falls on the cell there. That change
+also made the port accept the paper's Figure 4, which is the row KW17, and showed the limit
+that is the row KL13.
 
 | Case | What | Reference | Port | Class | Confirmed |
 |---|---|---|---|---|---|

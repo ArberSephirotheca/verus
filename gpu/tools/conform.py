@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure the port against the original faial-subgroup (gpu/rfcs/0004-conformance.md).
+"""Measure the port against the original faial-subgroup.
 
 usage:
     conform.py record [ID ...]    run the reference on the CUDA twin of every case (or of the

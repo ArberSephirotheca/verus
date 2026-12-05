@@ -1,5 +1,5 @@
 //! The inferred protocol as JSON (`gpu-kernel emit-protocol`), format `verus-gpu-protocol`
-//! version 1, specified in gpu/rfcs/0004-conformance.md. Expressions use the node shapes of
+//! version 1 (read by `gpu/tools/events.py`). Expressions use the node shapes of
 //! faial-subgroup's `faial-protocol` export, so that one evaluator reads both.
 
 use crate::infer::{Mode, Protocol, Sched};
