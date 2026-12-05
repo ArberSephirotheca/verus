@@ -15,7 +15,7 @@
 //! Nothing here is trusted. What it finds is emitted as specification functions, lemmas and
 //! proofs (`crate::emit`), and Verus checks them against the model.
 
-use crate::infer::{Ev, Mode, Protocol, Sched};
+use crate::infer::{Ev, Maybe, Mode, Protocol, Sched};
 use crate::kernel::{Kernel, ParamKind};
 use crate::sym::{self, CmpOp, Sym, Ty, cmp, int, simp};
 use std::collections::BTreeSet;
@@ -90,8 +90,11 @@ pub enum Kind {
     /// The kernel has a warp barrier.
     WarpBarrier,
     /// Where or whether an access happens depends on a value loaded from a buffer the kernel
-    /// stores to; for a store, on any loaded value, or its index is not known.
+    /// stores to; for a store, on any loaded value.
     MemoryDependentAccess,
+    /// Where or whether a store happens is a value the inference does not know, for another
+    /// reason than memory.
+    UnknownAccess,
     /// A store in a loop, other than in one plain `for` loop whose iterations store to
     /// different cells.
     StoreInLoop,
@@ -112,6 +115,7 @@ impl Kind {
             Kind::BarrierCount => "barrier-count",
             Kind::WarpBarrier => "warp-barrier",
             Kind::MemoryDependentAccess => "memory-dependent-access",
+            Kind::UnknownAccess => "unknown-access",
             Kind::StoreInLoop => "store-in-loop",
             Kind::StoreValue => "store-value",
             Kind::SeveralStores => "several-stores",
@@ -288,7 +292,8 @@ impl Resolver<'_> {
 }
 
 /// Can the values of this kernel be followed? If so, the plan; if not, why not (it is said
-/// in the documentation of the kernel's `launch`, which then has no postcondition).
+/// in the documentation of the kernel's `launch`, which then says of the buffers the kernel
+/// stores to nothing, and of every other buffer that it holds what it held).
 ///
 /// `proto`: the protocol. `last_bp`: the block phase at the end of the body. `shadow`: the
 /// protocol of the walk for values, in which a load from a buffer the kernel stores to has
@@ -389,9 +394,32 @@ pub fn plan(
                 ));
             }
         }
+        // the launch says what the cell holds if the store's guards hold: the store has to
+        // happen then
+        match s.maybe {
+            None => {}
+            Some(Maybe::Loop) => {
+                return Err(NotFollowed::new(
+                    Kind::StoreInLoop,
+                    format!(
+                        "a store to `{}` inside a loop that is not `for v in lo..hi` with known bounds",
+                        s.buf
+                    ),
+                ));
+            }
+            Some(Maybe::Condition) => {
+                return Err(NotFollowed::new(
+                    Kind::UnknownAccess,
+                    format!(
+                        "a store to `{}` under a condition the inference does not know (it depends on a variable assigned in a loop, or on an operation it does not follow)",
+                        s.buf
+                    ),
+                ));
+            }
+        }
         let Some(index) = s.index.clone() else {
             return Err(NotFollowed::new(
-                Kind::MemoryDependentAccess,
+                Kind::UnknownAccess,
                 format!("a store to `{}` at an index the inference does not know", s.buf),
             ));
         };
@@ -536,6 +564,7 @@ mod tests {
             (Kind::BarrierCount, "barrier-count"),
             (Kind::WarpBarrier, "warp-barrier"),
             (Kind::MemoryDependentAccess, "memory-dependent-access"),
+            (Kind::UnknownAccess, "unknown-access"),
             (Kind::StoreInLoop, "store-in-loop"),
             (Kind::StoreValue, "store-value"),
             (Kind::SeveralStores, "several-stores"),
@@ -601,15 +630,61 @@ mod tests {
             ),
             (
                 // the result of a collective is a value the inference does not know
-                "memory-dependent-access",
+                "unknown-access",
                 "a store to `y` at an index the inference does not know",
                 "kernel fn k(y: &Buf) { let k = reduce_sum(1); y[k + thread_idx()] = 1; }",
+            ),
+            (
+                // a variable assigned in a loop is a value the inference does not know
+                "unknown-access",
+                "a store to `y` under a condition the inference does not know (it depends on a variable assigned in a loop, or on an operation it does not follow)",
+                "kernel fn k(n: u32, y: &Buf) {
+                    let mut c: u32 = 0;
+                    for i in 0..n { c = i; }
+                    if c > 2 { y[thread_idx()] = 1; }
+                }",
+            ),
+            (
+                // so is what another lane has
+                "unknown-access",
+                "a store to `y` under a condition the inference does not know (it depends on a variable assigned in a loop, or on an operation it does not follow)",
+                "kernel fn k(y: &Buf) {
+                    let v = shfl_xor(thread_idx(), 1);
+                    if v > 2 { y[thread_idx()] = 1; }
+                }",
+            ),
+            (
+                // the right operand of `&&` runs only if the left one holds
+                "unknown-access",
+                "a store to `y` under a condition the inference does not know (it depends on a variable assigned in a loop, or on an operation it does not follow)",
+                "kernel fn k(y: &Buf) {
+                    let v = shfl_xor(thread_idx(), 1);
+                    let b = v > 2 && { y[thread_idx()] = 1; true };
+                }",
             ),
             (
                 "store-in-loop",
                 "a store to `a` inside a loop that is not `for v in lo..hi` with known bounds",
                 "kernel fn k(n: u32, a: &Buf) {
                     for i in (thread_idx()..n).step_by(block_dim()) { a[i] = i; }
+                }",
+            ),
+            (
+                // a `while` loop may not run: the store is not one that happens
+                "store-in-loop",
+                "a store to `y` inside a loop that is not `for v in lo..hi` with known bounds",
+                "kernel fn k(n: u32, y: &Buf) {
+                    let mut i: u32 = 0;
+                    while i < n { y[thread_idx()] = 7; i = i + 1; }
+                }",
+            ),
+            (
+                // nor may a counted loop whose bound is not known
+                "store-in-loop",
+                "a store to `y` inside a loop that is not `for v in lo..hi` with known bounds",
+                "kernel fn k(y: &Buf) {
+                    let m = shfl_xor(thread_idx(), 1);
+                    for i in 0..m { y[thread_idx()] = 7; }
                 }",
             ),
             (
@@ -707,7 +782,7 @@ mod tests {
         }
         // every kind but `internal` (the next test)
         let reached: BTreeSet<&str> = cases.iter().map(|c| c.0).collect();
-        assert_eq!(reached.len(), 7, "{:?}", reached);
+        assert_eq!(reached.len(), 8, "{:?}", reached);
     }
 
     #[test]

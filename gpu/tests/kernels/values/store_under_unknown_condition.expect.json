@@ -1,0 +1,50 @@
+{
+ "case": "values/store_under_unknown_condition.rs",
+ "reference": {
+  "commit": "3b41f9c13b88cb878ef7d1a1b76820eb87797494",
+  "flags": [
+   "--all-dims",
+   "--all-levels"
+  ],
+  "class": "drf",
+  "kernels": [
+   {
+    "name": "under_a_condition",
+    "status": "drf"
+   }
+  ],
+  "barrier_divergence": "attended"
+ },
+ "launches": [
+  {
+   "launch": {
+    "block_dim": 4,
+    "grid_dim": 2,
+    "params": {
+     "n": 5
+    }
+   },
+   "events": []
+  },
+  {
+   "launch": {
+    "block_dim": 3,
+    "grid_dim": 1,
+    "params": {
+     "n": 2
+    }
+   },
+   "events": []
+  },
+  {
+   "launch": {
+    "block_dim": 34,
+    "grid_dim": 1,
+    "params": {
+     "n": 3
+    }
+   },
+   "events": []
+  }
+ ]
+}

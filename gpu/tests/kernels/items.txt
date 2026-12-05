@@ -105,6 +105,9 @@ KV8      verifies values/untouched_cells.rs
 KV9      verifies values/unchanged_input.rs
 KV10     verifies values/rows.rs
 KV11     verifies values/copy_rows.rs
+KV12     verifies values/store_after_while.rs
+KV13     verifies values/store_in_while.rs
+KV14     verifies values/store_under_unknown_condition.rs
 # ---- unsupported: rejected by name (gpu/x capabilities)
 KU1      rejected unsupported/while_barrier.rs
 KU2      rejected unsupported/early_return.rs
