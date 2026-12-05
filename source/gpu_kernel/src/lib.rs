@@ -85,6 +85,9 @@ pub struct Analysed {
 pub fn analyse(f: ItemFn) -> Result<Analysed, Vec<Error>> {
     let kernel = kernel::parse(f)?;
     let inferred = infer::infer(&kernel)?;
+    // What only the expansion finds (a launch contract that mentions the thread) is an error
+    // of the kernel for every tool: a kernel without an expansion has no protocol either.
+    emit::expand(&kernel, &inferred)?;
     Ok(Analysed { kernel, inferred })
 }
 
@@ -721,14 +724,14 @@ mod tests {
                 "first followed",
                 "inside not-followed warp-barrier: a warp barrier (what a cell holds across one is not derived yet)",
                 "deeper_still not-followed several-stores: two stores to `y`",
-                // a kernel has a line if it has an expansion: this one has a protocol, and
-                // its launch contract is what the expansion rejects
+                // a kernel has a line if it has an expansion: the launch contract of this
+                // one is what the expansion rejects
                 "error: the launch contract holds for a whole block; it cannot mention `thread_idx()`",
                 "error: this branch contains a barrier or a warp collective, so every thread of the block must take it the same way; its condition depends on the thread index",
                 "last followed",
             ]
         );
-        assert!(analyse_items(&items)[3].is_ok(), "`no_expansion` has a protocol");
+        assert!(analyse_items(&items)[3].is_err(), "without an expansion, no protocol either");
 
         // the errors are those of the expansion, and the sentence of a kernel that is not
         // followed is the one in the documentation of its launch
