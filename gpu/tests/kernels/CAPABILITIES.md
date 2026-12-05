@@ -19,7 +19,7 @@ capability (DESIGN rule 2); those are the *not yet* rows.
 | `host` | every kernel has `NAME::launch`; a host call that does not meet the contract is rejected at the call, with the clause it fails. Besides the kernel's `requires`: a legal launch shape, and every buffer argument belongs to the device, is a global buffer and differs from the others | `host/`, `gpu/examples/engine_slice.rs` |
 | `values` | what a kernel computes (RFC 0007, first two stages): where every store is an expression of loaded values, with a constant number of block barriers and no warp barrier, also for a store in a plain `for` loop whose iterations store to different cells (the postcondition is then per iteration, `NAME::BUF_cell(b, t, v)`), `NAME::launch` has a postcondition that says, for every store to a buffer argument, what the cell holds afterwards in terms of the device before the launch; `assert(NAME::BUF_cell(b, t))` asks it about the cell of thread `t` of block `b`; a cell of such a buffer that no thread stores to holds what it held. The author writes nothing for it. A kernel outside this is checked as before, and the documentation of its `launch` says why it says nothing about the buffers the kernel stores to. The launch of every kernel says that a buffer argument the kernel has no store to holds what it held, so a host can chain launches | `values/` |
 
-The cases under `faial/` are kernels after faial-subgroup's own examples (`examples/drf`),
+The cases under `faial/` are kernels after faial-subgroup's own examples (`faial-subgroup:examples/drf`),
 under the same names. `BENCHMARK.md` maps the items of the paper's benchmark to cases.
 
 ## Not yet (rejected by name)

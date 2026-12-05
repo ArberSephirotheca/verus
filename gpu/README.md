@@ -21,22 +21,16 @@ barrier (the WarpDRF contract), that every access is in bounds, and that every l
 host code meets the kernel's `requires`. The kernel author writes no footprint, schedule or
 race proof: they are inferred by a port of faial-subgroup and then checked by Verus.
 
-| Read | For |
-|---|---|
-| `DESIGN.md` | what the pieces are, what is trusted, the rules that must keep holding |
-| `rfcs/` | the decisions and their reasons |
-| `AGENTS.md` | how to work on this tree: rules, commands, how to add a case |
-| `tests/kernels/CAPABILITIES.md` | what the kernel syntax supports today |
-| `tests/kernels/DISAGREEMENTS.md` | where the port and the original faial-subgroup differ |
-| `tests/kernels/BENCHMARK.md` | the paper's benchmark, item by item, in the kernel syntax |
-| `examples/engine_slice.rs` | host code and two kernels, verified in one run |
-| `notes/` | background: fact sheets written before the code (the two papers, faial-subgroup, Verus's internals, other verifiers) |
-
-Try it:
+`x` lists the commands of this tree:
 
 ```
-cd source && source ../tools/activate && vargo build --release && cargo build --release -p verus_gpu_kernel
-cd .. && gpu/ci/fast.sh
-python3 gpu/tools/harness.py gpu/tests/kernels/grid/saxpy.rs
-source/target-verus/release/gpu-kernel expand gpu/tests/kernels/barrier/cav21.rs | less
+gpu/x build                                    # Verus with the kernel syntax, and the gpu-kernel tool
+gpu/x fast                                     # every check of the fast tier
+gpu/x check KG1                                # one case, with the reasons
+gpu/x expand gpu/tests/kernels/barrier/cav21.rs | less
 ```
+
+`examples/engine_slice.rs` has host code and two kernels verified in one run. `DESIGN.md`
+says what the pieces are and what is trusted, `rfcs/` why things are as they are,
+`tests/kernels/CAPABILITIES.md` what the kernel syntax supports today, and
+`tests/kernels/DISAGREEMENTS.md` where the port and the original faial-subgroup differ.
