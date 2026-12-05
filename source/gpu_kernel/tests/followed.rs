@@ -114,12 +114,6 @@ kernel fn twice(y: &Buf) {
 
     let (expand_status, _, expand_stderr, _) = run("expand", "errors.rs", src);
     assert_eq!((status, &stderr), (expand_status, &expand_stderr));
-    let (protocol_status, _, _, _) = run(
-        "emit-protocol",
-        "errors_contract.rs",
-        "verus! { kernel fn contract(y: &Buf) requires thread_idx() < 4 { y[thread_idx()] = 1; } }",
-    );
-    assert_eq!(protocol_status, Some(0));
 }
 
 #[test]
@@ -129,4 +123,34 @@ fn a_file_that_does_not_parse_is_status_2_as_for_the_other_commands() {
     assert_eq!(status, Some(2));
     assert_eq!(stdout, "");
     assert!(stderr.starts_with(&format!("{path}:1:")) && stderr.contains(": error: "), "{stderr}");
+}
+
+#[test]
+fn what_expand_rejects_has_no_protocol_either() {
+    // the launch contract is rewritten by the expansion; the protocol does not contain it
+    let src = "\
+verus! {
+
+kernel fn k(y: &Buf)
+    requires
+        thread_idx() < 4,
+{
+    y[thread_idx()] = 1;
+}
+
+} // verus!
+";
+    for command in ["expand", "emit-protocol", "followed"] {
+        let (status, _, stderr, path) = run(command, "contract_of_a_thread.rs", src);
+        assert_eq!(status, Some(1), "{}", command);
+        assert_eq!(
+            stderr,
+            format!(
+                "{}:5:9: error: the launch contract holds for a whole block; it cannot mention `thread_idx()`\n",
+                path
+            ),
+            "{}",
+            command
+        );
+    }
 }
