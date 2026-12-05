@@ -1,0 +1,9 @@
+# The trusted files of Verus for GPU, and the decision that accepted their present content.
+# `gpu/x lint` fails when a file differs from its line. A change to one of them is the
+# maintainer's to accept (an RFC under gpu/rfcs/ with a copy under gpu/proto/ and the items
+# that check it); after that: gpu/x trusted --accept "RFC NNNN, DATE" [FILE ...]
+# Also trusted and not listed here: upstream Verus, rustc, Z3, and the changes this branch
+# makes to upstream files (gpu/ci/upstream-files.txt).
+8c949ac579e9781182cc85049172cd8560bb409bc3b4b3737372f21f6cb69011  gpu/lib/gpu.rs  RFC 0008, 2026-12-05
+2e3db7bb4c11763a3d4748918acba65a295dd60e8a470256e0fd6e10881edaf4  gpu/tools/harness.py  the kernel profile as of 2026-11-29 (RFC 0001)
+1c91f9ac434c32dc5ae455efec24a6f2c066ae739dd8a66fd7d4e167816e2d22  source/vir/src/warp_participation.rs  rebase onto upstream 6b7d8968, 2026-12-05: a call has a list of destinations

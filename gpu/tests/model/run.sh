@@ -11,18 +11,7 @@
 # items.txt contains the benchmark AND the regression items of the red-team review.
 # Exit status 0 iff every line is OK.
 #
-# usage: ./run.sh [ITEMS_FILE]        env: VERUS=/path/to/verus  VERUS_EXTRA="extra verus flags"
+# usage: ./run.sh [ITEMS_FILE] [-j N] [--only ID ...]
+# env: VERUS=/path/to/verus  VERUS_EXTRA="extra verus flags"  GPU_JOBS=N (items at a time)
 cd "$(dirname "$0")"
-ITEMS=${1:-items.txt}
-fail=0; n=0
-while read -r id expect file; do
-  case "$id" in
-    '') continue;;
-    '#'*) echo "$id $expect $file"; continue;;
-  esac
-  n=$((n+1))
-  python3 ../../tools/check.py "$id" "$expect" "$file" 2>/dev/null || fail=$((fail+1))
-done < "$ITEMS"
-rmdir ../../tools/.tmp 2>/dev/null
-echo "---- $n items, $fail mismatches"
-[ "$fail" -eq 0 ]
+exec python3 ../../tools/run_items.py "$@"

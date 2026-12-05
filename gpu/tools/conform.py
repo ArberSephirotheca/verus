@@ -62,6 +62,7 @@ allowed for a capability that gpu/tests/kernels/CAPABILITIES.md lists as not the
 Anything else is a disagreement; a disagreement that DISAGREEMENTS.md lists is reported as
 LISTED and does not fail the check.
 """
+import concurrent.futures
 import json
 import os
 import re
@@ -338,77 +339,85 @@ def listed_disagreements():
     return ids
 
 
+def check_one(ident, rel, listed):
+    """One case against its record: (status or None, 1 if it counts as bad, the line to print)."""
+    bad = 0
+    case = os.path.join(KERNELS, rel)
+    base = case[:-3]
+    notes, problems = [], []
+    if not os.path.exists(base + ".expect.json"):
+        return None, 1, "%-6s NO RECORD   run `conform.py record %s`" % (ident, ident)
+    with open(base + ".expect.json") as f:
+        rec = json.load(f)
+    twin, why = twin_of(case)
+    if rec.get("twin", "") is None:
+        # no twin when recorded: nothing of the reference to compare with
+        if twin is not None:
+            problems.append("the case has a twin now; record it")
+        cls, _ = port_class(case)
+        status = "STALE" if problems else "no-twin"
+        return status, (1 if problems else 0), "%-6s %-10s port=%-11s (%s)" % (ident, status, cls, rec.get("no_twin", "")[:90])
+    stored = open(base + ".cu").read() if os.path.exists(base + ".cu") else None
+    if twin != stored:
+        problems.append("the stored twin is not what emit-cuda prints (%s)" % (why or "they differ"))
+    ref = rec["reference"]["class"]
+    cls, tags = port_class(case)
+    if not agree(ref, cls):
+        problems.append("verdict: reference=%s port=%s" % (ref, cls))
+    elif cls == "other":
+        what = sorted(set(t[4:60] if t.startswith("msg:") else t.split(":")[0] for t in tags))
+        notes.append("beyond the reference: " + "; ".join(what)[:90])
+    port_doc, perr = port_protocol(case)
+    compared = equal = total = 0
+    for entry in rec.get("launches", []):
+        if "events" not in entry:
+            notes.append("reference events: " + entry.get("error", "?")[:60])
+            continue
+        if port_doc is None:
+            continue
+        ours, err = event_list(events.port_events, port_doc, entry["launch"])
+        if err:
+            problems.append("port events: " + err[:80])
+            continue
+        compared += 1
+        total += len(entry["events"])
+        if ours == entry["events"]:
+            equal += 1
+        else:
+            theirs = set(map(tuple, entry["events"]))
+            mine = set(map(tuple, ours))
+            problems.append("events differ on block_dim=%d grid_dim=%d: %d only in the reference, %d only in the port; e.g. %s" % (
+                entry["launch"]["block_dim"], entry["launch"]["grid_dim"], len(theirs - mine), len(mine - theirs),
+                sorted(theirs ^ mine, key=str)[:2]))
+    if port_doc is None:
+        notes.append("no port protocol (%s)" % (perr or "")[:50])
+    if problems and ident in listed:
+        status = "LISTED"
+    elif not problems and cls == "unsupported" and ref != "unsupported":
+        status = "unsupported"
+    elif problems:
+        status = "DISAGREE"
+        bad = 1
+    else:
+        status = "agree"
+    return status, bad, "%-6s %-10s reference=%-11s port=%-11s events: %d/%d launches equal, %d events  %s" % (
+        ident, status, ref, cls, equal, compared, total, " | ".join(problems + notes))
+
+
 def check_cases(case_items):
+    """Every case against its record, several at a time ($GPU_JOBS), printed in order."""
     listed = listed_disagreements()
     bad = 0
     counts = {}
-    for ident, _expect, rel in case_items:
-        case = os.path.join(KERNELS, rel)
-        base = case[:-3]
-        notes, problems = [], []
-        if not os.path.exists(base + ".expect.json"):
-            print("%-6s NO RECORD   run `conform.py record %s`" % (ident, ident))
-            bad += 1
-            continue
-        with open(base + ".expect.json") as f:
-            rec = json.load(f)
-        twin, why = twin_of(case)
-        if rec.get("twin", "") is None:
-            # no twin when recorded: nothing of the reference to compare with
-            if twin is not None:
-                problems.append("the case has a twin now; record it")
-            cls, _ = port_class(case)
-            status = "STALE" if problems else "no-twin"
-            counts[status] = counts.get(status, 0) + 1
-            bad += 1 if problems else 0
-            print("%-6s %-10s port=%-11s (%s)" % (ident, status, cls, rec.get("no_twin", "")[:90]))
-            continue
-        stored = open(base + ".cu").read() if os.path.exists(base + ".cu") else None
-        if twin != stored:
-            problems.append("the stored twin is not what emit-cuda prints (%s)" % (why or "they differ"))
-        ref = rec["reference"]["class"]
-        cls, tags = port_class(case)
-        if not agree(ref, cls):
-            problems.append("verdict: reference=%s port=%s" % (ref, cls))
-        elif cls == "other":
-            what = sorted(set(t[4:60] if t.startswith("msg:") else t.split(":")[0] for t in tags))
-            notes.append("beyond the reference: " + "; ".join(what)[:90])
-        port_doc, perr = port_protocol(case)
-        compared = equal = total = 0
-        for entry in rec.get("launches", []):
-            if "events" not in entry:
-                notes.append("reference events: " + entry.get("error", "?")[:60])
-                continue
-            if port_doc is None:
-                continue
-            ours, err = event_list(events.port_events, port_doc, entry["launch"])
-            if err:
-                problems.append("port events: " + err[:80])
-                continue
-            compared += 1
-            total += len(entry["events"])
-            if ours == entry["events"]:
-                equal += 1
-            else:
-                theirs = set(map(tuple, entry["events"]))
-                mine = set(map(tuple, ours))
-                problems.append("events differ on block_dim=%d grid_dim=%d: %d only in the reference, %d only in the port; e.g. %s" % (
-                    entry["launch"]["block_dim"], entry["launch"]["grid_dim"], len(theirs - mine), len(mine - theirs),
-                    sorted(theirs ^ mine, key=str)[:2]))
-        if port_doc is None:
-            notes.append("no port protocol (%s)" % (perr or "")[:50])
-        if problems and ident in listed:
-            status = "LISTED"
-        elif not problems and cls == "unsupported" and ref != "unsupported":
-            status = "unsupported"
-        elif problems:
-            status = "DISAGREE"
-            bad += 1
-        else:
-            status = "agree"
-        counts[status] = counts.get(status, 0) + 1
-        print("%-6s %-10s reference=%-11s port=%-11s events: %d/%d launches equal, %d events  %s" % (
-            ident, status, ref, cls, equal, compared, total, " | ".join(problems + notes)))
+    jobs = int(os.environ.get("GPU_JOBS") or max(1, (os.cpu_count() or 1) * 2 // 3))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = [pool.submit(check_one, ident, rel, listed) for ident, _expect, rel in case_items]
+        for fut in futures:
+            status, is_bad, line = fut.result()
+            print(line, flush=True)
+            bad += is_bad
+            if status is not None:
+                counts[status] = counts.get(status, 0) + 1
     print("---- %d cases: %s" % (len(case_items), ", ".join("%d %s" % (v, k) for k, v in sorted(counts.items()))))
     return 1 if bad else 0
 
