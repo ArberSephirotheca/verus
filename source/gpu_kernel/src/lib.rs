@@ -96,12 +96,16 @@ pub fn expand_tokens(f: ItemFn) -> Result<TokenStream, Vec<Error>> {
 
 /// The items one `kernel fn` expands to.
 pub fn expand_fn(f: ItemFn) -> Result<Vec<Item>, Vec<Error>> {
-    let span = f.sig.ident.span();
-    let tokens = expand_tokens(f)?;
+    expand_analysed(&analyse(f)?)
+}
+
+/// The items an analysed kernel expands to.
+fn expand_analysed(a: &Analysed) -> Result<Vec<Item>, Vec<Error>> {
+    let tokens = emit::expand(&a.kernel, &a.inferred)?;
     match verus_syn::parse2::<Items>(tokens.clone()) {
         Ok(items) => Ok(items.0),
         Err(e) => Err(vec![Error::new(
-            span,
+            a.kernel.name.span(),
             format!("internal error: the kernel expansion does not parse: {}\n{}", e, tokens),
         )]),
     }
@@ -197,6 +201,48 @@ pub fn analyse_items(items: &[Item]) -> Vec<Result<Analysed, Vec<Error>>> {
     out
 }
 
+/// Whether the launch of a kernel says what the kernel stores: one line of
+/// `gpu-kernel followed`.
+pub struct Followed {
+    pub name: String,
+    /// Why the inference does not follow the kernel's values; `None` when it does.
+    pub why_not: Option<values::NotFollowed>,
+}
+
+/// `NAME followed`, or `NAME not-followed CODE: SENTENCE`.
+impl std::fmt::Display for Followed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.why_not {
+            None => write!(f, "{} followed", self.name),
+            Some(why) => write!(f, "{} not-followed {}: {}", self.name, why.code(), why),
+        }
+    }
+}
+
+/// Every kernel among `items` (also inside inline modules), in order: whether its values are
+/// followed. A kernel whose expansion is an error has its errors instead, the ones that
+/// `expand_items` returns for it.
+pub fn followed_items(items: &[Item]) -> Vec<Result<Followed, Vec<Error>>> {
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            Item::Fn(f) if kernel::is_kernel(f) => out.push(analyse(f.clone()).and_then(|a| {
+                // it is the launch that says so: a kernel without one has only errors (the
+                // inference may accept a kernel whose launch contract is then rejected)
+                expand_analysed(&a)?;
+                Ok(Followed { name: a.kernel.name.to_string(), why_not: a.inferred.values.err() })
+            })),
+            Item::Mod(m) => {
+                if let Some((_, content)) = &m.content {
+                    out.extend(followed_items(content));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,7 +250,7 @@ mod tests {
     use crate::sym::{self, Names};
 
     /// The kernel in `src` (the body of a `verus!` block), analysed.
-    fn analysed(src: &str) -> Analysed {
+    pub(crate) fn analysed(src: &str) -> Analysed {
         let tokens = preprocess(src.parse().expect("the source lexes"));
         let items = verus_syn::parse2::<Items>(tokens).expect("the source parses").0;
         let mut found = analyse_items(&items);
@@ -560,8 +606,9 @@ mod tests {
         assert_eq!(body.matches("self.next(").count(), 2, "{}", body);
 
         // kernels outside the first stage keep the launch they had, and say why
-        let why =
-            |src: &str| analysed(src).inferred.values.err().expect("the values are not followed");
+        let why = |src: &str| {
+            analysed(src).inferred.values.err().expect("the values are not followed").to_string()
+        };
         let w = why("kernel fn k(y: &Buf) { y[thread_idx()] = 1; sync_warp(); }");
         assert!(w.contains("warp barrier"), "{}", w);
         // a store in a loop is followed when two iterations store to two cells
@@ -581,6 +628,72 @@ mod tests {
             "kernel fn k(y: &Buf, z: &Buf) { y[thread_idx()] = 1; z[thread_idx()] = y[thread_idx()]; }",
         );
         assert!(w.contains("does not know"), "{}", w);
+    }
+
+    #[test]
+    fn the_kernels_of_a_file_are_listed_as_followed_or_not() {
+        // in the order of the file, the kernels of inline modules in their place
+        let tokens = preprocess(
+            "kernel fn first(x: &Buf, y: &Buf) { y[thread_idx()] = x[thread_idx()]; }
+            mod m {
+                kernel fn inside(y: &Buf) { y[thread_idx()] = 1; sync_warp(); }
+                mod deeper {
+                    kernel fn deeper_still(y: &Buf) { y[thread_idx()] = 1; y[thread_idx()] = 2; }
+                }
+            }
+            kernel fn no_expansion(y: &Buf) requires thread_idx() < 4 { y[thread_idx()] = 1; }
+            kernel fn no_protocol(y: &Buf) { if thread_idx() < 16 { sync_threads(); } }
+            kernel fn last(y: &Buf) { y[thread_idx()] = 7; }"
+                .parse()
+                .expect("the source lexes"),
+        );
+        let items = verus_syn::parse2::<Items>(tokens).expect("the source parses").0;
+        let lines: Vec<String> = followed_items(&items)
+            .iter()
+            .map(|k| match k {
+                Ok(line) => line.to_string(),
+                Err(e) => format!(
+                    "error: {}",
+                    e.iter().map(|x| x.msg.clone()).collect::<Vec<_>>().join("; ")
+                ),
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "first followed",
+                "inside not-followed warp-barrier: a warp barrier (what a cell holds across one is not derived yet)",
+                "deeper_still not-followed several-stores: two stores to `y`",
+                // a kernel has a line if it has an expansion: this one has a protocol, and
+                // its launch contract is what the expansion rejects
+                "error: the launch contract holds for a whole block; it cannot mention `thread_idx()`",
+                "error: this branch contains a barrier or a warp collective, so every thread of the block must take it the same way; its condition depends on the thread index",
+                "last followed",
+            ]
+        );
+        assert!(analyse_items(&items)[3].is_ok(), "`no_expansion` has a protocol");
+
+        // the errors are those of the expansion, and the sentence of a kernel that is not
+        // followed is the one in the documentation of its launch
+        let listed: Vec<String> = followed_items(&items)
+            .into_iter()
+            .filter_map(|k| k.err())
+            .flatten()
+            .map(|e| e.msg)
+            .collect();
+        let (out, errors) = expand_stream(items);
+        assert_eq!(listed, errors.into_iter().map(|e| e.msg).collect::<Vec<_>>());
+        let text = out.to_string();
+        for sentence in [
+            "a warp barrier (what a cell holds across one is not derived yet)",
+            "two stores to `y`",
+        ] {
+            let doc = format!(
+                "It says nothing about the buffers the kernel stores to: the kernel has {}.",
+                sentence
+            );
+            assert!(text.contains(&doc), "{}", doc);
+        }
     }
 
     #[test]

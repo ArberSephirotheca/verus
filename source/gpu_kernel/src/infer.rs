@@ -38,7 +38,7 @@
 
 use crate::kernel::{Error, Kernel, Missing, ParamKind};
 use crate::sym::{self, CmpOp, Names, Sym, Ty, WrapOp, add, cmp, int, ite, mul, not, simp, sub};
-use crate::values::{self, Plan};
+use crate::values::{self, NotFollowed, Plan};
 use proc_macro2::Span;
 use quote::format_ident;
 use std::cell::RefCell;
@@ -2999,7 +2999,7 @@ pub struct Inferred {
     pub protocol: Protocol,
     pub body: Block,
     /// The kernel's values (`crate::values`), or why the inference does not follow them.
-    pub values: Result<Plan, String>,
+    pub values: Result<Plan, NotFollowed>,
     /// The block phase in which every thread ends: the number of block barriers it executes.
     pub last_bp: Sym,
 }

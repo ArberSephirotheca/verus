@@ -5,6 +5,16 @@
 //!   gpu-kernel emit-protocol FILE.rs   print the inferred protocols as JSON
 //!   gpu-kernel emit-cuda FILE.rs       print every kernel as CUDA C (the twin given to
 //!                                      the original faial-subgroup)
+//!   gpu-kernel followed FILE.rs        print one line for every kernel, in the order of
+//!                                      the file: `NAME followed` if its launch says what
+//!                                      the kernel stores, or else
+//!                                      `NAME not-followed CODE: SENTENCE`, with the code of
+//!                                      the kind of reason (`values::Kind`) and the reason
+//!                                      as the documentation of the launch has it. A
+//!                                      rejected kernel has no line, and its errors are
+//!                                      printed as by `expand`
+//!   gpu-kernel capabilities            print what a kernel cannot contain yet, with the
+//!                                      name under which each is rejected
 //!
 //! Exit status: 0, or 1 if a kernel was rejected, or 2 for a usage or parse error.
 
@@ -67,9 +77,10 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    if args.len() != 3 || !["expand", "emit-protocol", "emit-cuda"].contains(&args[1].as_str()) {
+    let commands = ["expand", "emit-protocol", "emit-cuda", "followed"];
+    if args.len() != 3 || !commands.contains(&args[1].as_str()) {
         eprintln!(
-            "usage: gpu-kernel expand FILE.rs\n       gpu-kernel emit-protocol FILE.rs\n       gpu-kernel emit-cuda FILE.rs\n       gpu-kernel capabilities"
+            "usage: gpu-kernel expand FILE.rs\n       gpu-kernel emit-protocol FILE.rs\n       gpu-kernel emit-cuda FILE.rs\n       gpu-kernel followed FILE.rs\n       gpu-kernel capabilities"
         );
         return ExitCode::from(2);
     }
@@ -124,6 +135,21 @@ fn main() -> ExitCode {
                                 first = false;
                                 print!("{}", text);
                             }
+                            Err(errors) => {
+                                failed = true;
+                                report(path, &errors);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "followed" => {
+            for part in parts {
+                if let Part::Verus(items) = part {
+                    for k in verus_gpu_kernel::followed_items(&items) {
+                        match k {
+                            Ok(line) => println!("{}", line),
                             Err(errors) => {
                                 failed = true;
                                 report(path, &errors);
