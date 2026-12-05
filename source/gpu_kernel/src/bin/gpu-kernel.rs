@@ -58,9 +58,18 @@ fn parts(path: &str, src: &str) -> Result<Vec<Part>, String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 && args[1] == "capabilities" {
+        println!(
+            "What a kernel cannot contain yet. Each is rejected with an error that names it.\n"
+        );
+        for m in verus_gpu_kernel::kernel::Missing::ALL {
+            println!("{:<22}{}", m.name(), m.what());
+        }
+        return ExitCode::SUCCESS;
+    }
     if args.len() != 3 || !["expand", "emit-protocol", "emit-cuda"].contains(&args[1].as_str()) {
         eprintln!(
-            "usage: gpu-kernel expand FILE.rs\n       gpu-kernel emit-protocol FILE.rs\n       gpu-kernel emit-cuda FILE.rs"
+            "usage: gpu-kernel expand FILE.rs\n       gpu-kernel emit-protocol FILE.rs\n       gpu-kernel emit-cuda FILE.rs\n       gpu-kernel capabilities"
         );
         return ExitCode::from(2);
     }

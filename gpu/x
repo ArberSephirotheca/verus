@@ -177,6 +177,7 @@ COMMANDS = [
     ("model", "[-j N] [--only ID ...]", "the suite of kernels written against the model"),
     ("kernels", "[-j N] [--only ID ...]", "the suite of kernels in the kernel syntax"),
     ("expand", "FILE.rs", "what a `kernel fn` expands to (also: `cuda`, `protocol`: its CUDA twin, its inferred protocol)"),
+    ("capabilities", "", "what a kernel cannot contain yet: the names under which it is rejected"),
     ("record", "ID ...", "run the reference on the twin of a case and record what it says (needs faial-subgroup)"),
     ("conform", "[ID ...]", "compare cases with their records"),
     ("trusted", "[--accept NOTE [FILE ...]]", "the trusted files and whether they are as accepted; --accept records an accepted change"),
@@ -200,7 +201,9 @@ def main(argv):
         return usage()
     cmd, args = argv[0], argv[1:]
     if cmd == "build":
-        return sh("cd source && source ../tools/activate && vargo build --release && cargo build --release -p verus_gpu_kernel")
+        # (two shells: `activate` replaces `cargo` by a notice to use vargo)
+        return sh("(cd source && source ../tools/activate && vargo build --release) && "
+                  "(cd source && cargo build --release -p verus_gpu_kernel)")
     if cmd == "lint":
         return subprocess.call([PY, os.path.join(TOOLS, "lint.py")] + args)
     if cmd == "fast":
@@ -247,6 +250,8 @@ def main(argv):
     if cmd in ("expand", "cuda", "protocol"):
         sub = {"expand": "expand", "cuda": "emit-cuda", "protocol": "emit-protocol"}[cmd]
         return subprocess.call([GPU_KERNEL, sub] + args)
+    if cmd == "capabilities":
+        return subprocess.call([GPU_KERNEL, "capabilities"])
     if cmd in ("record", "conform"):
         return subprocess.call([PY, os.path.join(TOOLS, "conform.py"), "record" if cmd == "record" else "check"] + args)
     if cmd == "trusted":
