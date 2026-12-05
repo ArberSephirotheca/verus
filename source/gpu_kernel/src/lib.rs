@@ -313,6 +313,63 @@ mod tests {
         }
     }
 
+    /// What a statement of a kernel body can look like to Verus's parser once it is expanded:
+    /// a loop with clauses, a block, a call, a `let`, a branch, a proof.
+    fn shapes(tag: &str) -> Vec<String> {
+        [
+            "y[thread_idx()] = 1;",
+            "let a_T = x[thread_idx()];",
+            "x[thread_idx()];",
+            "let mut w_T: u32 = 0; while w_T < n invariant w_T <= n, decreases n - w_T, { w_T = w_T + 1; }",
+            "let mut o_T: u32 = 4; while o_T > 0 { o_T = o_T / 2; }",
+            "for i_T in 0..n { let b_T = x[i_T]; }",
+            "for i_T in 0..n invariant true, { }",
+            "for i_T in (0..n).step_by(2) { let b_T = x[i_T]; }",
+            "for r_T in 0..n { sync_threads(); }",
+            "for r_T in 0..n { let s_T = shfl_xor(1, 1); }",
+            "if n > 1 { let b_T = x[0]; }",
+            "if n > 1 { sync_threads(); }",
+            "if n > 1 { let c_T = x[0]; } else { let d_T = x[1]; }",
+            "sync_threads();",
+            "let s_T = shfl_xor(thread_idx(), 1);",
+            "{ let e_T = x[0]; }",
+            "{ }",
+            "proof { }",
+            "assert(true);",
+        ]
+        .iter()
+        .map(|s| s.replace("_T", tag))
+        .collect()
+    }
+
+    #[test]
+    fn two_statements_in_a_row_expand_to_what_verus_parses() {
+        // `while c invariant i { } { .. }` is refused by Verus's parser, and a store expands
+        // to a block: what one statement expands to must not depend on its neighbour.
+        let (first, second) = (shapes("_1"), shapes("_2"));
+        for a in &first {
+            for b in &second {
+                let src = format!("kernel fn k(n: u32, x: &Buf, y: &Buf) {{ {} {} }}", a, b);
+                let tokens = preprocess(src.parse().unwrap());
+                let Ok(Items(items)) = verus_syn::parse2::<Items>(tokens) else {
+                    // a block that the author wrote after a loop: Verus refuses the source
+                    assert!(b.starts_with('{'), "`{}` then `{}` does not parse", a, b);
+                    continue;
+                };
+                match analyse_items(&items).remove(0) {
+                    // the pair is not a kernel (two stores to `y`, say): not this test's
+                    Err(_) => assert!(a.starts_with("y[") && b.starts_with("y[")),
+                    Ok(k) => {
+                        if let Err(e) = expand_analysed(&k) {
+                            let msg = e[0].msg.lines().next().unwrap_or("").to_string();
+                            panic!("`{}` then `{}`: {}", a, b, msg);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn what_is_missing_is_rejected_by_name() {
         let mut names = std::collections::HashSet::new();

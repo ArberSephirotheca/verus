@@ -172,6 +172,16 @@ pub enum Mode {
     Write,
 }
 
+/// Why an access may not happen although every condition of its site holds: the inference
+/// leaves out what it does not know, and a site is then more than the body does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Maybe {
+    /// It is under a condition whose value the inference does not know.
+    Condition,
+    /// It is in a loop of which the inference does not know that it runs once.
+    Loop,
+}
+
 /// One memory access of the body.
 #[derive(Clone, Debug)]
 pub struct Site {
@@ -182,6 +192,9 @@ pub struct Site {
     pub index: Option<Sym>,
     /// Conditions on the path (those the inference knows).
     pub guards: Vec<Sym>,
+    /// `None`: the access happens exactly when the guards hold, for every value of the
+    /// binders. Otherwise it may also not happen then, and why.
+    pub maybe: Option<Maybe>,
     /// The loop variables the site depends on, outermost first.
     pub binders: Vec<usize>,
     /// Block phase and warp phase of the access.
@@ -560,6 +573,9 @@ struct Walker<'k> {
     env: Env,
     /// Known conditions on the way here.
     path: Vec<Sym>,
+    /// What on the way here is not in `path` because the inference does not know it,
+    /// outermost first.
+    maybe: Vec<Maybe>,
     /// Enclosing counted loops, outermost first.
     active: Vec<usize>,
     c: Counters,
@@ -933,6 +949,7 @@ impl<'k> Walker<'k> {
     ) -> (usize, Option<Stmt>) {
         let index = index.filter(|v| v.ty != Ty::Bool).map(|v| v.sym);
         let mut guards = self.path.clone();
+        let mut maybe = self.maybe.first().copied();
         // The loop variables the site depends on, directly or through the range of another.
         let mut used: Vec<usize> = Vec::new();
         let note = |s: &Sym, used: &mut Vec<usize>| {
@@ -966,6 +983,9 @@ impl<'k> Walker<'k> {
                     note(&nonempty, &mut used);
                     guards.push(nonempty);
                 }
+            } else {
+                // whether the loop runs at all is not known
+                maybe = maybe.or(Some(Maybe::Loop));
             }
         }
         let binders: Vec<usize> =
@@ -977,6 +997,7 @@ impl<'k> Walker<'k> {
             buf,
             index,
             guards,
+            maybe,
             binders: binders.clone(),
             bp: self.c.bp.clone(),
             wp: self.c.wp.clone(),
@@ -1050,9 +1071,15 @@ impl<'k> Walker<'k> {
         let mut value = None;
         let n = b.stmts.len();
         for (i, stmt) in b.stmts.iter_mut().enumerate() {
-            match stmt {
+            match &mut *stmt {
                 Stmt::Expr(e, None) if i + 1 == n => value = self.expr(e),
                 other => self.stmt(other),
+            }
+            // Verus's parser refuses a block right after the body of a loop that has clauses
+            // (it may be a clause that lacks its parentheses), and a store expands to a
+            // block: a loop that is a statement ends in `;`.
+            if let Stmt::Expr(Expr::While(_) | Expr::ForLoop(_), semi @ None) = stmt {
+                *semi = Some(Default::default());
             }
         }
         self.env.pop();
@@ -1563,16 +1590,20 @@ impl<'k> Walker<'k> {
                     );
                 }
                 // the right operand runs only when the left one allows it
-                let pushed = match &l {
+                match &l {
                     Some(v) => {
-                        self.path.push(if is_and { v.sym.clone() } else { not(v.sym.clone()) });
-                        true
+                        self.path.push(if is_and { v.sym.clone() } else { not(v.sym.clone()) })
                     }
-                    None => false,
-                };
+                    None => self.maybe.push(Maybe::Condition),
+                }
                 let r = self.expr(&mut b.right).filter(|v| v.ty == Ty::Bool);
-                if pushed {
-                    self.path.pop();
+                match &l {
+                    Some(_) => {
+                        self.path.pop();
+                    }
+                    None => {
+                        self.maybe.pop();
+                    }
                 }
                 let (l, r) = (l?, r?);
                 let s = if is_and {
@@ -1819,8 +1850,9 @@ impl<'k> Walker<'k> {
         let base_env = self.env.clone();
 
         if !levels.any() {
-            if let Some(c) = &cond {
-                self.path.push(c.clone());
+            match &cond {
+                Some(c) => self.path.push(c.clone()),
+                None => self.maybe.push(Maybe::Condition),
             }
             let v_then = self.block(&mut i.then_branch);
             if cond.is_some() {
@@ -1834,8 +1866,13 @@ impl<'k> Walker<'k> {
                 Some((_, els)) => self.else_branch(els),
                 None => None,
             };
-            if cond.is_some() {
-                self.path.pop();
+            match &cond {
+                Some(_) => {
+                    self.path.pop();
+                }
+                None => {
+                    self.maybe.pop();
+                }
             }
             let env_else = std::mem::take(&mut self.env);
             self.env = Self::merge_env(env_then, env_else, cond.as_ref());
@@ -2906,7 +2943,10 @@ impl<'k> Walker<'k> {
         if let Some(c) = &cond {
             self.path.push(c.clone());
         }
+        // how often the body runs is not known, not even whether it runs
+        self.maybe.push(Maybe::Loop);
         self.block(&mut w.body);
+        self.maybe.pop();
         if cond.is_some() {
             self.path.pop();
         }
@@ -3033,6 +3073,7 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         proto: Protocol::default(),
         env: vec![scope.clone()],
         path: Vec::new(),
+        maybe: Vec::new(),
         active: Vec::new(),
         c: Counters::zero(),
         block_sched: Vec::new(),
