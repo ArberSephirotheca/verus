@@ -129,6 +129,18 @@ contents, the `step` of every block phase, and that the device holds the last vi
 cell that no other block may store to (`block_ran`); a cell that no thread may write is as
 it was. Its kernels are `gpu/tests/model/grid_memory/`.
 
+Floats and tensor cores (`rfcs/0008`, since 2026-12-05). A cell holds 32 bits and a float
+is kept as its bits. An operation of the device on floats (`f_add`, `f_mul`, `f_exp2`,
+...) returns the value of an uninterpreted function of its operands: the model says which
+operations were applied to which values in which order, not which number comes out. The
+tensor-core multiply-accumulate gives every lane its four elements of D, each as one
+uninterpreted function of its row of A, its column of B and its element of C, collected
+from the registers of the lanes by the layout of PTX; a kernel declares what every lane
+supplies (`Protocol::mma_inv`), as for a shuffle. This is the first of the two layers of
+functional correctness (the output is that of a specification program over the same
+operations); what the functions are as numbers is the second. Its kernels are
+`gpu/tests/model/tensor_values/`.
+
 In the kernel syntax (`rfcs/0007`, first stage since 2026-12-02) the author writes nothing
 for this: where every store is an expression of loaded values, the expansion writes `next`
 and the proofs, and `NAME::launch` gets a postcondition that says, for every store to a
@@ -189,6 +201,6 @@ arrays as guards and bounds of barriers and collectives.
 - Typed buffers, floats as data with meaning, two- and three-dimensional launches.
 - Kernel functions calling kernel functions; exits from inside loops; `while` loops around
   barriers; barrier loops nested in barrier loops of symbolic length.
-- Clusters and tensor cores in the kernel syntax (the model has them).
+- Clusters, tensor cores and float operations in the kernel syntax (the model has them).
 - Atomics (waiting for a theory).
 - A mechanised proof of the model against the WarpDRF semantics.

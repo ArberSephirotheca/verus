@@ -4,9 +4,9 @@
 //   out[(unsigned)c[0] % 4 + 4 * t] = 1;     // fine: the remainder is below 4 whatever c[0] is
 //   out[__float_as_uint(c[1])] = 1;          // not fine: nothing is known about c[1]
 //
-// What "safety only" means for the values: the library says nothing about the result of the
-// mma, so a kernel may store it, or use it where any value will do, but cannot use it where
-// a proof is needed. Here the first write is accepted (the index is in the thread's own four
+// The library does not say which number the result of the mma is (since RFC 0008 it is the
+// value of an uninterpreted function of the warp's operands), so a kernel may store it, or
+// use it where any value will do, but cannot use it where a proof needs a number. Here the first write is accepted (the index is in the thread's own four
 // cells for every value of c[0]) and the second is refused.
 use crate::gpu::*;
 use vstd::prelude::*;

@@ -105,7 +105,7 @@ M1n      rejected regress/m1n_two_files.rs
 # ---- the two capability probes after their author declares roles for the participation pass
 A03r     rejected regress/a03r_roles_declared.rs
 A04r     rejected regress/a04r_roles_declared.rs
-# ---- tensor cores (new): mma.sync as a warp primitive, SAFETY ONLY (its result is not specified)
+# ---- tensor cores (new): mma.sync as a warp primitive, its SAFETY (for its value see TP1 to TJ1 below)
 T1       verifies mma/t1_mma_tile.rs
 T2       verifies mma/t2_mma_rows.rs
 T3n      rejected mma/t3n_mma_lane_guard.rs
@@ -181,3 +181,14 @@ GJ1      verifies grid_memory/gj1_reader_is_alone.rs
 GJ2      verifies grid_memory/gj2_blocks_interleaved.rs
 GT1      verifies grid_memory/gt1_expansion_target_rotate.rs
 GT2      rejected grid_memory/gt2_launch_claims_another_function.rs
+# ---- floats and tensor cores, with values (new, RFC 0008): a float is its bits, a float operation of the device is a named function of its operands, and the multiply-accumulate gives every lane its elements of D as one function of a row of A, a column of B and an element of C, by the layout of PTX
+TP1      verifies tensor_values/tp1_float_saxpy.rs
+TP2      verifies tensor_values/tp2_mma_tile.rs
+TP3      verifies tensor_values/tp3_accumulate.rs
+TN1      rejected tensor_values/tn1_float_not_a_number.rs
+TN2      rejected tensor_values/tn2_wrong_element_supplied.rs
+TN3      rejected tensor_values/tn3_result_in_the_wrong_cell.rs
+TN4      rejected tensor_values/tn4_host_claims_another_row.rs
+TN5      rejected tensor_values/tn5_no_contradiction.rs
+TN6      rejected tensor_values/tn6_others_not_known_before.rs
+TJ1      verifies tensor_values/tj1_layout.rs

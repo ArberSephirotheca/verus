@@ -18,8 +18,8 @@ Changes relative to `../footprint` (the library's obligations are unchanged):
   of the primitive.
 * Two items are new: A03r and A04r, the two capability probes after their author declares
   roles. They are rejected as well.
-* Tensor cores (added later, items T1 to T8n): `mma_bf16` is `warp(primitive)`. Safety only;
-  see "Tensor cores" below.
+* Tensor cores (added later, items T1 to T8n): `mma_bf16` is `warp(primitive)`. These items
+  are about its safety; see "Tensor cores" below. Its value came with the items TP1 to TJ1.
 * Clusters (added later, items K1 to K12): a third barrier level above the block, and loads
   through distributed shared memory; see "Clusters" below. For this, every footprint got a
   third phase: `wr`, `rd`, `race_free`, `grid_free` and `run.stable` take a cluster phase
@@ -38,8 +38,15 @@ Changes relative to `../footprint` (the library's obligations are unchanged):
   kernel syntax; four kernels, two proofs and the target verify, eight kernels and a wrong
   target must not. See `../../rfcs/0006-values-on-a-grid.md`. No existing item changed.
 
-Result of `./run.sh` with this tree's Verus: 168 items, 0
-mismatches; 46 verify, 122 are rejected, every one of them by Verus (or rustc). The 15 items that `../footprint` could reject
+* Floats and tensor cores, with values (added later, items TP1 to TJ1, `tensor_values/`): a
+  float is its bits, a float operation of the device is a named function of its operands,
+  and `mma_bf16` gives a lane its elements of D as one function of a row of A, a column of B
+  and an element of C, by the layout of PTX; three kernels and the proof about the layout
+  verify, six kernels must not. See `../../rfcs/0008-float-and-tensor-values.md`. No
+  existing item changed (a kernel that declares no `mma_inv` has nothing new to prove).
+
+Result of `./run.sh` with this tree's Verus: 178 items, 0
+mismatches; 50 verify, 128 are rejected, every one of them by Verus (or rustc). The 15 items that `../footprint` could reject
 only with the lint (G1 to G3, RT13, A02, A02b, A02c, A03, A03b, A03c, A04, N01, N03x, P4, M1n)
 are among them.
 
@@ -90,12 +97,14 @@ and runs `verus --crate-type=lib --no-cheating --no-external-by-default` on it. 
 | No two launches overlap | rustc + Verus + `gpu.rs` | the launch borrows the `Device` exclusively and may touch only its buffers | A07, A07b |
 | Thread handles cannot be forged, copied or edited | rustc + Verus | opaque `Thread`, created only by the launch rules | RT1 to RT5 |
 
-## Tensor cores: `mma.sync`, safety only
+## Tensor cores: `mma.sync`, safety
 
 `th.mma_bf16(c, a, b)` stands for the wrapper that inference kernels put
 around `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` (`c += a * b` on one tile, every
 lane holding its fragments in registers). The decision on 2026-11-28 was to check its safety
-and leave its functional correctness for later.
+and leave its functional correctness for later; this section is the safety. Since RFC 0008
+the result has a value as well (`tensor_values/`): an uninterpreted function of the operands
+of the warp, so a kernel still cannot use it where a number is needed (T7n).
 
 What PTX requires of the instruction (PTX ISA 9.5, "Multiply-and-Accumulate Instruction:
 mma", read on 2026-11-28):
@@ -230,7 +239,7 @@ What is left out:
 
 ## Trusted base
 
-* `gpu.rs`: 37 `external_body` items, 14 uninterpreted spec functions, and the roles it assigns.
+* `gpu.rs`: 47 `external_body` items, 25 uninterpreted spec functions, and the roles it assigns.
 * The crate root that `harness.py` generates and the flags `--no-cheating --no-external-by-default`.
 * Verus with the participation pass, rustc, Z3. The argument for the pass is in
   `../../verus-patch/README.md`; it is on paper.
@@ -251,8 +260,8 @@ What is left out:
   launch contract about the contents of memory (A10).
 * One-dimensional blocks and grids, warp width 32; a partial last warp with full-mask
   primitives is accepted (A11); the host cannot read or write buffers. No votes, one form of
-  `mma.sync` (safety only), distributed shared memory for loads only, buffers of u32 cells
-  only.
+  `mma.sync`, distributed shared memory for loads only, buffers of u32 cells only (a float
+  is kept as its bits, a 16-bit element in the lower half of a cell).
 * No atomics, on purpose (decided 2026-11-28): they wait for a theory. WarpDRF's language and
   theorem do not cover them. A kernel cannot use one: the library offers none, and kernel
   code cannot reach memory in any other way.
