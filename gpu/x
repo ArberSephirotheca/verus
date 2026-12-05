@@ -29,7 +29,9 @@ STEPS = {
     "lint": ("static checks (gpu/tools/lint.py: what each one enforces is in its --help)",
              "python3 gpu/tools/lint.py && python3 gpu/tools/lint.py --self-test && python3 gpu/x plan --self-test"),
     "unit": ("unit tests of the kernel syntax's expansion, and the gpu-kernel tool",
-             "(cd source && cargo test -q -p verus_gpu_kernel 2>&1 | tail -3) && "
+             # (the summary lines of the targets that have tests; a failure, with its lines)
+             "(cd source && cargo test -q -p verus_gpu_kernel 2>&1 "
+             "| grep -E '^test result: .* [1-9][0-9]* (passed|failed)|FAILED|panicked|^error') && "
              "(cd source && cargo build -q --release -p verus_gpu_kernel) && " + STALE),
     "events": ("self-test of the evaluator that runs protocols on concrete launches",
                "python3 gpu/tools/events.py --self-test"),

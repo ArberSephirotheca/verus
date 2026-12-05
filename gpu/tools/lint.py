@@ -343,7 +343,7 @@ def path_exists(doc, token):
         return True  # `A/B` in capitals, `1/2`: not a path
     import glob
     roots = [os.path.dirname(doc), GPU, REPO, os.path.join(REPO, "source")]
-    for r in roots:  # the path itself, or the beginning of a file name (`rfcs/0004`, a case without `.rs`)
+    for r in roots:  # the path itself, or the beginning of a file name (a case without `.rs`)
         full = os.path.normpath(os.path.join(r, token))
         if os.path.exists(full) or (not token.endswith("/") and glob.glob(full + "[-.]*")):
             return True
@@ -369,10 +369,12 @@ def self_test():
     assert items == [("A1", "verifies", "a/x.rs"), ("A2", "rejected", "a/y.rs")], items
     assert MACHINE.search("see /home" + "/someone/x") and MACHINE.search("/tmp" + "/claude-1/x")
     assert not MACHINE.search("the home directory, /homework/ and /usr/share")
-    assert DOC_PATH.findall("see `gpu/lib/gpu.rs` and `../rfcs/0005-values.md`, not `launch_v` or `gpu.rs`") == [
-        "gpu/lib/gpu.rs", "../rfcs/0005-values.md"]
-    assert path_exists(os.path.join(GPU, "x.md"), "tools/lint.py") and path_exists(os.path.join(GPU, "x.md"), "rfcs/")
-    assert not path_exists(os.path.join(GPU, "x.md"), "rfcs/0000-no-such.md")
+    assert DOC_PATH.findall("see `gpu/lib/gpu.rs` and `../tools/lint.py`, not `launch_v` or `gpu.rs`") == [
+        "gpu/lib/gpu.rs", "../tools/lint.py"]
+    # (the paths below are this tool's own: the self-test must not depend on what else is in the tree)
+    assert path_exists(os.path.join(GPU, "x.md"), "tools/lint.py") and path_exists(os.path.join(GPU, "x.md"), "tools/")
+    assert path_exists(os.path.join(GPU, "x.md"), "tools/lint")  # the beginning of a file name
+    assert not path_exists(os.path.join(GPU, "x.md"), "tools/no-such.md")
     assert path_exists(os.path.join(GPU, "x.md"), "gpu/tools/lint.py")
     assert not path_exists(os.path.join(GPU, "x.md"), "gpu/tools/no_such_file.py")
     assert path_exists(os.path.join(GPU, "x.md"), "gpu/tests/kernels/<capability>/")
