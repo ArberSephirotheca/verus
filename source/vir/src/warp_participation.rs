@@ -397,7 +397,8 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                if let Some(dest) = dest {
+                // One destination per return value; each gets the divergence of the call.
+                for dest in dest.iter() {
                     self.init(&dest.dest, dest.is_init, result_div);
                 }
                 match body {
