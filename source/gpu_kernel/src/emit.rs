@@ -2,7 +2,7 @@
 //! (`gpu/lib/gpu.rs`): the kernel type, its `Protocol`, `GridProtocol` and `Kernel`
 //! implementations, and the host-side `launch`.
 //!
-//! Everything emitted here is ordinary, untrusted Verus code (gpu/DESIGN.md, rule 1).
+//! Everything emitted here is ordinary, untrusted Verus code.
 
 use crate::infer::{Inferred, Level, Mode, Protocol, Sched, SpecQueries, TH, item_len, sched_len};
 use crate::kernel::{Error, Kernel, ParamKind};

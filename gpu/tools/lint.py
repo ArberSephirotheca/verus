@@ -338,8 +338,8 @@ def path_exists(doc, token):
     token = token.rstrip(".,")
     if "*" in token or "{" in token or "NAME" in token or "FILE" in token or "<" in token:
         return True  # a pattern, not one path
-    if re.search(r"[A-Z]{2}|^[0-9./-]+$", token.replace("README", "").replace("AGENTS", "").replace("DESIGN", "")
-                 .replace("CAPABILITIES", "").replace("DISAGREEMENTS", "").replace("BENCHMARK", "").replace("REGRESSION", "")):
+    if re.search(r"[A-Z]{2}|^[0-9./-]+$", token.replace("README", "").replace("AGENTS", "").replace("ASSUMPTIONS", "")
+                 .replace("DISAGREEMENTS", "").replace("BENCHMARK", "").replace("REGRESSION", "")):
         return True  # `A/B` in capitals, `1/2`: not a path
     import glob
     roots = [os.path.dirname(doc), GPU, REPO, os.path.join(REPO, "source")]

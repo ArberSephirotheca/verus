@@ -6,8 +6,6 @@
 //! model (the footprint of every access, the block and warp schedules, the loop invariants
 //! about phases) is inferred from the body; the inference is a port of faial-subgroup's
 //! (`infer.rs`). Nothing this crate produces is trusted: Verus and the model check it.
-//!
-//! See gpu/DESIGN.md and gpu/rfcs/ in the repository.
 
 pub mod check;
 pub mod cuda;

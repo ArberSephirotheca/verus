@@ -16,8 +16,7 @@ Only the maintainer closes a row as *intended*.
 Three rows were closed on 2026-11-29, all about values loaded from memory. KF12
 (`faial/read_congruence.rs`) and KS8 (`barrier/data_guarded_barrier.rs`) by making the port
 and the model agree with the reference: the model now relates the values that threads of
-different warps and blocks load from one cell, and the port uses it (`gpu/DESIGN.md`, "What
-the model says about values"). KL6 (`loads/stored_flag_barrier.rs`: a barrier under
+different warps and blocks load from one cell, and the port uses it. KL6 (`loads/stored_flag_barrier.rs`: a barrier under
 `if (flag[0] > 0)` in a kernel that stores to `flag[1]` two barriers later) by a change of the
 port alone: where a barrier or a collective depends on a value loaded from a buffer the
 kernel stores to, the inference now names it as the value the cell has in that block phase or

@@ -10,7 +10,3 @@ the tree under `gpu/`, and the kernel syntax in `source/gpu_kernel`.
   are the maintainer's to decide: propose them, do not settle them in code.
 - Commit locally. Pushing is the maintainer's to ask for.
 - Report the commands you ran and what they printed, and say what was not checked.
-<!-- domain -->
-- `gpu/DESIGN.md` says what the pieces are and which rules must keep holding; `gpu/rfcs/` has
-  the decisions with their reasons.
-<!-- /domain -->

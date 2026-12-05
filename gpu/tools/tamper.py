@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Nothing generated is trusted (gpu/DESIGN.md, rule 1): check it by lying.
+"""Nothing generated is trusted: check it by lying.
 
 The expansion of a `kernel fn` contains what the port inferred: footprints, schedules, phases,
 race proofs. A wrong inference must not be able to make a wrong kernel verify. This script
