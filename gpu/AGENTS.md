@@ -14,21 +14,3 @@ the tree under `gpu/`, and the kernel syntax in `source/gpu_kernel`.
 - `gpu/DESIGN.md` says what the pieces are and which rules must keep holding; `gpu/rfcs/` has
   the decisions with their reasons.
 <!-- /domain -->
-<!-- process -->
-
-## Working rules
-
-1. Stay inside the agreed change. Note neighbouring improvements in the hand-over instead of
-   making them.
-2. Not the goal, and in need of the maintainer's explicit go-ahead: verifying third-party
-   kernels one by one, hardening or extending faial-subgroup, tools that sit outside Verus,
-   fuzzing campaigns. The goal is one framework in which an inference engine's host code and
-   its kernels are verified together; check a piece of work against it before starting.
-3. When the port and the reference disagree on a case, classify the disagreement in
-   `gpu/tests/kernels/DISAGREEMENTS.md` (our bug, its bug, an intended difference with its
-   reason). After `gpu/x record`, read the twin: it must say what the kernel says.
-4. If a check still fails after three attempts at the same problem, stop and report what was
-   tried.
-5. End a piece of work with: what changed, the commands run and their results, what was not
-   checked, anything noticed but left alone, and open questions for the maintainer.
-<!-- /process -->
