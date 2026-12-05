@@ -25,7 +25,7 @@ Every message says what to do. Exit status 0 iff no check complains.
                 forbidden in the untracked `gpu/local.env` (`FORBIDDEN_WORDS=a,b,c`).
   docs          a path that a document under `gpu/` names in backquotes exists, relative to
                 the document, to `gpu/`, to the root or to `source/` (not checked: the frozen
-                `gpu/rfcs/`, `gpu/notes/`). A path of another repository is written with the
+                `gpu/rfcs/`). A path of another repository is written with the
                 repository in front, as in `faial-subgroup:examples/drf`.
 """
 import hashlib
@@ -329,7 +329,7 @@ DOC_PATH = re.compile(r"`((?:\.\.?/)*[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.*{},<>-]+)+/
 def doc_files():
     out = []
     for dirpath, dirs, names in os.walk(GPU):
-        dirs[:] = [d for d in dirs if not (dirpath == GPU and d in ("rfcs", "notes", "notes-local"))]
+        dirs[:] = [d for d in dirs if not (dirpath == GPU and d in ("rfcs", "notes-local"))]
         out += [os.path.join(dirpath, n) for n in names if n.endswith(".md")]
     return sorted(out)
 
