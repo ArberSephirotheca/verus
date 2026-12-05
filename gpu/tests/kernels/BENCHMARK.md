@@ -6,7 +6,7 @@ table says, item by item, what the kernel syntax makes of the same kernel: the k
 writes the CUDA-style body and a launch contract, everything else is inferred.
 
 *Port* is what Verus says about the case; *Reference* is what faial-subgroup says about its
-CUDA twin (`conform.py`; classes as in `rfcs/0004`). Those two columns and the count below
+CUDA twin (`conform.py`, which also says what the classes are). Those two columns and the count below
 the table are written by `conform.py benchmark` from the two results; the rest is written by
 hand.
 

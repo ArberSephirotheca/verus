@@ -29,7 +29,7 @@
 //! of the number of stores to the array that precede it in the program text.) Everywhere
 //! else such a load is not a known value.
 //!
-//! Correspondence with faial-subgroup (gpu/rfcs/0003):
+//! Correspondence with faial-subgroup:
 //!   protocol extraction        -> `Walker::site`, the environment and the path
 //!   wellformed.ml              -> `Walker::if_expr`, `Walker::for_loop`: code around a
 //!                                 barrier must be under uniform guards

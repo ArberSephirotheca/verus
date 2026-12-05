@@ -1,6 +1,6 @@
 //! The kernel printed as CUDA C (`gpu-kernel emit-cuda`): the *twin* that the original
 //! faial-subgroup is run on, so that its verdict and its protocol can be compared with the
-//! port's (gpu/rfcs/0004-conformance.md).
+//! port's (`gpu/tools/conform.py`).
 //!
 //! The printing is syntax-directed, statement by statement. It does not go through the
 //! inference: the twin must say what the kernel says, not what the port concluded about it.
