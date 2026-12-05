@@ -264,64 +264,78 @@ def put(path, text, dry, changed, ident):
             f.write(text)
 
 
-def record(case_items, dry=False):
+def record_one(ident, rel, dry):
+    """One case: (what differs from the record, the line to print)."""
     changed = []
-    for ident, _expect, rel in case_items:
-        case = os.path.join(KERNELS, rel)
-        base = case[:-3]
-        twin, why = twin_of(case)
-        out = {"case": rel}
-        if twin is None:
-            out["twin"] = None
-            out["no_twin"] = why
-            if os.path.exists(base + ".cu"):
-                if dry:
-                    changed.append("%s: the case has no twin any more" % ident)
-                else:
-                    os.remove(base + ".cu")
-            put(base + ".expect.json", json.dumps(out, indent=1) + "\n", dry, changed, ident)
-            print("%-6s no twin: %s" % (ident, why))
-            continue
-        put(base + ".cu", twin, dry, changed, ident)
-        flags, launches = directives(case)
-        flags = flags or DEFAULT_FLAGS
-        with tempfile.TemporaryDirectory() as tmp:
-            proto = os.path.join(tmp, "protocol.json")
-            p = run([sys.executable, ORACLE, base + ".cu", "--export-protocol", proto, "--"] + flags)
-            if p.returncode != 0:
-                raise SystemExit("oracle.py failed on %s: %s" % (rel, p.stderr.strip()))
-            verdict = json.loads(p.stdout)
-            faial_doc = None
-            if os.path.exists(proto):
-                with open(proto) as f:
-                    faial_doc = json.load(f)
-        port_doc, _ = port_protocol(case)
-        if not launches:
-            launches = default_launches(port_doc, faial_doc, flags)
-        sync = sync_verdict(base + ".cu", flags)
-        out["reference"] = {
-            "commit": verdict.get("commit"),
-            "flags": flags,
-            "class": with_sync(reference_class(verdict), sync),
-            "kernels": [{"name": k.get("name"), "status": k.get("status")} for k in verdict.get("kernels", [])],
-            "barrier_divergence": sync,
-        }
-        out["launches"] = []
-        for launch in launches:
-            entry = {"launch": launch}
-            if faial_doc is None:
-                entry["error"] = "the reference wrote no protocol"
+    case = os.path.join(KERNELS, rel)
+    base = case[:-3]
+    twin, why = twin_of(case)
+    out = {"case": rel}
+    if twin is None:
+        out["twin"] = None
+        out["no_twin"] = why
+        if os.path.exists(base + ".cu"):
+            if dry:
+                changed.append("%s: the case has no twin any more" % ident)
             else:
-                evs, err = event_list(events.faial_events, faial_doc, launch)
-                if err:
-                    entry["error"] = err
-                else:
-                    entry["events"] = evs
-            out["launches"].append(entry)
+                os.remove(base + ".cu")
         put(base + ".expect.json", json.dumps(out, indent=1) + "\n", dry, changed, ident)
-        n = sum(len(l.get("events", [])) for l in out["launches"])
-        print("%-6s reference: %-12s %d launches, %d events  [%s]" % (
-            ident, out["reference"]["class"], len(launches), n, " ".join(flags)))
+        return changed, "%-6s no twin: %s" % (ident, why)
+    put(base + ".cu", twin, dry, changed, ident)
+    flags, launches = directives(case)
+    flags = flags or DEFAULT_FLAGS
+    with tempfile.TemporaryDirectory() as tmp:
+        proto = os.path.join(tmp, "protocol.json")
+        p = run([sys.executable, ORACLE, base + ".cu", "--export-protocol", proto, "--"] + flags)
+        if p.returncode != 0:
+            raise SystemExit("oracle.py failed on %s: %s" % (rel, p.stderr.strip()))
+        verdict = json.loads(p.stdout)
+        faial_doc = None
+        if os.path.exists(proto):
+            with open(proto) as f:
+                faial_doc = json.load(f)
+    port_doc, _ = port_protocol(case)
+    if not launches:
+        launches = default_launches(port_doc, faial_doc, flags)
+    sync = sync_verdict(base + ".cu", flags)
+    out["reference"] = {
+        "commit": verdict.get("commit"),
+        "flags": flags,
+        "class": with_sync(reference_class(verdict), sync),
+        "kernels": [{"name": k.get("name"), "status": k.get("status")} for k in verdict.get("kernels", [])],
+        "barrier_divergence": sync,
+    }
+    out["launches"] = []
+    for launch in launches:
+        entry = {"launch": launch}
+        if faial_doc is None:
+            entry["error"] = "the reference wrote no protocol"
+        else:
+            evs, err = event_list(events.faial_events, faial_doc, launch)
+            if err:
+                entry["error"] = err
+            else:
+                entry["events"] = evs
+        out["launches"].append(entry)
+    put(base + ".expect.json", json.dumps(out, indent=1) + "\n", dry, changed, ident)
+    n = sum(len(l.get("events", [])) for l in out["launches"])
+    return changed, "%-6s reference: %-12s %d launches, %d events  [%s]" % (
+        ident, out["reference"]["class"], len(launches), n, " ".join(flags))
+
+
+def jobs():
+    return int(os.environ.get("GPU_JOBS") or max(1, (os.cpu_count() or 1) * 2 // 3))
+
+
+def record(case_items, dry=False):
+    """The reference on every case, several at a time ($GPU_JOBS), printed in order."""
+    changed = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs()) as pool:
+        futures = [pool.submit(record_one, ident, rel, dry) for ident, _expect, rel in case_items]
+        for fut in futures:
+            diff, line = fut.result()
+            print(line, flush=True)
+            changed += diff
     for c in changed:
         print("CHANGED " + c)
     return changed
@@ -409,8 +423,7 @@ def check_cases(case_items):
     listed = listed_disagreements()
     bad = 0
     counts = {}
-    jobs = int(os.environ.get("GPU_JOBS") or max(1, (os.cpu_count() or 1) * 2 // 3))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs()) as pool:
         futures = [pool.submit(check_one, ident, rel, listed) for ident, _expect, rel in case_items]
         for fut in futures:
             status, is_bad, line = fut.result()
@@ -428,17 +441,23 @@ def benchmark(check_only):
     lines = open(path).read().split("\n")
     with_case = same = rows = 0
     out = []
-    for line in lines:
+
+    def case_of(line):
         # a row of the table: | Item | Kernel | Case | Port | Reference | note |
         cells = line.split("|")
         row = len(cells) == 8 and cells[1].strip() not in ("Item", "---") and line.startswith("| ")
         m = re.search(r"`([a-z_0-9]+/[a-z_0-9]+\.rs)`", cells[3]) if row else None
+        return cells, row, (os.path.join(KERNELS, m.group(1)) if m else None)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs()) as pool:
+        classes = {c: pool.submit(port_class, c) for c in {case_of(l)[2] for l in lines} if c}
+    for line in lines:
+        cells, row, case = case_of(line)
         rows += 1 if row else 0
-        if m:
-            case = os.path.join(KERNELS, m.group(1))
+        if case:
             with open(case[:-3] + ".expect.json") as f:
                 ref = json.load(f)["reference"]["class"]
-            cls, _ = port_class(case)
+            cls, _ = classes[case].result()
             with_case += 1
             same += 1 if agree(ref, cls) else 0
             cells[4], cells[5] = " %s " % cls, " %s " % ref
