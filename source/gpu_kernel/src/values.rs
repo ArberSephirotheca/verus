@@ -6,10 +6,11 @@
 //! any other buffer is `Sym::At`, the cell in the block's view of memory at the entry of the
 //! block phase. The value of a store is then an expression over the launch, the thread and
 //! those names. From the stores this module decides whether the kernel is one whose values
-//! it can follow (`plan`), and if so works out, for every store to a buffer argument, the
-//! cell on the device after the launch in terms of the device before: it follows every
-//! `Sym::At` back to the store of an earlier phase that it reads, and substitutes that
-//! store's value for the thread that made it.
+//! it can follow (`plan`; if it is not, the reason is a `NotFollowed`, of one of a few
+//! kinds), and if so works out, for every store to a buffer argument, the cell on the device
+//! after the launch in terms of the device before: it follows every `Sym::At` back to the
+//! store of an earlier phase that it reads, and substitutes that store's value for the
+//! thread that made it.
 //!
 //! Nothing here is trusted. What it finds is emitted as specification functions, lemmas and
 //! proofs (`crate::emit`), and Verus checks them against the model.
@@ -18,6 +19,7 @@ use crate::infer::{Ev, Mode, Protocol, Sched};
 use crate::kernel::{Kernel, ParamKind};
 use crate::sym::{self, CmpOp, Sym, Ty, cmp, int, simp};
 use std::collections::BTreeSet;
+use std::fmt;
 
 /// One store of the body.
 #[derive(Clone, Debug)]
@@ -73,6 +75,77 @@ pub struct Plan {
     pub outputs: Vec<Output>,
 }
 
+/// The kinds of reason why the values of a kernel are not followed. The code of a kind is
+/// stable: a sentence may be reworded and a reason added, a code keeps its spelling and what
+/// it stands for. It is for the tools that count or select kernels by the reason
+/// (`gpu-kernel followed` prints it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    /// Not a property of the kernel: the walk for values did not get through the body, or
+    /// did not see what the protocol has.
+    Internal,
+    /// The block barriers are not a constant number of barriers outside every branch and
+    /// loop, or a store is in a phase that is not a constant.
+    BarrierCount,
+    /// The kernel has a warp barrier.
+    WarpBarrier,
+    /// Where or whether an access happens depends on a value loaded from a buffer the kernel
+    /// stores to; for a store, on any loaded value, or its index is not known.
+    MemoryDependentAccess,
+    /// A store in a loop, other than in one plain `for` loop whose iterations store to
+    /// different cells.
+    StoreInLoop,
+    /// The value of a store is not known, or mentions something that is not followed.
+    StoreValue,
+    /// Two stores to one buffer argument, or to one shared array in one block phase.
+    SeveralStores,
+    /// A stored value mentions a load, and the one store of an earlier block phase that
+    /// the cell has its value from is not found.
+    LoadOrigin,
+}
+
+impl Kind {
+    /// The name of the kind in what tools print and read.
+    pub fn code(self) -> &'static str {
+        match self {
+            Kind::Internal => "internal",
+            Kind::BarrierCount => "barrier-count",
+            Kind::WarpBarrier => "warp-barrier",
+            Kind::MemoryDependentAccess => "memory-dependent-access",
+            Kind::StoreInLoop => "store-in-loop",
+            Kind::StoreValue => "store-value",
+            Kind::SeveralStores => "several-stores",
+            Kind::LoadOrigin => "load-origin",
+        }
+    }
+}
+
+/// Why the values of a kernel are not followed: a reason, of one kind. It displays as the
+/// sentence that the documentation of the kernel's `launch` has for it ("the kernel has
+/// REASON").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotFollowed {
+    pub kind: Kind,
+    sentence: String,
+}
+
+impl NotFollowed {
+    fn new(kind: Kind, sentence: impl Into<String>) -> NotFollowed {
+        NotFollowed { kind, sentence: sentence.into() }
+    }
+
+    /// The code of its kind.
+    pub fn code(&self) -> &'static str {
+        self.kind.code()
+    }
+}
+
+impl fmt::Display for NotFollowed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.sentence)
+    }
+}
+
 fn has_warp_sync(items: &[Sched]) -> bool {
     items.iter().any(|it| match it {
         Sched::Ev(ev) => *ev == Ev::WarpSync,
@@ -121,18 +194,22 @@ impl Resolver<'_> {
     }
 
     /// `v`, a value of thread `thread`, over the device before the launch.
-    fn value(&mut self, v: &Sym, thread: &Sym) -> Result<Sym, String> {
+    fn value(&mut self, v: &Sym, thread: &Sym) -> Result<Sym, NotFollowed> {
         let v = at_thread(v, thread);
         self.host(&v)
     }
 
-    fn host(&mut self, v: &Sym) -> Result<Sym, String> {
-        let r = |s: &Sym, me: &mut Self| -> Result<Box<Sym>, String> { Ok(Box::new(me.host(s)?)) };
+    fn host(&mut self, v: &Sym) -> Result<Sym, NotFollowed> {
+        let r =
+            |s: &Sym, me: &mut Self| -> Result<Box<Sym>, NotFollowed> { Ok(Box::new(me.host(s)?)) };
         let out = match v {
             Sym::Load(buf, i) => Sym::Mem(buf.clone(), r(i, self)?),
             Sym::At(buf, i, bp) => {
                 let Some(p) = bp.as_int() else {
-                    return Err("internal: a block phase that is not a constant".into());
+                    return Err(NotFollowed::new(
+                        Kind::Internal,
+                        "internal: a block phase that is not a constant",
+                    ));
                 };
                 let i = (**i).clone();
                 let stores = self.stores;
@@ -141,9 +218,12 @@ impl Resolver<'_> {
                 match source {
                     None => {
                         if !(self.is_param)(buf) {
-                            return Err(format!(
-                                "a load from the shared array `{}` that no store of an earlier block phase precedes",
-                                buf
+                            return Err(NotFollowed::new(
+                                Kind::LoadOrigin,
+                                format!(
+                                    "a load from the shared array `{}` that no store of an earlier block phase precedes",
+                                    buf
+                                ),
                             ));
                         }
                         for q in 0..p {
@@ -153,15 +233,21 @@ impl Resolver<'_> {
                     }
                     Some(s) => {
                         if !s.binders.is_empty() {
-                            return Err(format!(
-                                "a load from `{}` after a store to it in a loop (which iteration of which thread stored to the cell is not worked out yet)",
-                                buf
+                            return Err(NotFollowed::new(
+                                Kind::LoadOrigin,
+                                format!(
+                                    "a load from `{}` after a store to it in a loop (which iteration of which thread stored to the cell is not worked out yet)",
+                                    buf
+                                ),
                             ));
                         }
                         let Some(w) = sym::thread_of(&s.index, &i) else {
-                            return Err(format!(
-                                "a load from `{}`: the thread that stored to the cell is not found (the index of the store is not `e + thread_idx()`)",
-                                buf
+                            return Err(NotFollowed::new(
+                                Kind::LoadOrigin,
+                                format!(
+                                    "a load from `{}`: the thread that stored to the cell is not found (the index of the store is not `e + thread_idx()`)",
+                                    buf
+                                ),
                             ));
                         };
                         self.cond(cmp(CmpOp::Le, int(0), w.clone()));
@@ -215,25 +301,43 @@ pub fn plan(
     shadow: &Protocol,
     log: &[(usize, Option<(Sym, Ty)>)],
     clean: bool,
-) -> Result<Plan, String> {
+) -> Result<Plan, NotFollowed> {
     if !clean {
-        return Err("the inference could not follow the body with loaded values named".into());
+        return Err(NotFollowed::new(
+            Kind::Internal,
+            "the inference could not follow the body with loaded values named",
+        ));
     }
     let Some(last) = last_bp.as_int() else {
-        return Err("the number of block barriers is not a constant".into());
+        return Err(NotFollowed::new(
+            Kind::BarrierCount,
+            "the number of block barriers is not a constant",
+        ));
     };
     if !proto.block.iter().all(|s| matches!(s, Sched::Ev(_))) {
-        return Err("a barrier or a declared-uniform condition inside a branch or a loop".into());
+        return Err(NotFollowed::new(
+            Kind::BarrierCount,
+            "a barrier or a declared-uniform condition inside a branch or a loop",
+        ));
     }
     if has_warp_sync(&proto.warp) {
-        return Err("a warp barrier (what a cell holds across one is not derived yet)".into());
+        return Err(NotFollowed::new(
+            Kind::WarpBarrier,
+            "a warp barrier (what a cell holds across one is not derived yet)",
+        ));
     }
     if shadow.sites.len() != proto.sites.len() {
-        return Err("internal: the walk for values saw other accesses".into());
+        return Err(NotFollowed::new(
+            Kind::Internal,
+            "internal: the walk for values saw other accesses",
+        ));
     }
     for (a, b) in proto.sites.iter().zip(&shadow.sites) {
         if a.mode != b.mode || a.buf != b.buf {
-            return Err("internal: the walk for values saw other accesses".into());
+            return Err(NotFollowed::new(
+                Kind::Internal,
+                "internal: the walk for values saw other accesses",
+            ));
         }
         if a.index != b.index
             || a.guards != b.guards
@@ -241,9 +345,12 @@ pub fn plan(
             || a.bp != b.bp
             || a.wp != b.wp
         {
-            return Err(format!(
-                "an access to `{}` whose place or condition depends on a value loaded from a buffer the kernel stores to",
-                a.buf
+            return Err(NotFollowed::new(
+                Kind::MemoryDependentAccess,
+                format!(
+                    "an access to `{}` whose place or condition depends on a value loaded from a buffer the kernel stores to",
+                    a.buf
+                ),
             ));
         }
     }
@@ -256,48 +363,71 @@ pub fn plan(
             [b] => {
                 let binder = &proto.binders[*b];
                 if !binder.plain || binder.lo.is_none() || binder.hi.is_none() {
-                    return Err(format!(
-                        "a store to `{}` inside a loop that is not `for v in lo..hi` with known bounds",
-                        s.buf
+                    return Err(NotFollowed::new(
+                        Kind::StoreInLoop,
+                        format!(
+                            "a store to `{}` inside a loop that is not `for v in lo..hi` with known bounds",
+                            s.buf
+                        ),
                     ));
                 }
                 let coeff = s.index.as_ref().and_then(|ix| sym::var_coeff(ix, *b));
                 if coeff.is_none() {
-                    return Err(format!(
-                        "a store to `{}` inside a loop, at an index that is not `c * v + e` for the loop variable `v` and a constant `c`",
-                        s.buf
+                    return Err(NotFollowed::new(
+                        Kind::StoreInLoop,
+                        format!(
+                            "a store to `{}` inside a loop, at an index that is not `c * v + e` for the loop variable `v` and a constant `c`",
+                            s.buf
+                        ),
                     ));
                 }
             }
-            _ => return Err(format!("a store to `{}` inside nested loops", s.buf)),
+            _ => {
+                return Err(NotFollowed::new(
+                    Kind::StoreInLoop,
+                    format!("a store to `{}` inside nested loops", s.buf),
+                ));
+            }
         }
         let Some(index) = s.index.clone() else {
-            return Err(format!("a store to `{}` at an index the inference does not know", s.buf));
+            return Err(NotFollowed::new(
+                Kind::MemoryDependentAccess,
+                format!("a store to `{}` at an index the inference does not know", s.buf),
+            ));
         };
         let (Some(bp), Some(0)) = (s.bp.as_int(), s.wp.as_int()) else {
-            return Err(format!("a store to `{}` in a phase that is not a constant", s.buf));
+            return Err(NotFollowed::new(
+                Kind::BarrierCount,
+                format!("a store to `{}` in a phase that is not a constant", s.buf),
+            ));
         };
         if s.guards
             .iter()
             .any(|g| g.mentions(&|x| matches!(x, Sym::Var(v) if !s.binders.contains(v))))
         {
-            return Err(format!(
-                "a store to `{}` under a condition on the variable of another loop",
-                s.buf
+            return Err(NotFollowed::new(
+                Kind::StoreInLoop,
+                format!("a store to `{}` under a condition on the variable of another loop", s.buf),
             ));
         }
         if loaded(&index) || s.guards.iter().any(loaded) {
-            return Err(format!(
-                "a store to `{}` whose index or condition depends on a loaded value",
-                s.buf
+            return Err(NotFollowed::new(
+                Kind::MemoryDependentAccess,
+                format!(
+                    "a store to `{}` whose index or condition depends on a loaded value",
+                    s.buf
+                ),
             ));
         }
         let value = match log.iter().find(|(id, _)| *id == s.id) {
             Some((_, Some((v, ty)))) if *ty != Ty::Bool => v.clone(),
             _ => {
-                return Err(format!(
-                    "a store to `{}` of a value the inference does not know (computed in a loop, loaded after the thread's own store, or by an operation it does not follow)",
-                    s.buf
+                return Err(NotFollowed::new(
+                    Kind::StoreValue,
+                    format!(
+                        "a store to `{}` of a value the inference does not know (computed in a loop, loaded after the thread's own store, or by an operation it does not follow)",
+                        s.buf
+                    ),
                 ));
             }
         };
@@ -316,14 +446,20 @@ pub fn plan(
             _ => {}
         });
         if let Some(what) = bad {
-            return Err(format!("a store to `{}` whose value mentions {}", s.buf, what));
+            return Err(NotFollowed::new(
+                Kind::StoreValue,
+                format!("a store to `{}` whose value mentions {}", s.buf, what),
+            ));
         }
         // one store to a buffer in a block phase; one store in all to a buffer argument
         if stores.iter().any(|o| o.buf == s.buf && (o.bp == bp || is_param(&s.buf))) {
-            return Err(format!(
-                "two stores to `{}`{}",
-                s.buf,
-                if is_param(&s.buf) { "" } else { " in one block phase" }
+            return Err(NotFollowed::new(
+                Kind::SeveralStores,
+                format!(
+                    "two stores to `{}`{}",
+                    s.buf,
+                    if is_param(&s.buf) { "" } else { " in one block phase" }
+                ),
             ));
         }
         stores.push(Store {
@@ -378,4 +514,249 @@ pub fn plan(
         outputs.push(Output { store: k, stored: r.conds, value, steps: r.steps });
     }
     Ok(Plan { stores, loads, last, outputs })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::analysed;
+
+    /// Why the values of the kernel in `src` are not followed: the code and the sentence.
+    fn why(src: &str) -> (&'static str, String) {
+        let w = analysed(src).inferred.values.err().expect("the values are not followed");
+        (w.code(), w.to_string())
+    }
+
+    #[test]
+    fn the_codes_are_stable() {
+        // tools read them (`gpu-kernel followed`): a code is not respelled, and no two
+        // kinds share one
+        let codes = [
+            (Kind::Internal, "internal"),
+            (Kind::BarrierCount, "barrier-count"),
+            (Kind::WarpBarrier, "warp-barrier"),
+            (Kind::MemoryDependentAccess, "memory-dependent-access"),
+            (Kind::StoreInLoop, "store-in-loop"),
+            (Kind::StoreValue, "store-value"),
+            (Kind::SeveralStores, "several-stores"),
+            (Kind::LoadOrigin, "load-origin"),
+        ];
+        for (kind, code) in codes {
+            assert_eq!(kind.code(), code);
+        }
+        let distinct: BTreeSet<&str> = codes.iter().map(|c| c.1).collect();
+        assert_eq!(distinct.len(), codes.len());
+    }
+
+    #[test]
+    fn a_reason_has_the_code_of_its_kind_and_displays_as_its_sentence() {
+        let w = NotFollowed::new(Kind::WarpBarrier, "a warp barrier");
+        assert_eq!(w.kind, Kind::WarpBarrier);
+        assert_eq!(w.code(), "warp-barrier");
+        assert_eq!(w.to_string(), "a warp barrier");
+        assert_eq!(format!("the kernel has {}.", w), "the kernel has a warp barrier.");
+    }
+
+    #[test]
+    fn every_reason_a_kernel_reaches_has_its_code_and_its_sentence() {
+        // The sentences are part of every expansion (the documentation of `launch`): they
+        // are the ones of before the reasons had kinds, to the letter.
+        let cases = [
+            (
+                "barrier-count",
+                "the number of block barriers is not a constant",
+                "kernel fn k(n: u32, y: &Buf) {
+                    for r in 0..n { sync_threads(); }
+                    y[thread_idx()] = 1;
+                }",
+            ),
+            (
+                "barrier-count",
+                "a barrier or a declared-uniform condition inside a branch or a loop",
+                "kernel fn k(y: &Buf) {
+                    for r in 0..2 { sync_threads(); }
+                    y[thread_idx()] = 1;
+                }",
+            ),
+            (
+                "warp-barrier",
+                "a warp barrier (what a cell holds across one is not derived yet)",
+                "kernel fn k(y: &Buf) { y[thread_idx()] = 1; sync_warp(); }",
+            ),
+            (
+                "memory-dependent-access",
+                "an access to `out` whose place or condition depends on a value loaded from a buffer the kernel stores to",
+                "kernel fn k(a: &Buf, out: &Buf) {
+                    out[a[thread_idx()]] = 1;
+                    if thread_idx() == 0 { a[0] = 2; }
+                }",
+            ),
+            (
+                "memory-dependent-access",
+                "a store to `out` whose index or condition depends on a loaded value",
+                "kernel fn k(a: &Buf, out: &Buf) {
+                    let base = a[thread_idx() / 32];
+                    if base < 1000 { out[base + thread_idx()] = 1; }
+                }",
+            ),
+            (
+                // the result of a collective is a value the inference does not know
+                "memory-dependent-access",
+                "a store to `y` at an index the inference does not know",
+                "kernel fn k(y: &Buf) { let k = reduce_sum(1); y[k + thread_idx()] = 1; }",
+            ),
+            (
+                "store-in-loop",
+                "a store to `a` inside a loop that is not `for v in lo..hi` with known bounds",
+                "kernel fn k(n: u32, a: &Buf) {
+                    for i in (thread_idx()..n).step_by(block_dim()) { a[i] = i; }
+                }",
+            ),
+            (
+                "store-in-loop",
+                "a store to `y` inside a loop, at an index that is not `c * v + e` for the loop variable `v` and a constant `c`",
+                "kernel fn k(n: u32, y: &Buf) { for j in 0..n { y[thread_idx() + j * n] = j; } }",
+            ),
+            (
+                "store-in-loop",
+                "a store to `y` inside nested loops",
+                "kernel fn k(n: u32, y: &Buf) {
+                    for i in 0..n { for j in 0..4 { y[4 * i + j] = 1; } }
+                }",
+            ),
+            (
+                // loaded after the thread's own store to the buffer, in the same phase
+                "store-value",
+                "a store to `z` of a value the inference does not know (computed in a loop, loaded after the thread's own store, or by an operation it does not follow)",
+                "kernel fn k(y: &Buf, z: &Buf) {
+                    y[thread_idx()] = 1;
+                    z[thread_idx()] = y[thread_idx()];
+                }",
+            ),
+            (
+                // the cell does not depend on `i`: the loop of `i` is not one of the store's
+                "store-value",
+                "a store to `y` whose value mentions the variable of another loop",
+                "kernel fn k(n: u32, y: &Buf) {
+                    for i in 0..n { for j in 0..4 { y[4 * thread_idx() + j] = i; } }
+                }",
+            ),
+            (
+                "store-value",
+                "a store to `y` whose value mentions a loaded value that a barrier or a collective depends on",
+                "kernel fn k(g: &Buf, y: &Buf) {
+                    let r = g[0];
+                    y[thread_idx()] = r;
+                    let mut v = thread_idx();
+                    if r == 0 { v = shfl_xor(v, 1); }
+                    if thread_idx() == 0 { g[1] = v; }
+                }",
+            ),
+            (
+                "store-value",
+                "a store to `y` whose value mentions a load at a loaded index",
+                "kernel fn k(x: &Buf, idx: &Buf, y: &Buf) { y[thread_idx()] = x[idx[thread_idx()]]; }",
+            ),
+            (
+                "several-stores",
+                "two stores to `y`",
+                "kernel fn k(y: &Buf) { y[thread_idx()] = 1; y[thread_idx()] = 2; }",
+            ),
+            (
+                "several-stores",
+                "two stores to `s` in one block phase",
+                "kernel fn k(y: &Buf) {
+                    let s = shared_buf(64);
+                    s[thread_idx()] = 1;
+                    s[thread_idx()] = 2;
+                }",
+            ),
+            (
+                "load-origin",
+                "a load from the shared array `s` that no store of an earlier block phase precedes",
+                "kernel fn k(y: &Buf) {
+                    let s = shared_buf(64);
+                    y[thread_idx()] = s[thread_idx()];
+                    sync_threads();
+                    s[thread_idx()] = 1;
+                }",
+            ),
+            (
+                "load-origin",
+                "a load from `s` after a store to it in a loop (which iteration of which thread stored to the cell is not worked out yet)",
+                "kernel fn k(y: &Buf) {
+                    let s = shared_buf(64);
+                    for j in 0..4 { s[4 * thread_idx() + j] = j; }
+                    sync_threads();
+                    y[thread_idx()] = s[thread_idx()];
+                }",
+            ),
+            (
+                "load-origin",
+                "a load from `s`: the thread that stored to the cell is not found (the index of the store is not `e + thread_idx()`)",
+                "kernel fn k(y: &Buf) {
+                    let s = shared_buf(64);
+                    s[2 * thread_idx()] = 1;
+                    sync_threads();
+                    y[thread_idx()] = s[thread_idx()];
+                }",
+            ),
+        ];
+        for (code, sentence, src) in cases {
+            assert_eq!(why(src), (code, sentence.to_string()), "{}", src);
+        }
+        // every kind but `internal` (the next test)
+        let reached: BTreeSet<&str> = cases.iter().map(|c| c.0).collect();
+        assert_eq!(reached.len(), 7, "{:?}", reached);
+    }
+
+    #[test]
+    fn the_reasons_without_a_known_kernel_have_their_codes_too() {
+        // No kernel is known to have one of these reasons: an earlier reason applies first,
+        // or the walks do not hand such a protocol to `plan`. Here `plan` is handed one:
+        // the protocol of a followed kernel, changed in one place.
+        let a = analysed("kernel fn k(y: &Buf) { y[thread_idx()] = 1; }");
+        let (kernel, proto, last) = (&a.kernel, &a.inferred.protocol, &a.inferred.last_bp);
+        let log = [(proto.sites[0].id, Some((int(1), Ty::U32)))];
+        assert!(plan(kernel, proto, last, proto, &log, true).is_ok());
+        let why = |proto: &Protocol, shadow: &Protocol, clean: bool| {
+            let w = plan(kernel, proto, last, shadow, &log, clean).err().expect("not followed");
+            (w.code(), w.to_string())
+        };
+        let is = |code: &'static str, sentence: &str| (code, sentence.to_string());
+
+        // the walk for values reported an error
+        assert_eq!(
+            why(proto, proto, false),
+            is("internal", "the inference could not follow the body with loaded values named")
+        );
+        // the walk for values saw another number of accesses, or another access
+        let other_accesses = is("internal", "internal: the walk for values saw other accesses");
+        assert_eq!(why(proto, &Protocol::default(), true), other_accesses);
+        let mut shadow = proto.clone();
+        shadow.sites[0].mode = Mode::Read;
+        assert_eq!(why(proto, &shadow, true), other_accesses);
+        // a store in a warp phase other than the first
+        let mut p = proto.clone();
+        p.sites[0].wp = int(1);
+        assert_eq!(
+            why(&p, &p, true),
+            is("barrier-count", "a store to `y` in a phase that is not a constant")
+        );
+        // a store under a condition on the variable of a loop that is not around it
+        let mut p = proto.clone();
+        p.sites[0].guards.push(cmp(CmpOp::Lt, int(0), Sym::Var(0)));
+        assert_eq!(
+            why(&p, &p, true),
+            is("store-in-loop", "a store to `y` under a condition on the variable of another loop")
+        );
+        // a load in a block phase that is not a constant, when a value is followed back
+        let mut r =
+            Resolver { stores: &[], is_param: &|_| true, steps: Vec::new(), conds: Vec::new() };
+        let w = r.host(&Sym::At("y".into(), Box::new(int(0)), Box::new(Sym::Bdim))).unwrap_err();
+        assert_eq!(
+            (w.code(), w.to_string()),
+            is("internal", "internal: a block phase that is not a constant")
+        );
+    }
 }
