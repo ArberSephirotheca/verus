@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""gpu/x: the commands of this tree. `gpu/x` alone lists them.
+
+Everything a change has to pass is a step below; the tiers are lists of steps. Settings of one
+machine (where the reference is, VERUS=...) are read from the untracked gpu/local.env.
+"""
+import os
+import re
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+TOOLS = os.path.join(HERE, "tools")
+PY = sys.executable
+VERUS_IN_TREE = os.path.join(REPO, "source", "target-verus", "release", "verus")
+GPU_KERNEL = os.path.join(REPO, "source", "target-verus", "release", "gpu-kernel")
+
+# ---- steps: name -> (what it is, shell command run from the repository root) ---------------
+
+STALE = (
+    'if [ -x source/target-verus/release/verus ]; then '
+    'if [ -n "$(find source/gpu_kernel/src source/builtin_macros/src -newer source/target-verus/release/verus -name \'*.rs\' | head -1)" ]; then '
+    'echo "source/gpu_kernel or source/builtin_macros is newer than the built Verus: run gpu/x build" >&2; exit 1; fi; '
+    'else echo "note: no Verus built in this tree; using VERUS=$VERUS (it does not see changes under source/)"; fi'
+)
+STEPS = {
+    "lint": ("static checks (gpu/tools/lint.py: what each one enforces is in its --help)",
+             "python3 gpu/tools/lint.py && python3 gpu/tools/lint.py --self-test && python3 gpu/x plan --self-test"),
+    "unit": ("unit tests of the kernel syntax's expansion, and the gpu-kernel tool",
+             "(cd source && cargo test -q -p verus_gpu_kernel 2>&1 | tail -3) && "
+             "(cd source && cargo build -q --release -p verus_gpu_kernel) && " + STALE),
+    "events": ("self-test of the evaluator that runs protocols on concrete launches",
+               "python3 gpu/tools/events.py --self-test"),
+    "kernels": ("every case in the kernel syntax: verdict and blamed obligation",
+                "gpu/tests/kernels/run.sh | tail -1"),
+    "conform": ("every case against the RECORDED reference: twin, verdict class, events",
+                "python3 gpu/tools/conform.py check | tail -1"),
+    "tamper": ("expansions edited the way a wrong inference would be are rejected by the model",
+               "python3 gpu/tools/tamper.py | tail -1"),
+    "example": ("host code and kernels together",
+                "python3 gpu/tools/check.py EX1 verifies gpu/examples/engine_slice.rs"),
+    "reference": ("the reference itself, run again on every twin (needs faial-subgroup built)",
+                  "python3 gpu/tools/oracle.py --self-test && python3 gpu/tools/conform.py verify-record | tail -3 && "
+                  "python3 gpu/tools/conform.py benchmark --check"),
+    "model": ("the kernels written by hand against the trusted model",
+              "gpu/tests/model/run.sh | tail -1"),
+    "pass": ("the participation pass: its tests and the reproductions of its audit",
+             "(cd source && source ../tools/activate && vargo test --release -p rust_verify_test --test warp_participation 2>&1 "
+             "| { grep -E '^test result|FAILED' || true; }; test \"${PIPESTATUS[0]}\" -eq 0) && gpu/docs/participation/audit/check.sh"),
+}
+FAST = ["lint", "unit", "events", "kernels", "conform", "tamper", "example"]
+FULL = FAST + ["reference", "model", "pass"]
+
+# ---- which steps a changed file calls for (first matching rule; `lint` always) -------------
+
+RULES = [
+    (r"\.md$|^gpu/notes/", []),
+    (r"^source/(gpu_kernel|builtin_macros)/", ["unit", "events", "kernels", "conform", "tamper", "example"]),
+    (r"^source/|^dependencies/|^tools/", FULL),
+    (r"^gpu/lib/|^gpu/tools/(harness|check|run_items)\.py$|^gpu/trusted\.lock$",
+     ["kernels", "conform", "tamper", "example", "model"]),
+    (r"^gpu/tests/kernels/", ["kernels", "conform"]),
+    (r"^gpu/tests/model/", ["model"]),
+    (r"^gpu/examples/", ["example"]),
+    (r"^gpu/tools/(conform|events)\.py$", ["events", "conform"]),
+    (r"^gpu/tools/oracle\.py$", ["reference"]),
+    (r"^gpu/tools/tamper\.py$", ["tamper"]),
+    (r"^gpu/docs/participation/", ["pass"]),
+    (r"^gpu/tools/lint\.py$|^gpu/x$|^gpu/ci/", []),
+    (r"^gpu/", FAST),
+]
+
+
+def plan(paths):
+    """The steps that a change to `paths` calls for, in the order of the full tier."""
+    wanted = {"lint"}
+    for p in paths:
+        for pattern, steps in RULES:
+            if re.search(pattern, p):
+                wanted.update(steps)
+                break
+    return [s for s in FULL if s in wanted]
+
+
+def plan_self_test():
+    assert plan([]) == ["lint"]
+    assert plan(["gpu/DESIGN.md", "gpu/notes/x.md"]) == ["lint"]
+    assert plan(["gpu/tests/model/values/v1.rs"]) == ["lint", "model"]
+    assert plan(["gpu/tests/kernels/values/rotate.rs"]) == ["lint", "kernels", "conform"]
+    assert plan(["source/gpu_kernel/src/infer.rs"]) == ["lint", "unit", "events", "kernels", "conform", "tamper", "example"]
+    assert plan(["gpu/lib/gpu.rs"]) == ["lint", "kernels", "conform", "tamper", "example", "model"]
+    assert plan(["source/vir/src/warp_participation.rs"]) == FULL
+    assert plan(["gpu/tools/new_tool.py"]) == FAST
+    assert plan(["README.md", "source/rust_verify/src/x.rs"]) == FULL
+    for s in FAST + FULL:
+        assert s in STEPS
+    print("gpu/x plan self-test: ok")
+    return 0
+
+
+# ---- running ------------------------------------------------------------------------------
+
+def load_local_env():
+    path = os.path.join(HERE, "local.env")
+    if os.path.exists(path):
+        for line in open(path):
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip())
+
+
+def sh(cmd, quiet=False):
+    """Run a shell command from the repository root. quiet: show its output only if it fails."""
+    if not quiet:
+        return subprocess.call(["bash", "-o", "pipefail", "-c", cmd], cwd=REPO)
+    p = subprocess.run(["bash", "-o", "pipefail", "-c", cmd], cwd=REPO, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, text=True)
+    return p.returncode, p.stdout
+
+
+def run_steps(names, dry=False):
+    for name in names:
+        what, cmd = STEPS[name]
+        print("\n==== %s: %s" % (name, what), flush=True)
+        if dry:
+            continue
+        start = time.time()
+        code = sh(cmd)
+        print("     (%d s)" % (time.time() - start), flush=True)
+        if code != 0:
+            print("\nFAILED at step `%s`. To repeat it alone: gpu/x step %s" % (name, name))
+            return 1
+    return 0
+
+
+def changed_paths(base):
+    def git(*a):
+        p = subprocess.run(["git", "--no-optional-locks", "-C", REPO] + list(a), stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, text=True)
+        return p.stdout.split("\n") if p.returncode == 0 else None
+    if base is None:
+        base = "origin/gpu" if git("rev-parse", "--verify", "-q", "origin/gpu") else "HEAD"
+    diff = git("diff", "--name-only", base)
+    if diff is None:
+        raise SystemExit("no commit `%s` here (or not a git repository): say gpu/x changed --base REF" % base)
+    untracked = git("ls-files", "--others", "--exclude-standard") or []
+    return base, sorted({p for p in diff + untracked if p})
+
+
+def find_items(what):
+    """(suite directory, id, expected, file) for an item ID or a file of an item."""
+    sys.path.insert(0, TOOLS)
+    import run_items
+    hits = []
+    for suite in ("tests/model", "tests/kernels"):
+        d = os.path.join(HERE, suite)
+        for l in run_items.read_items(os.path.join(d, "items.txt")):
+            if l[0] != "item":
+                continue
+            path = os.path.join(d, l[3])
+            if what == l[1] or os.path.abspath(what) == path:
+                hits.append((d, l[1], l[2], l[3]))
+    return hits
+
+
+COMMANDS = [
+    ("build", "", "build Verus and the gpu-kernel tool (needed after any change under source/)"),
+    ("lint", "[--base REF] [CHECK ...]", "static checks, seconds; `gpu/x lint --help` says what each enforces"),
+    ("fast", "", "the fast tier: " + " ".join(FAST)),
+    ("full", "", "the full tier: the fast tier and " + " ".join(FULL[len(FAST):])),
+    ("changed", "[--base REF] [--dry-run]", "the steps that the files changed since REF call for (default REF: origin/gpu)"),
+    ("step", "NAME ...", "run steps by name"),
+    ("check", "ID|FILE ... [verifies|rejected]", "check items by ID or file, with the reasons (an unregistered FILE needs the expectation)"),
+    ("model", "[-j N] [--only ID ...]", "the suite of kernels written against the model"),
+    ("kernels", "[-j N] [--only ID ...]", "the suite of kernels in the kernel syntax"),
+    ("expand", "FILE.rs", "what a `kernel fn` expands to (also: `cuda`, `protocol`: its CUDA twin, its inferred protocol)"),
+    ("record", "ID ...", "run the reference on the twin of a case and record what it says (needs faial-subgroup)"),
+    ("conform", "[ID ...]", "compare cases with their records"),
+    ("trusted", "[--accept NOTE [FILE ...]]", "the trusted files and whether they are as accepted; --accept records an accepted change"),
+    ("plan", "PATH ...", "which steps a change to these paths calls for"),
+]
+
+
+def usage():
+    print("usage: gpu/x COMMAND ...\n")
+    for name, args, what in COMMANDS:
+        print("  %-42s %s" % ((name + " " + args).strip(), what))
+    print("\nsteps:")
+    for name in FULL:
+        print("  %-10s %s" % (name, STEPS[name][0]))
+    return 0
+
+
+def main(argv):
+    load_local_env()
+    if not argv or argv[0] in ("help", "-h", "--help"):
+        return usage()
+    cmd, args = argv[0], argv[1:]
+    if cmd == "build":
+        return sh("cd source && source ../tools/activate && vargo build --release && cargo build --release -p verus_gpu_kernel")
+    if cmd == "lint":
+        return subprocess.call([PY, os.path.join(TOOLS, "lint.py")] + args)
+    if cmd == "fast":
+        code = run_steps(FAST)
+        print("\nfast tier: %s" % ("OK" if code == 0 else "FAILED"))
+        return code
+    if cmd == "full":
+        code = run_steps(FULL)
+        print("\nfull tier: %s" % ("OK" if code == 0 else "FAILED"))
+        return code
+    if cmd == "step":
+        unknown = [a for a in args if a not in STEPS]
+        if unknown or not args:
+            raise SystemExit("steps: " + " ".join(FULL))
+        return run_steps(args)
+    if cmd == "plan":
+        if args == ["--self-test"]:
+            return plan_self_test()
+        print(" ".join(plan(args)))
+        return 0
+    if cmd == "changed":
+        base = args[args.index("--base") + 1] if "--base" in args else None
+        base, paths = changed_paths(base)
+        steps = plan(paths)
+        print("%d files changed since %s -> steps: %s" % (len(paths), base, " ".join(steps)))
+        if any(p.startswith("source/") for p in paths) and os.path.exists(VERUS_IN_TREE):
+            print("note: files under source/ changed; run `gpu/x build` first if the build is older")
+        return run_steps(steps, dry="--dry-run" in args)
+    if cmd == "check":
+        expect = [a for a in args if a in ("verifies", "rejected")]
+        code = 0
+        for what in [a for a in args if a not in ("verifies", "rejected")]:
+            hits = find_items(what)
+            if hits:
+                for d, ident, expected, rel in hits:
+                    code |= subprocess.call([PY, os.path.join(TOOLS, "check.py"), ident, expected, rel, "--verbose"], cwd=d)
+            elif os.path.exists(what) and expect:
+                code |= subprocess.call([PY, os.path.join(TOOLS, "check.py"), "NEW", expect[0], os.path.abspath(what), "--verbose"])
+            else:
+                raise SystemExit("%s is not the ID or the file of an item; for a new file say: gpu/x check FILE verifies|rejected" % what)
+        return code
+    if cmd in ("model", "kernels"):
+        return subprocess.call([os.path.join(HERE, "tests", cmd, "run.sh")] + args)
+    if cmd in ("expand", "cuda", "protocol"):
+        sub = {"expand": "expand", "cuda": "emit-cuda", "protocol": "emit-protocol"}[cmd]
+        return subprocess.call([GPU_KERNEL, sub] + args)
+    if cmd in ("record", "conform"):
+        return subprocess.call([PY, os.path.join(TOOLS, "conform.py"), "record" if cmd == "record" else "check"] + args)
+    if cmd == "trusted":
+        if args and args[0] == "--accept":
+            return subprocess.call([PY, os.path.join(TOOLS, "lint.py")] + args)
+        code = subprocess.call([PY, os.path.join(TOOLS, "lint.py"), "trusted"])
+        print(open(os.path.join(HERE, "trusted.lock")).read().rstrip())
+        return code
+    raise SystemExit("no command `%s`; `gpu/x` lists the commands" % cmd)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -69,6 +69,9 @@ A01      rejected regress/a01_policy_whitespace_trusted.rs
 A15      rejected regress/a15_policy_second_file.rs
 A02      rejected regress/a02_policy_whitespace_nontermination.rs
 A16      rejected regress/a16_blocking_callee.rs
+# ---- two probes of the audit that are facts about the model: a block whose last warp is partial is accepted; machine integers (an index that wraps) are checked
+A11      verifies regress/a11_partial_warp.rs
+A12      rejected regress/a12_machine_integers.rs
 A03      rejected regress/a03_lint_generic_capability.rs
 A04      rejected regress/a04_lint_dyn_dispatch.rs
 A05      rejected regress/a05_inter_block.rs
@@ -192,3 +195,5 @@ TN4      rejected tensor_values/tn4_host_claims_another_row.rs
 TN5      rejected tensor_values/tn5_no_contradiction.rs
 TN6      rejected tensor_values/tn6_others_not_known_before.rs
 TJ1      verifies tensor_values/tj1_layout.rs
+# ---- the template for a new kernel written against the model: commented step by step, and checked like every item so that it stays true
+TPL      verifies template/kernel_template.rs

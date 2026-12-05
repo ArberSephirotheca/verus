@@ -1,0 +1,23 @@
+# What this branch does to the tree of upstream Verus. `gpu/x lint` (check `upstream`) fails on
+# anything else. Each line costs at every rebase on a new Verus, so the list stays short.
+#
+# the participation pass (Condition 2) and the roles it reads
+changes source/vir/src/ast.rs
+changes source/vir/src/ast_to_sst_crate.rs
+changes source/vir/src/ast_to_sst_func.rs
+changes source/vir/src/context.rs
+changes source/vir/src/lib.rs
+changes source/vir/src/well_formed.rs
+changes source/rust_verify/src/attributes.rs
+changes source/rust_verify/src/automatic_derive.rs
+changes source/rust_verify/src/external.rs
+changes source/rust_verify/src/rust_to_vir.rs
+changes source/rust_verify/src/rust_to_vir_func.rs
+adds source/vir/src/warp_participation.rs
+adds source/rust_verify_test/tests/warp_participation.rs
+# the kernel syntax: one call before the items of a `verus!` block are rewritten
+changes source/builtin_macros/src/syntax.rs
+changes source/builtin_macros/Cargo.toml
+changes source/Cargo.toml
+changes source/Cargo.lock
+adds source/gpu_kernel
