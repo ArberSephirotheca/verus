@@ -88,6 +88,12 @@ impl Run {
     /// Operand that lane `lane` of warp `warp` (of the observing block) supplies to the
     /// collective at position `pos` of the warp schedule.
     pub uninterp spec fn operand(self, warp: nat, pos: nat, lane: nat) -> u32;
+
+    /// Tensor-core values (RFC 0008). Word `slot` of what lane `lane` of warp `warp` supplies to the
+    /// tensor-core multiply-accumulate at position `pos` of the warp schedule: slots 0 to 3
+    /// are its four registers of A (two 16-bit elements each, the lower one first), slots 4
+    /// and 5 its two registers of B, slots 6 to 9 the bits of its four elements of C.
+    pub uninterp spec fn mma_operand(self, warp: nat, pos: nat, lane: nat, slot: nat) -> u32;
 }
 
 /// The reference execution of one launch as a whole: what all its blocks observe alike.
@@ -264,6 +270,14 @@ pub trait Protocol: Sized {
     /// Rely/guarantee invariant on collective operands: every lane proves it for the value
     /// it supplies at warp-schedule position `pos` and may assume it of the other lanes.
     open spec fn operand_inv(&self, l: Launch, warp: nat, pos: nat, lane: nat, v: u32) -> bool {
+        true
+    }
+
+    /// Tensor-core values (RFC 0008). The same for the words a lane supplies to a tensor-core
+    /// multiply-accumulate (`Run::mma_operand`): every lane proves it for each of its ten
+    /// words and may assume it of the words of the other lanes. It is how a kernel says
+    /// which element of which matrix a lane holds in which register.
+    open spec fn mma_inv(&self, l: Launch, warp: nat, pos: nat, lane: nat, slot: nat, v: u32) -> bool {
         true
     }
 
@@ -727,6 +741,12 @@ impl<K: Protocol> State<K> {
         self.kernel.operand_inv(self.launch, self.warp(), self.wpc, lane, v)
     }
 
+    /// Tensor-core values (RFC 0008). The kernel's invariant on a word of a
+    /// multiply-accumulate at the position where this thread is.
+    pub open spec fn mma_ok(self, lane: nat, slot: nat, v: u32) -> bool {
+        self.kernel.mma_inv(self.launch, self.warp(), self.wpc, lane, slot, v)
+    }
+
     /// Values (RFC 0005). The kernel has no cluster barrier. The rule for values is stated
     /// for block phases only; the cluster level is not part of this proposal.
     pub open spec fn block_phases_only(self) -> bool {
@@ -1069,7 +1089,7 @@ impl<K: Protocol> Thread<K> {
         unimplemented!()
     }
 
-    // ---- tensor cores. SAFETY ONLY: the result is not specified. ---------------------------
+    // ---- tensor cores: safety, and the value as far as PTX specifies it (RFC 0008) ---------
     /// `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {c}, {a}, {b}, {c}`: one
     /// multiply-accumulate `C += A * B` of a 16x16 by a 16x8 tile on the tensor cores. Every
     /// lane supplies its fragments of the three matrices in registers (`a`, `b`: two BF16
@@ -1087,23 +1107,260 @@ impl<K: Protocol> Thread<K> {
     /// It touches no memory, so it has no footprint, and it advances no phase: PTX gives no
     /// memory-ordering guarantee for it, unlike `bar.warp.sync`.
     ///
-    /// The result is NOT specified (no `ensures` on `d`): a kernel can store it, but cannot
-    /// prove anything about its value, nor use it where a proof is needed (an index, a
-    /// uniform guard). PTX itself leaves "the accumulation order, rounding, and handling of
-    /// subnormal inputs" of the BF16 form unspecified.
+    /// Tensor-core values (RFC 0008). The result is specified as far as PTX specifies it. PTX leaves
+    /// "the accumulation order, rounding, and handling of subnormal inputs" of the BF16 form
+    /// unspecified, so element (r, j) of D is not said to be a sum: it is ONE FUNCTION
+    /// (`mma_bf16_elem`, uninterpreted) of row r of A, column j of B and C[r][j]. Which lane
+    /// holds which element in which register is the layout of PTX (`mma_a`, `mma_b`,
+    /// `mma_c`, `mma_row`, `mma_col` below). The matrices are those of the whole warp: a
+    /// lane gets its own four elements of D, which depend on the words of other lanes, as
+    /// the result of a shuffle does. So, as for a shuffle, every lane proves the kernel's
+    /// invariant for what it supplies (`Protocol::mma_inv`) and may assume it of the others.
     #[verifier::external_body]
     #[verifier::warp(primitive)]
     pub fn mma_bf16(&mut self, c: [f32; 4], a: [u32; 4], b: [u32; 2]) -> (d: [f32; 4])
         requires
             old(self)@.warp_ev(WarpEv::Mma),  // OBL[participation: mma.sync is not the next event of the warp schedule]
             old(self)@.launch.warp_size(old(self)@.warp()) == 32,  // OBL[complete-warp: mma.sync needs a complete warp of 32 threads]
+            forall|s: nat| s < 10 ==> old(self)@.mma_ok(old(self)@.lane(), s, #[trigger] mma_word(c, a, b, s)),  // OBL[operand-inv: operand violates the declared operand invariant]
         ensures
             final(self)@ == old(self)@.warp_step(),
             final(self).stores() == old(self).stores(),  // values (RFC 0005)
+            // what this lane supplied
+            forall|s: nat|
+                s < 10 ==> #[trigger] old(self)@.launch.run.mma_operand(
+                    old(self)@.warp(),
+                    old(self)@.wpc,
+                    old(self)@.lane(),
+                    s,
+                ) == mma_word(c, a, b, s),
+            // what every lane of the warp supplied satisfies the kernel's invariant
+            forall|j: nat, s: nat|
+                j < 32 && s < 10 ==> old(self)@.mma_ok(
+                    j,
+                    s,
+                    #[trigger] old(self)@.launch.run.mma_operand(old(self)@.warp(), old(self)@.wpc, j, s),
+                ),
+            // the lane's four elements of D
+            forall|i: nat|
+                i < 4 ==> #[trigger] d@[i as int] == mma_d(
+                    old(self)@.launch.run,
+                    old(self)@.warp(),
+                    old(self)@.wpc,
+                    mma_row(old(self)@.lane(), i),
+                    mma_col(old(self)@.lane(), i),
+                ),
         opens_invariants none
     {
         unimplemented!()
     }
+}
+
+// ---- Tensor-core values (RFC 0008): the multiply-accumulate m16n8k16, 16-bit multiplicands ----
+//
+// PTX ISA, "Matrix Fragments for mma.m16n8k16 with floating point type", with
+// groupID = %laneid >> 2 and threadID_in_group = %laneid % 4:
+//
+//   A (16 x 16), a0 .. a7 in four registers, two elements each, low to high:
+//       row = groupID                          for ai where 0 <= i < 2 || 4 <= i < 6
+//             groupID + 8                      otherwise
+//       col = threadID_in_group * 2 + (i & 1)       for ai where i < 4
+//             threadID_in_group * 2 + (i & 1) + 8   for ai where i >= 4
+//   B (16 x 8), b0 .. b3 in two registers:
+//       row = threadID_in_group * 2 + (i & 1)       for bi where i < 2
+//             threadID_in_group * 2 + (i & 1) + 8   for bi where i >= 2
+//       col = groupID
+//   C and D (16 x 8), c0 .. c3 in four registers:
+//       row = groupID                          for ci where i < 2
+//             groupID + 8                      for ci where i >= 2
+//       col = threadID_in_group * 2 + (i & 1)
+//
+// Below, the same read the other way: for an element of a matrix, the lane and the element
+// index that hold it. gpu/tests/model/tensor_values/tj1_layout.rs proves that the two readings
+// agree (every element of every matrix is held exactly once).
+
+/// The word a lane supplies in slot `s` (`Run::mma_operand`).
+pub open spec fn mma_word(c: [f32; 4], a: [u32; 4], b: [u32; 2], s: nat) -> u32 {
+    if s < 4 {
+        a@[s as int]
+    } else if s < 6 {
+        b@[s - 4]
+    } else {
+        f32_to_bits(c@[s - 6])
+    }
+}
+
+/// Element `e` (0 or 1) of a register that holds two 16-bit elements, the lower one first.
+pub open spec fn half(w: u32, e: nat) -> u32 {
+    if e == 0 {
+        w & 0xffff
+    } else {
+        w >> 16
+    }
+}
+
+/// A[r][k], for 0 <= r < 16 and 0 <= k < 16, as a 16-bit pattern.
+pub open spec fn mma_a(run: Run, warp: nat, pos: nat, r: int, k: int) -> u32 {
+    let lane = ((r % 8) * 4 + (k % 8) / 2) as nat;
+    let i = ((if k >= 8 { 4int } else { 0 }) + (if r >= 8 { 2int } else { 0 }) + k % 2) as nat;
+    half(run.mma_operand(warp, pos, lane, i / 2), i % 2)
+}
+
+/// B[k][j], for 0 <= k < 16 and 0 <= j < 8, as a 16-bit pattern.
+pub open spec fn mma_b(run: Run, warp: nat, pos: nat, k: int, j: int) -> u32 {
+    let lane = (j * 4 + (k % 8) / 2) as nat;
+    let i = ((if k >= 8 { 2int } else { 0 }) + k % 2) as nat;
+    half(run.mma_operand(warp, pos, lane, 4 + i / 2), i % 2)
+}
+
+/// C[r][j], for 0 <= r < 16 and 0 <= j < 8.
+pub open spec fn mma_c(run: Run, warp: nat, pos: nat, r: int, j: int) -> f32 {
+    let lane = ((r % 8) * 4 + j / 2) as nat;
+    let i = ((if r >= 8 { 2int } else { 0 }) + j % 2) as nat;
+    f32_of_bits(run.mma_operand(warp, pos, lane, 6 + i))
+}
+
+/// The row and the column of element `i` (0 to 3) of a lane's fragment of C and of D.
+pub open spec fn mma_row(lane: nat, i: nat) -> int {
+    lane / 4 + (if i >= 2 { 8int } else { 0 })
+}
+
+pub open spec fn mma_col(lane: nat, i: nat) -> int {
+    ((lane % 4) * 2 + i % 2) as int
+}
+
+/// D[r][j] of `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`, from row r of A (16
+/// elements), column j of B (16 elements) and C[r][j]. Not interpreted: PTX does not say
+/// in which order the sixteen products are added, nor how the sums are rounded. It is a
+/// function, and it has the position as an argument, so that nothing is assumed about two
+/// positions being computed alike.
+pub uninterp spec fn mma_bf16_elem(r: int, j: int, a: Seq<u32>, b: Seq<u32>, c: f32) -> f32;
+
+/// D[r][j] of the multiply-accumulate at position `pos` of the schedule of warp `warp`.
+pub open spec fn mma_d(run: Run, warp: nat, pos: nat, r: int, j: int) -> f32 {
+    mma_bf16_elem(
+        r,
+        j,
+        Seq::new(16, |k: int| mma_a(run, warp, pos, r, k)),
+        Seq::new(16, |k: int| mma_b(run, warp, pos, k, j)),
+        mma_c(run, warp, pos, r, j),
+    )
+}
+
+// ---- Float values (RFC 0008) ------------------------------------------------------------------
+//
+// A cell holds 32 bits. A float is kept in a cell as its bits (`float_as_uint`,
+// `uint_as_float`), and the two conversions are inverse to each other. An operation of the
+// device on floats is a function of its operands: the result is named, not computed (the
+// functions below are uninterpreted), so a kernel and a host can say WHICH operations were
+// applied to which values in which order, and nothing about what the result is as a number.
+
+/// The float with these bits.
+pub uninterp spec fn f32_of_bits(u: u32) -> f32;
+
+/// A float is its 32 bits: the two conversions are inverse to each other.
+#[verifier::external_body]
+pub proof fn lemma_f32_of_its_bits(x: f32)
+    ensures
+        f32_of_bits(f32_to_bits(x)) == x,
+{
+}
+
+#[verifier::external_body]
+pub proof fn lemma_bits_of_f32(u: u32)
+    ensures
+        f32_to_bits(f32_of_bits(u)) == u,
+{
+}
+
+/// `add.f32`, `sub.f32`, `mul.f32`, `div.f32`, `max.f32`, `ex2.approx.f32`, `lg2.approx.f32`.
+pub uninterp spec fn fadd(a: f32, b: f32) -> f32;
+
+pub uninterp spec fn fsub(a: f32, b: f32) -> f32;
+
+pub uninterp spec fn fmul(a: f32, b: f32) -> f32;
+
+pub uninterp spec fn fdiv(a: f32, b: f32) -> f32;
+
+pub uninterp spec fn fmax(a: f32, b: f32) -> f32;
+
+pub uninterp spec fn fexp2(a: f32) -> f32;
+
+pub uninterp spec fn flog2(a: f32) -> f32;
+
+/// `setp.lt.f32`
+pub uninterp spec fn flt(a: f32, b: f32) -> bool;
+
+#[verifier::external_body]
+pub fn f_add(a: f32, b: f32) -> (r: f32)
+    ensures
+        r == fadd(a, b),
+    opens_invariants none
+{
+    a + b
+}
+
+#[verifier::external_body]
+pub fn f_sub(a: f32, b: f32) -> (r: f32)
+    ensures
+        r == fsub(a, b),
+    opens_invariants none
+{
+    a - b
+}
+
+#[verifier::external_body]
+pub fn f_mul(a: f32, b: f32) -> (r: f32)
+    ensures
+        r == fmul(a, b),
+    opens_invariants none
+{
+    a * b
+}
+
+#[verifier::external_body]
+pub fn f_div(a: f32, b: f32) -> (r: f32)
+    ensures
+        r == fdiv(a, b),
+    opens_invariants none
+{
+    a / b
+}
+
+#[verifier::external_body]
+pub fn f_max(a: f32, b: f32) -> (r: f32)
+    ensures
+        r == fmax(a, b),
+    opens_invariants none
+{
+    unimplemented!()
+}
+
+#[verifier::external_body]
+pub fn f_exp2(a: f32) -> (r: f32)
+    ensures
+        r == fexp2(a),
+    opens_invariants none
+{
+    unimplemented!()
+}
+
+#[verifier::external_body]
+pub fn f_log2(a: f32) -> (r: f32)
+    ensures
+        r == flog2(a),
+    opens_invariants none
+{
+    unimplemented!()
+}
+
+#[verifier::external_body]
+pub fn f_lt(a: f32, b: f32) -> (r: bool)
+    ensures
+        r == flt(a, b),
+    opens_invariants none
+{
+    a < b
 }
 
 /// `__float_as_uint(x)`: the bits of a float32, to keep it in a `Buf` (whose cells are u32).
@@ -1111,6 +1368,7 @@ impl<K: Protocol> Thread<K> {
 pub fn float_as_uint(x: f32) -> (r: u32)
     ensures
         r == f32_to_bits(x),
+        f32_of_bits(r) == x,  // float values (RFC 0008): the bits determine the float
     opens_invariants none
 {
     x.to_bits()
@@ -1121,6 +1379,7 @@ pub fn float_as_uint(x: f32) -> (r: u32)
 pub fn uint_as_float(u: u32) -> (r: f32)
     ensures
         f32_to_bits(r) == u,
+        r == f32_of_bits(u),  // float values (RFC 0008)
     opens_invariants none
 {
     f32::from_bits(u)

@@ -1,16 +1,16 @@
 # RFC 0008: floats and tensor cores, with values
 
-Status: proposal, with a prototype (`gpu/proto/tensor_values/`). It builds on RFC 0005 and
-RFC 0006. Nothing of it is in the model (`gpu/lib/gpu.rs`). It is for the maintainer's
-review: it adds to the trusted model.
+Status: accepted by the maintainer on 2026-12-05, and in the model (`gpu/lib/gpu.rs`) since
+that day. It builds on RFC 0005 and RFC 0006. Its kernels and proofs are
+`gpu/tests/model/tensor_values/`.
 
 ## What is missing
 
 The model says what a cell holds (RFC 0005, RFC 0006), and a cell holds a `u32`. The kernel
-this work aims at computes with floats, most of it on the tensor cores. Today the model has
-the tensor-core instruction for safety only: `mma_bf16` checks that a complete warp executes
-it together, and says nothing about its result. A float can be kept in a cell as its bits,
-and nothing is said about an operation on floats.
+this work aims at computes with floats, most of it on the tensor cores. Before this RFC the
+model had the tensor-core instruction for safety only: `mma_bf16` checked that a complete
+warp executes it together, and said nothing about its result. A float could be kept in a
+cell as its bits, and nothing was said about an operation on floats.
 
 What "correct" means was decided with RFC 0005, in two layers. This RFC is the first layer:
 the kernel's output is the output of a specification program, the same operations in the
@@ -94,8 +94,8 @@ the uploaded matrices, which is the promise for its cells. The host then knows
 
 ## The changes to the trusted model
 
-`diff gpu/lib/gpu.rs gpu/proto/tensor_values/gpu_tensor.rs` is the whole of it: 268 lines
-added, of which 72 are comments, and 4 removed.
+The commit that put it into `gpu/lib/gpu.rs` shows the whole of it: 263 lines added, of
+which 67 are comments, and 4 removed.
 
 1. **`Run::mma_operand`**, **`Protocol::mma_inv`**, `State::mma_ok`: the words of a
    multiply-accumulate and the kernel's invariant on them.
@@ -150,9 +150,9 @@ added, of which 72 are comments, and 4 removed.
 
 ## State
 
-2026-12-02: `gpu/proto/tensor_values/run.sh`, 10 items, 0 mismatches. What the proposal
-costs existing code: nothing. The 168 items of the model suite, checked against the copy
-instead of the model, all come out as before (the kernels that use `mma_bf16` for safety
+2026-12-05: in the model. Items TP1 to TJ1 of the model suite (`gpu/tests/model/run.sh`,
+`tensor_values/`), 10 items. What it cost existing code: nothing. The 168 items that the
+model suite had before come out as before (the kernels that use `mma_bf16` for safety
 only declare no invariant on its operands, and have nothing new to prove).
 
 | Item | Shows |

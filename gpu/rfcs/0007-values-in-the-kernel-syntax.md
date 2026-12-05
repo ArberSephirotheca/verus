@@ -148,11 +148,11 @@ addition that a cell of a buffer it stores to which no thread stores to holds wh
 4. Kind C: the names for memory in specifications; cells of type `f32` and of the 16-bit
    types come with it, because the kernel that needs kind C is flash attention.
 
-## Kinds B and C: what the author would write (proposal, not decided)
+## Kinds B and C: what the author writes (decided 2026-12-05)
 
-The first two stages need nothing from the author. Kinds B and C do, and how it is written
-is a choice for the maintainer. The proposal, on the two examples that the model's suite has
-by hand (`gpu/tests/model/phase_memory/p2_reduction.rs`, a tree reduction;
+The first two stages need nothing from the author. Kinds B and C do. How it is written was
+a choice for the maintainer, who accepted the three points below on 2026-12-05; none of it
+is in the expansion yet. On the two examples that the model's suite has by hand (`gpu/tests/model/phase_memory/p2_reduction.rs`, a tree reduction;
 `gpu/tests/model/grid_memory/gp4_rounds_per_block.rs`, a number of rounds loaded from
 memory):
 
@@ -203,13 +203,21 @@ the thread's stores are at the head of a loop with barriers, including stores af
 last barrier of the body, which belong to the phase the next iteration starts in; and the
 translation of `at`, `entry` and `old`.
 
-## Decided by the maintainer (2026-12-02)
+## Decided by the maintainer
+
+2026-12-02:
 
 - The postcondition that the expansion derives is always there, with or without an
   `ensures` on the kernel.
 - It is stated per block and thread: it is what the proof gives, and what a kernel with one
   cell per thread means.
 - The names `entry(buf)[i]` and `old(buf)[i]`.
+
+2026-12-05:
+
+- An `ensures` on a kernel is a statement about one block, and its proof follows the
+  clause in `by { }`, with `at(buf, p)[i]` and the facts of the stores in scope.
+- A value kept in a local across barriers is named by a loop invariant `local == e`.
 
 ## State
 
