@@ -31,6 +31,4 @@ the tree under `gpu/`, and the kernel syntax in `source/gpu_kernel`.
    tried.
 5. End a piece of work with: what changed, the commands run and their results, what was not
    checked, anything noticed but left alone, and open questions for the maintainer.
-6. `gpu/notes/` has the fact sheets of the feasibility study (the two papers, faial-subgroup,
-   Verus's internals, other verifiers). Background, not maintained.
 <!-- /process -->
