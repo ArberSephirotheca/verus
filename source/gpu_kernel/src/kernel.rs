@@ -25,14 +25,85 @@ impl Error {
         Error { span, msg: msg.into() }
     }
 
-    /// A construct outside what the kernel syntax supports (DESIGN rule 2: it is rejected,
-    /// by name, never approximated).
-    pub fn unsupported(span: Span, capability: &str, what: &str) -> Error {
+    /// A construct outside what the kernel syntax supports: it is rejected, by name, never
+    /// dropped or approximated.
+    pub fn unsupported(span: Span, capability: Missing, what: &str) -> Error {
         Error {
             span,
-            msg: format!("not supported in a kernel yet (capability `{}`): {}", capability, what),
+            msg: format!(
+                "not supported in a kernel yet (capability `{}`): {}",
+                capability.name(),
+                what
+            ),
         }
     }
+}
+
+macro_rules! missing {
+    ($($variant:ident $name:literal $what:literal)*) => {
+        /// What a kernel cannot contain yet. The only way to reject a construct as unsupported
+        /// is to name one of these (`Error::unsupported`), and a unit test has a kernel for
+        /// each that is rejected under its name. `gpu-kernel capabilities` prints the table.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Missing {
+            $($variant,)*
+        }
+
+        impl Missing {
+            pub const ALL: &'static [Missing] = &[$(Missing::$variant,)*];
+
+            /// The name in the error message.
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Missing::$variant => $name,)*
+                }
+            }
+
+            /// What is rejected under this name.
+            pub fn what(self) -> &'static str {
+                match self {
+                    $(Missing::$variant => $what,)*
+                }
+            }
+        }
+    };
+}
+
+missing! {
+    EarlyExit "early-exit"
+        "`return` inside a loop or a nested branch; `break`, `continue`; labelled blocks and loops; `let ... else`"
+    WhileBarrier "while-barrier"
+        "a barrier or warp collective inside a `while` loop that is not a literal loop"
+    NestedBarrierLoops "nested-barrier-loops"
+        "a loop whose iterations do not all execute the same, literal, number of barriers (a barrier loop nested in it with a bound that is not a literal)"
+    StrideBarrier "stride-barrier"
+        "a barrier or warp collective inside a loop with a step"
+    ConditionalEvent "conditional-event"
+        "a barrier or warp collective on the right of `&&` or `||`, or inside the index of a store"
+    CompoundStore "compound-store"
+        "a compound assignment to a buffer cell (`b[i] += v`)"
+    TypedBuffers "typed-buffers"
+        "a reference parameter other than `&Buf` (the cells of a buffer are `u32`)"
+    GenericKernel "generic-kernel"
+        "a kernel with generic parameters"
+    KernelPostcondition "kernel-postcondition"
+        "`ensures` on a kernel"
+    NestedItem "nested-item"
+        "an item inside a kernel body"
+    Closure "closure"
+        "a closure"
+    Match "match"
+        "`match` and `if let`"
+    GeneralLoop "general-loop"
+        "`loop`"
+    IteratorName "iterator-name"
+        "a named iterator (`for x in it: ..`)"
+    LoopEnsures "loop-ensures"
+        "`invariant_except_break` and `ensures` on a counted loop"
+    Stride "stride"
+        "a counted loop over anything but `lo..hi` or `(lo..hi).step_by(s)`"
+    Expression "expression"
+        "a form of expression the inference has no rule for"
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,7 +224,7 @@ pub fn parse(f: ItemFn) -> Result<Kernel, Vec<Error>> {
     if !sig.generics.params.is_empty() || sig.generics.where_clause.is_some() {
         errors.push(Error::unsupported(
             sig.generics.span(),
-            "generic-kernel",
+            Missing::GenericKernel,
             "a kernel with generic parameters",
         ));
     }
@@ -167,7 +238,7 @@ pub fn parse(f: ItemFn) -> Result<Kernel, Vec<Error>> {
     if let Some(e) = &spec.ensures {
         errors.push(Error::unsupported(
             e.token.span(),
-            "kernel-postcondition",
+            Missing::KernelPostcondition,
             "`ensures` on a kernel",
         ));
     }
@@ -230,7 +301,7 @@ pub fn parse(f: ItemFn) -> Result<Kernel, Vec<Error>> {
                 } else {
                     errors.push(Error::unsupported(
                         r.span(),
-                        "typed-buffers",
+                        Missing::TypedBuffers,
                         "a reference parameter other than `&Buf` (a device buffer of `u32` cells)",
                     ));
                     continue;

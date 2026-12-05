@@ -36,7 +36,7 @@
 //!   aligned.ml, phasesplit.ml  -> the counters: a phase is the number of barriers executed,
 //!                                 inside a barrier loop `entry + (v - lo) * per_iteration`
 
-use crate::kernel::{Error, Kernel, ParamKind};
+use crate::kernel::{Error, Kernel, Missing, ParamKind};
 use crate::sym::{self, CmpOp, Names, Sym, Ty, WrapOp, add, cmp, int, ite, mul, not, simp, sub};
 use crate::values::{self, Plan};
 use proc_macro2::Span;
@@ -714,7 +714,7 @@ impl<'k> Walker<'k> {
         self.errors.push(Error::new(span, msg));
     }
 
-    fn unsupported(&mut self, span: Span, capability: &str, what: &str) {
+    fn unsupported(&mut self, span: Span, capability: Missing, what: &str) {
         self.errors.push(Error::unsupported(span, capability, what));
     }
 
@@ -1016,7 +1016,7 @@ impl<'k> Walker<'k> {
         if self.in_while > 0 {
             self.unsupported(
                 span,
-                "while-barrier",
+                Missing::WhileBarrier,
                 "a barrier or warp collective inside a `while` loop; use `for v in lo..hi`",
             );
             return;
@@ -1076,7 +1076,7 @@ impl<'k> Walker<'k> {
                 let mut value = None;
                 if let Some(init) = &mut local.init {
                     if let Some((_, div)) = &init.diverge {
-                        self.unsupported(div.span(), "early-exit", "`let ... else`");
+                        self.unsupported(div.span(), Missing::EarlyExit, "`let ... else`");
                     }
                     value = self.expr(&mut init.expr);
                 }
@@ -1126,7 +1126,7 @@ impl<'k> Walker<'k> {
                 self.expr(e);
             }
             Stmt::Item(item) => {
-                self.unsupported(item.span(), "nested-item", "an item inside a kernel body")
+                self.unsupported(item.span(), Missing::NestedItem, "an item inside a kernel body")
             }
             Stmt::Macro(_) => {}
         }
@@ -1353,7 +1353,7 @@ impl<'k> Walker<'k> {
                         if Levels::of_expr(&ix.index).any() {
                             self.unsupported(
                                 ix.index.span(),
-                                "conditional-event",
+                                Missing::ConditionalEvent,
                                 "a barrier or warp collective inside the index of a store",
                             );
                         }
@@ -1458,7 +1458,7 @@ impl<'k> Walker<'k> {
             Expr::If(_) => self.if_expr(e),
             Expr::Block(b) => {
                 if let Some(l) = &b.label {
-                    self.unsupported(l.span(), "early-exit", "a labelled block");
+                    self.unsupported(l.span(), Missing::EarlyExit, "a labelled block");
                 }
                 self.block(&mut b.block)
             }
@@ -1516,31 +1516,35 @@ impl<'k> Walker<'k> {
             }
             Expr::Macro(_) => None,
             Expr::Return(_) => {
-                self.unsupported(span, "early-exit", "`return`");
+                self.unsupported(span, Missing::EarlyExit, "`return`");
                 None
             }
             Expr::Break(_) | Expr::Continue(_) => {
-                self.unsupported(span, "early-exit", "`break` and `continue`");
+                self.unsupported(span, Missing::EarlyExit, "`break` and `continue`");
                 None
             }
             Expr::Loop(_) => {
-                self.unsupported(span, "general-loop", "`loop`; use `for v in lo..hi` or `while`");
+                self.unsupported(
+                    span,
+                    Missing::GeneralLoop,
+                    "`loop`; use `for v in lo..hi` or `while`",
+                );
                 None
             }
             Expr::Closure(_) => {
-                self.unsupported(span, "closure", "a closure");
+                self.unsupported(span, Missing::Closure, "a closure");
                 None
             }
             Expr::Match(_) => {
-                self.unsupported(span, "match", "`match`");
+                self.unsupported(span, Missing::Match, "`match`");
                 None
             }
             Expr::Let(_) => {
-                self.unsupported(span, "match", "`if let`");
+                self.unsupported(span, Missing::Match, "`if let`");
                 None
             }
             _ => {
-                self.unsupported(span, "expression", "this form of expression");
+                self.unsupported(span, Missing::Expression, "this form of expression");
                 None
             }
         }
@@ -1554,7 +1558,7 @@ impl<'k> Walker<'k> {
                 if Levels::of_expr(&b.right).any() {
                     self.unsupported(
                         b.right.span(),
-                        "conditional-event",
+                        Missing::ConditionalEvent,
                         "a barrier or warp collective on the right of `&&` or `||`; use `if`",
                     );
                 }
@@ -1648,7 +1652,7 @@ impl<'k> Walker<'k> {
                     if self.buffer_of(&ix.expr).is_some() {
                         self.unsupported(
                             span,
-                            "compound-store",
+                            Missing::CompoundStore,
                             "a compound assignment to a buffer cell; write `b[i] = b[i] + v`",
                         );
                         return None;
@@ -1801,7 +1805,7 @@ impl<'k> Walker<'k> {
     fn if_expr(&mut self, e: &mut Expr) -> Option<Val> {
         let Expr::If(i) = e else { return None };
         if let Expr::Let(l) = &*i.cond {
-            self.unsupported(l.span(), "match", "`if let`");
+            self.unsupported(l.span(), Missing::Match, "`if let`");
             return None;
         }
         let cond_span = i.cond.span();
@@ -1871,7 +1875,7 @@ impl<'k> Walker<'k> {
         if self.in_while > 0 {
             self.unsupported(
                 cond_span,
-                "while-barrier",
+                Missing::WhileBarrier,
                 "a barrier or warp collective inside a `while` loop; use `for v in lo..hi`",
             );
             return None;
@@ -2086,7 +2090,7 @@ impl<'k> Walker<'k> {
         if self.in_while > 0 {
             self.unsupported(
                 span,
-                "while-barrier",
+                Missing::WhileBarrier,
                 "a barrier or warp collective inside a `while` loop",
             );
             return None;
@@ -2112,7 +2116,7 @@ impl<'k> Walker<'k> {
         let [Some(d_bp), Some(d_bpc), Some(d_wp), Some(d_wpc)] = deltas else {
             self.unsupported(
                 span,
-                "nested-barrier-loops",
+                Missing::NestedBarrierLoops,
                 "a loop whose iterations do not all execute the same, literal, number of barriers and collectives (for example a barrier loop nested in it with a bound that is not a literal)",
             );
             return None;
@@ -2188,15 +2192,19 @@ impl<'k> Walker<'k> {
         let Expr::ForLoop(f) = e else { return };
         let span = f.for_token.span();
         if let Some(l) = &f.label {
-            self.unsupported(l.span(), "early-exit", "a labelled loop");
+            self.unsupported(l.span(), Missing::EarlyExit, "a labelled loop");
         }
         if let Some(n) = &f.expr_name {
-            self.unsupported(n.0.span(), "iterator-name", "a named iterator (`for x in it: ..`)");
+            self.unsupported(
+                n.0.span(),
+                Missing::IteratorName,
+                "a named iterator (`for x in it: ..`)",
+            );
         }
         if f.invariant_except_break.is_some() || f.ensures.is_some() {
             self.unsupported(
                 span,
-                "loop-ensures",
+                Missing::LoopEnsures,
                 "`invariant_except_break` and `ensures` on a counted loop",
             );
         }
@@ -2230,7 +2238,7 @@ impl<'k> Walker<'k> {
         let Expr::Range(range) = range_expr else {
             self.unsupported(
                 f.expr.span(),
-                "stride",
+                Missing::Stride,
                 "a counted loop over anything but `lo..hi` (step 1)",
             );
             return;
@@ -2240,7 +2248,7 @@ impl<'k> Walker<'k> {
         else {
             self.unsupported(
                 range.span(),
-                "stride",
+                Missing::Stride,
                 "a counted loop over anything but `lo..hi` (step 1)",
             );
             return;
@@ -2465,15 +2473,19 @@ impl<'k> Walker<'k> {
         let Expr::ForLoop(f) = e else { return };
         let span = f.for_token.span();
         if let Some(l) = &f.label {
-            self.unsupported(l.span(), "early-exit", "a labelled loop");
+            self.unsupported(l.span(), Missing::EarlyExit, "a labelled loop");
         }
         if let Some(n) = &f.expr_name {
-            self.unsupported(n.0.span(), "iterator-name", "a named iterator (`for x in it: ..`)");
+            self.unsupported(
+                n.0.span(),
+                Missing::IteratorName,
+                "a named iterator (`for x in it: ..`)",
+            );
         }
         if f.invariant_except_break.is_some() || f.ensures.is_some() {
             self.unsupported(
                 span,
-                "loop-ensures",
+                Missing::LoopEnsures,
                 "`invariant_except_break` and `ensures` on a counted loop",
             );
         }
@@ -2520,7 +2532,7 @@ impl<'k> Walker<'k> {
         if Levels::of_block(&f.body).any() {
             self.unsupported(
                 span,
-                "stride-barrier",
+                Missing::StrideBarrier,
                 "a barrier or warp collective inside a loop with a step",
             );
             return;
@@ -2777,7 +2789,7 @@ impl<'k> Walker<'k> {
         let Expr::While(w) = e else { return false };
         let span = w.while_token.span();
         if let Some(l) = &w.label {
-            self.unsupported(l.span(), "early-exit", "a labelled loop");
+            self.unsupported(l.span(), Missing::EarlyExit, "a labelled loop");
         }
         let levels = Levels::of_block(&w.body);
         let level = if levels.any() { Some(levels.coarsest()) } else { None };
@@ -2869,7 +2881,7 @@ impl<'k> Walker<'k> {
         let Expr::While(w) = e else { return };
         let span = w.while_token.span();
         if let Some(l) = &w.label {
-            self.unsupported(l.span(), "early-exit", "a labelled loop");
+            self.unsupported(l.span(), Missing::EarlyExit, "a labelled loop");
         }
         let mut levels = Levels::of_expr(&w.cond);
         let lb = Levels::of_block(&w.body);
@@ -2878,7 +2890,7 @@ impl<'k> Walker<'k> {
         if levels.any() {
             self.unsupported(
                 span,
-                "while-barrier",
+                Missing::WhileBarrier,
                 "a barrier or warp collective inside a `while` loop; use `for v in lo..hi`",
             );
             return;

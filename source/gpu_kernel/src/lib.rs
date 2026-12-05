@@ -202,6 +202,7 @@ pub fn analyse_items(items: &[Item]) -> Vec<Result<Analysed, Vec<Error>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel::Missing;
     use crate::sym::{self, Names};
 
     /// The kernel in `src` (the body of a `verus!` block), analysed.
@@ -225,6 +226,63 @@ mod tests {
         match analyse_items(&items).remove(0) {
             Ok(_) => panic!("accepted"),
             Err(e) => e.iter().map(|x| x.msg.clone()).collect::<Vec<_>>().join("; "),
+        }
+    }
+
+    /// A kernel that needs the capability. The match has no wildcard: a capability cannot be
+    /// added without a kernel that shows it is rejected under its name.
+    fn needs(m: Missing) -> &'static str {
+        match m {
+            Missing::EarlyExit => {
+                "kernel fn k(y: &Buf) { for i in 0..4 { if i == 2 { break; } y[i] = 1; } }"
+            }
+            Missing::WhileBarrier => {
+                "kernel fn k(n: u32, y: &Buf) { let mut i = 0; while i < n { sync_threads(); i = i + 1; } }"
+            }
+            Missing::NestedBarrierLoops => {
+                "kernel fn k(n: u32, m: u32, y: &Buf) {
+                    for r in 0..n { for q in 0..m { sync_threads(); } }
+                }"
+            }
+            Missing::StrideBarrier => {
+                "kernel fn k(n: u32, y: &Buf) { for i in (0..n).step_by(2) { sync_threads(); } }"
+            }
+            Missing::ConditionalEvent => {
+                "kernel fn k(n: u32, y: &Buf) { if n > 0 && { sync_threads(); true } { y[thread_idx()] = 1; } }"
+            }
+            Missing::CompoundStore => "kernel fn k(y: &Buf) { y[thread_idx()] += 1; }",
+            Missing::TypedBuffers => "kernel fn k(x: &u32, y: &Buf) { y[thread_idx()] = 1; }",
+            Missing::GenericKernel => "kernel fn k<T>(y: &Buf) { y[thread_idx()] = 1; }",
+            Missing::KernelPostcondition => {
+                "kernel fn k(y: &Buf) ensures true { y[thread_idx()] = 1; }"
+            }
+            Missing::NestedItem => "kernel fn k(y: &Buf) { fn f() {} y[thread_idx()] = 1; }",
+            Missing::Closure => "kernel fn k(y: &Buf) { let f = |a: u32| a; y[thread_idx()] = 1; }",
+            Missing::Match => "kernel fn k(y: &Buf) { match thread_idx() { _ => { y[0] = 1; } } }",
+            Missing::GeneralLoop => "kernel fn k(y: &Buf) { loop { y[thread_idx()] = 1; } }",
+            Missing::IteratorName => "kernel fn k(y: &Buf) { for i in it: 0..4 { y[i] = 1; } }",
+            Missing::LoopEnsures => {
+                "kernel fn k(y: &Buf) { for i in 0..4 ensures true { y[i] = 1; } }"
+            }
+            Missing::Stride => "kernel fn k(y: &Buf) { for i in (0..4).rev() { y[i] = 1; } }",
+            Missing::Expression => "kernel fn k(y: &Buf) { unsafe { y[thread_idx()] = 1; } }",
+        }
+    }
+
+    #[test]
+    fn what_is_missing_is_rejected_by_name() {
+        let mut names = std::collections::HashSet::new();
+        for &m in Missing::ALL {
+            let name = m.name();
+            assert!(names.insert(name), "two capabilities are called {}", name);
+            assert!(name.chars().all(|c| c.is_ascii_lowercase() || c == '-'), "{}", name);
+            let tokens = preprocess(needs(m).parse().unwrap());
+            let items = verus_syn::parse2::<Items>(tokens).unwrap().0;
+            let msg = match analyse_items(&items).remove(0) {
+                Ok(_) => panic!("the kernel for `{}` is accepted", name),
+                Err(e) => e.iter().map(|x| x.msg.clone()).collect::<Vec<_>>().join("; "),
+            };
+            assert!(msg.contains(&format!("(capability `{}`)", name)), "{}: {}", name, msg);
         }
     }
 
