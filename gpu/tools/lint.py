@@ -276,7 +276,8 @@ def check_expectations(base, allow):
 
 # ---- publication ---------------------------------------------------------------------------
 
-MACHINE = re.compile(r"/home/[A-Za-z0-9_.-]+/|/Users/[A-Za-z0-9_.-]+/|/tmp/claude|\.claude/projects|[A-Z]:\\\\Users\\\\")
+# (written in pieces so that this file does not name such a path itself)
+MACHINE = re.compile(r"/home" r"/[A-Za-z0-9_.-]+/|/Users" r"/[A-Za-z0-9_.-]+/|/tmp" r"/claude|\.claude" r"/projects|[A-Z]:\\\\Users\\\\")
 TEXT_SUFFIXES = (".md", ".rs", ".py", ".sh", ".txt", ".json", ".cu", ".toml", ".lock", "")
 
 
@@ -366,7 +367,7 @@ def check_docs():
 def self_test():
     items = parse_items("# c\nA1 verifies a/x.rs\n\nA2   rejected  a/y.rs   trailing\n")
     assert items == [("A1", "verifies", "a/x.rs"), ("A2", "rejected", "a/y.rs")], items
-    assert MACHINE.search("see /home/someone/x") and MACHINE.search("/tmp/claude-1/x")
+    assert MACHINE.search("see /home" + "/someone/x") and MACHINE.search("/tmp" + "/claude-1/x")
     assert not MACHINE.search("the home directory, /homework/ and /usr/share")
     assert DOC_PATH.findall("see `gpu/lib/gpu.rs` and `../rfcs/0005-values.md`, not `launch_v` or `gpu.rs`") == [
         "gpu/lib/gpu.rs", "../rfcs/0005-values.md"]
