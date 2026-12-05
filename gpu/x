@@ -88,7 +88,7 @@ def plan(paths):
 
 def plan_self_test():
     assert plan([]) == ["lint"]
-    assert plan(["gpu/DESIGN.md"]) == ["lint"]
+    assert plan(["gpu/README.md", "gpu/tests/kernels/DISAGREEMENTS.md"]) == ["lint"]
     assert plan(["gpu/tests/model/values/v1.rs"]) == ["lint", "model"]
     assert plan(["gpu/tests/kernels/values/rotate.rs"]) == ["lint", "kernels", "conform"]
     assert plan(["source/gpu_kernel/src/infer.rs"]) == ["lint", "unit", "events", "kernels", "conform", "tamper", "example"]

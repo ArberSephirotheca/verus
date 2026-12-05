@@ -58,7 +58,7 @@ Verdict classes.
 
 Agreement: equal classes; or `other` on our side (we check more); or `no-accesses` on the
 reference's side (it checked nothing). `unsupported` on our side is reported as such: it is
-allowed for a capability that gpu/tests/kernels/CAPABILITIES.md lists as not there yet.
+allowed for a construct that the kernel syntax rejects by name (`gpu/x capabilities`).
 Anything else is a disagreement; a disagreement that DISAGREEMENTS.md lists is reported as
 LISTED and does not fail the check.
 """

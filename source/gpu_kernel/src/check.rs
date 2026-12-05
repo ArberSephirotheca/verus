@@ -17,7 +17,7 @@
 //! solver with non-linear arithmetic switched on, over exactly the flat facts of the query,
 //! which is how Faial's solver sees it; Verus's default mode does not reason about products.
 //!
-//! This is a proof method, not a verdict: Verus checks every lemma (gpu/DESIGN.md, rule 1).
+//! This is a proof method, not a verdict: Verus checks every lemma.
 //! A lemma that fails is a potential race, reported at the first access of the pair.
 
 use crate::infer::{Mode, Protocol, Site, respan};

@@ -11,7 +11,7 @@
 //!     get the invariant that ties the thread's phase to the loop counter.
 //!
 //! Nothing here is trusted: the model checks every access against the footprint built from
-//! the sites and every barrier against the schedule (see gpu/DESIGN.md, rule 1).
+//! the sites and every barrier against the schedule.
 //!
 //! Values loaded from memory. A load from a buffer parameter that the body never stores to
 //! is a value with a name, `Sym::Load`: nobody writes the cell during the launch, so every

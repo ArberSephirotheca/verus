@@ -30,7 +30,7 @@ gpu/x check KG1                                # one case, with the reasons
 gpu/x expand gpu/tests/kernels/barrier/cav21.rs | less
 ```
 
-`examples/engine_slice.rs` has host code and two kernels verified in one run. `DESIGN.md`
-says what the pieces are and what is trusted, `rfcs/` why things are as they are,
-`tests/kernels/CAPABILITIES.md` what the kernel syntax supports today, and
-`tests/kernels/DISAGREEMENTS.md` where the port and the original faial-subgroup differ.
+`examples/engine_slice.rs` has host code and two kernels verified in one run.
+`ASSUMPTIONS.md` says what is trusted, `gpu/x capabilities` what a kernel cannot contain
+yet, and `tests/kernels/DISAGREEMENTS.md` where the port and the original faial-subgroup
+differ.
