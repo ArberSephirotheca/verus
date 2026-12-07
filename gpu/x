@@ -38,7 +38,7 @@ STEPS = {
     "kernels": ("every case in the kernel syntax: verdict and blamed obligation",
                 "gpu/tests/kernels/run.sh | tail -1"),
     "conform": ("every case against the RECORDED reference: twin, verdict class, events",
-                "python3 gpu/tools/conform.py check | tail -1"),
+                "python3 gpu/tools/conform.py --self-test && python3 gpu/tools/conform.py check | tail -1"),
     "tamper": ("expansions edited the way a wrong inference would be are rejected by the model",
                "python3 gpu/tools/tamper.py | tail -1"),
     "example": ("host code and kernels together",
