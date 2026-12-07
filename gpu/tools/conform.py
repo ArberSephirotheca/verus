@@ -17,7 +17,9 @@ usage:
                                       - the port's protocol (gpu-kernel emit-protocol) gives the
                                         recorded events on every recorded launch.
                                   Exit status 0 iff every case agrees or its disagreement is listed
-                                  in gpu/tests/kernels/DISAGREEMENTS.md.
+                                  in gpu/tests/kernels/DISAGREEMENTS.md, and every row of that
+                                  file is about a case that disagrees today.
+    conform.py --self-test        the rule that decides which case fails the check
     conform.py benchmark [--check]
                                   bring the two result columns and the count of
                                   gpu/tests/kernels/BENCHMARK.md up to date: *Port* is what Verus
@@ -60,7 +62,8 @@ Agreement: equal classes; or `other` on our side (we check more); or `no-accesse
 reference's side (it checked nothing). `unsupported` on our side is reported as such: it is
 allowed for a construct that the kernel syntax rejects by name (`gpu/x capabilities`).
 Anything else is a disagreement; a disagreement that DISAGREEMENTS.md lists is reported as
-LISTED and does not fail the check.
+LISTED and does not fail the check. A row for a case on which the two agree is reported as
+RESOLVED and fails it, as does a row whose id is not a case: the list says what differs today.
 """
 import concurrent.futures
 import json
@@ -353,12 +356,53 @@ def listed_disagreements():
     return ids
 
 
+def classify(record_problems, disagreements, is_listed, cls, ref):
+    """(status, 1 if the case fails the check). A row of DISAGREEMENTS.md is owed exactly when
+    the port and the reference disagree: a disagreement without a row fails, and so does a row
+    without a disagreement. A record that is out of date fails whether or not there is a row."""
+    if record_problems:
+        return "DISAGREE", 1
+    if disagreements:
+        return ("LISTED", 0) if is_listed else ("DISAGREE", 1)
+    if is_listed:
+        return "RESOLVED", 1
+    if cls == "unsupported" and ref != "unsupported":
+        return "unsupported", 0
+    return "agree", 0
+
+
+def self_test():
+    twin, verdict = ["the stored twin is not what emit-cuda prints"], ["verdict: reference=drf port=racy"]
+    table = [
+        # record problems, disagreements, listed, port class, reference class -> status, fails
+        (([], [], False, "drf", "drf"), ("agree", 0)),
+        (([], verdict, False, "racy", "drf"), ("DISAGREE", 1)),
+        (([], verdict, True, "racy", "drf"), ("LISTED", 0)),
+        (([], [], True, "drf", "drf"), ("RESOLVED", 1)),            # the row outlived the disagreement
+        (([], [], True, "unsupported", "drf"), ("RESOLVED", 1)),    # no verdict of the port: nothing to list
+        (([], [], False, "unsupported", "drf"), ("unsupported", 0)),
+        (([], [], False, "unsupported", "unsupported"), ("agree", 0)),
+        ((twin, [], False, "drf", "drf"), ("DISAGREE", 1)),
+        ((twin, verdict, True, "racy", "drf"), ("DISAGREE", 1)),    # a row does not excuse a stale twin
+    ]
+    for args, want in table:
+        got = classify(*args)
+        assert got == want, (args, got, want)
+    assert rows_without_case({"KG2", "KX9"}, ["KG2", "KF2"]) == ["KX9"]
+    print("conform.py self-test ok (%d situations)" % len(table))
+    return 0
+
+
+def rows_without_case(listed, idents):
+    """Ids with a row in DISAGREEMENTS.md that are not among the cases."""
+    return sorted(listed - set(idents))
+
+
 def check_one(ident, rel, listed):
     """One case against its record: (status or None, 1 if it counts as bad, the line to print)."""
-    bad = 0
     case = os.path.join(KERNELS, rel)
     base = case[:-3]
-    notes, problems = [], []
+    notes, problems, record_problems = [], [], []
     if not os.path.exists(base + ".expect.json"):
         return None, 1, "%-6s NO RECORD   run `conform.py record %s`" % (ident, ident)
     with open(base + ".expect.json") as f:
@@ -373,7 +417,7 @@ def check_one(ident, rel, listed):
         return status, (1 if problems else 0), "%-6s %-10s port=%-11s (%s)" % (ident, status, cls, rec.get("no_twin", "")[:90])
     stored = open(base + ".cu").read() if os.path.exists(base + ".cu") else None
     if twin != stored:
-        problems.append("the stored twin is not what emit-cuda prints (%s)" % (why or "they differ"))
+        record_problems.append("the stored twin is not what emit-cuda prints (%s)" % (why or "they differ"))
     ref = rec["reference"]["class"]
     cls, tags = port_class(case)
     if not agree(ref, cls):
@@ -405,21 +449,16 @@ def check_one(ident, rel, listed):
                 sorted(theirs ^ mine, key=str)[:2]))
     if port_doc is None:
         notes.append("no port protocol (%s)" % (perr or "")[:50])
-    if problems and ident in listed:
-        status = "LISTED"
-    elif not problems and cls == "unsupported" and ref != "unsupported":
-        status = "unsupported"
-    elif problems:
-        status = "DISAGREE"
-        bad = 1
-    else:
-        status = "agree"
+    status, bad = classify(record_problems, problems, ident in listed, cls, ref)
+    if status == "RESOLVED":
+        notes.insert(0, "DISAGREEMENTS.md has a row for this case, and the two agree on it: remove the row")
     return status, bad, "%-6s %-10s reference=%-11s port=%-11s events: %d/%d launches equal, %d events  %s" % (
-        ident, status, ref, cls, equal, compared, total, " | ".join(problems + notes))
+        ident, status, ref, cls, equal, compared, total, " | ".join(record_problems + problems + notes))
 
 
-def check_cases(case_items):
-    """Every case against its record, several at a time ($GPU_JOBS), printed in order."""
+def check_cases(case_items, every_case=False):
+    """Every case against its record, several at a time ($GPU_JOBS), printed in order. With
+    `every_case` (no ids were selected) a row of DISAGREEMENTS.md without a case fails too."""
     listed = listed_disagreements()
     bad = 0
     counts = {}
@@ -431,6 +470,10 @@ def check_cases(case_items):
             bad += is_bad
             if status is not None:
                 counts[status] = counts.get(status, 0) + 1
+    if every_case:
+        for ident in rows_without_case(listed, [it[0] for it in case_items]):
+            print("%-6s NO CASE    DISAGREEMENTS.md has a row for it, and items.txt has no such case" % ident)
+            bad += 1
     print("---- %d cases: %s" % (len(case_items), ", ".join("%d %s" % (v, k) for k, v in sorted(counts.items()))))
     return 1 if bad else 0
 
@@ -486,6 +529,8 @@ def main():
         i = args.index("--items")
         items_path = args[i + 1]
         del args[i:i + 2]
+    if args and args[0] == "--self-test":
+        return self_test()
     if args and args[0] == "benchmark":
         return benchmark("--check" in args[1:])
     if not args or args[0] not in ("record", "verify-record", "check"):
@@ -498,7 +543,7 @@ def main():
         return 0
     if args[0] == "verify-record":
         return 1 if record(cases, dry=True) else 0
-    return check_cases(cases)
+    return check_cases(cases, every_case=not wanted)
 
 
 if __name__ == "__main__":
