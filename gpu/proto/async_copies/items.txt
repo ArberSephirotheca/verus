@@ -1,0 +1,29 @@
+# ---- accepted: a copy staged through shared memory, with its value to the host; two groups, one of them in flight across a barrier; the issuer's own load after the wait; a copy after the thread's own store to the source; a loop that fetches one tile ahead
+AP1      verifies ap1_staged_copy.rs
+AP2      verifies ap2_two_groups.rs
+AP3      verifies ap3_own_copy.rs
+AP4      verifies ap4_copy_after_own_store.rs
+AP5      verifies ap5_prefetch_loop.rs
+# ---- rejected: each kernel is blamed on one obligation, at the line that is wrong
+AN1      rejected an1_load_before_wait.rs
+AN2      rejected an2_store_before_wait.rs
+AN3      rejected an3_peer_without_barrier.rs
+AN4a     rejected an4a_barrier_before_wait.rs
+AN4b     rejected an4b_barrier_before_wait_declared.rs
+AN4c     rejected an4c_source_stored_in_flight.rs
+AN5      rejected an5_missing_wait.rs
+AN6      rejected an6_uncommitted.rs
+AN7      rejected an7_two_copies_one_cell.rs
+AN8      rejected an8_wait_too_few.rs
+AN9      rejected an9_prefetch_early.rs
+AN10     rejected an10_not_declared.rs
+AN11     rejected an11_undeclared_cells.rs
+AN12     rejected an12_kind.rs
+AN13     rejected an13_wrong_values.rs
+AN14     rejected an14_other_block_stores.rs
+AN15     rejected an15_loop_wait_too_few.rs
+# ---- probes: the new contracts are not contradictory and do not prove too much
+AV1      rejected av1_vacuity_of_the_new_contracts.rs
+# ---- the two items of gpu/tests/model that change: probes written for a kernel they do not know, with one more hypothesis per function
+A14      rejected a14_vacuity_of_trusted_specs.rs
+V7n      rejected v7n_no_contradiction_from_values.rs
