@@ -1,4 +1,4 @@
-// AV1  PROBES: is a contract of the proposal contradictory, or does it prove too much?
+// AV1  PROBES: is a contract of the rule for asynchronous copies contradictory, or does it prove too much?
 //      -> rejected
 //
 // Each function calls the new operations under their preconditions, for an arbitrary kernel.

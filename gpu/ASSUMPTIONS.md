@@ -8,9 +8,14 @@ files are pinned in `trusted.lock`.
 
 The WarpDRF theorem: a kernel that meets Condition 1 (no data race under the phase rule) and
 Condition 2 (complete participation) behaves like its sequential reference execution. It is
-mechanised, with the paper, for one warp whose reference execution terminates. The model
-applies its conclusion to blocks of several warps with block barriers, to grids of blocks
-and to clusters. That step is not mechanised.
+mechanised for a reference execution that terminates: with the paper for one warp, and in
+Lean (`warpDRF-core:lean/Statements.lean`, on the branch `lean` of
+`github.com/ArberSephirotheca/warpDRF-core`) also for blocks of several warps, grids of
+blocks and clusters, for a block barrier that waits for the threads that have not exited, as
+PTX has it, and for asynchronous copies. The model applies the conclusion to the kernels it
+accepts. That step is not mechanised: the contracts of the model are about ghost state, the
+hypotheses of the theorems are about a trace, and that the first give the second is read
+off the two texts.
 
 For values the same assumption reads: as far as memory goes, a block phase is a sequence of
 stores, each inside the footprint of its thread, in an order nobody chooses, and a load
@@ -29,8 +34,15 @@ are about a launch that has finished (partial correctness).
 
 - Its definitions say what the two conditions and a launch say. Read by the maintainer; the
   kernels that must not verify are items of `tests/model`.
-- The bookkeeping of a thread's stores in the trusted operations: a store records, a block
-  barrier empties, nothing else changes it.
+- The bookkeeping of a thread's stores in the trusted operations: a store records, a wait
+  for asynchronous copies records the copies it ends, a block barrier empties, nothing else
+  changes it.
+- Asynchronous copies. The bookkeeping of a thread's copies in flight: an issue adds one, a
+  commit ages the groups, a wait takes out the copies of the groups it covers, nothing else
+  changes it. In the reference execution a copy loads its source at the issue and stores to
+  its destination at the wait; on the device it runs at some time between the two. Two facts
+  are PTX's text: a wait makes the copies of the groups it covers visible to the waiting
+  thread, and a group without a copy counts as a group.
 - Floats and tensor cores. Each instruction is a function of the bits of its operands, the
   same in every warp, block and launch of one device; where PTX leaves a result unspecified
   (order and rounding of the multiply-accumulate, the approximations, the bits of a NaN)
@@ -69,6 +81,6 @@ Verus, rustc and Z3, and the changes this branch makes to upstream files
 checks everything it produces, and `gpu/x step tamper` checks that a wrong inference is
 caught.
 
-Comments cite the decisions behind the model as RFC 0001 to 0008. An RFC is in `rfcs/` while
+Comments cite the decisions behind the model as RFC 0001 to 0009. An RFC is in `rfcs/` while
 it is a decision that is not yet code; the others are in the history of this branch
 (`git log --diff-filter=D --name-only -- gpu/rfcs`).

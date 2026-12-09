@@ -6,6 +6,10 @@
 // PORT of redteam-audit/a14_vacuity_of_trusted_specs.rs (a CONTROL, not an attack) to the
 // repaired library: header changed, and three functions added at the end for the operations
 // the repair introduced or changed (alloc_shared, the grid part of `quiescent`).
+//
+// Each function that loads, stores or executes a block barrier for a kernel it does not know
+// says that the kernel issues no asynchronous copies, or that the cell is not one of a copy
+// in flight (RFC 0009).
 use crate::gpu::*;
 use vstd::prelude::*;
 
@@ -16,6 +20,7 @@ pub fn p_sync_threads<K: Protocol>(th: &mut Thread<K>)
     requires
         old(th)@.block_ev(BlockEv::Sync),
         old(th).keeps_promise(),
+        old(th)@.kernel.async_copies() ==> old(th).flights_declared(old(th)@.bphase + 1),
 {
     th.sync_threads();
     assert(false); //~ ERROR[msg:assertion failed]
@@ -91,6 +96,7 @@ pub fn p_reduce<K: Protocol>(th: &mut Thread<K>, v: u32)
 pub fn p_read_twice<K: Protocol>(th: &mut Thread<K>, b: &Buf)
     requires
         0 < b.len(),
+        old(th)@.kernel.async_copies() ==> !old(th).lands_in(b.id(), 0),
         old(th)@.may_read(b.id(), 0),
         old(th)@.quiescent(b.id(), 0),
 {
@@ -104,6 +110,7 @@ pub fn p_read_twice<K: Protocol>(th: &mut Thread<K>, b: &Buf)
 pub fn p_write_then_read<K: Protocol>(th: &mut Thread<K>, b: &Buf)
     requires
         0 < b.len(),
+        old(th)@.kernel.async_copies() ==> !old(th).lands_in(b.id(), 0) && !old(th).feeds(b.id(), 0),
         old(th)@.may_write(b.id(), 0),
 {
     b.write(0, 5, th);
@@ -151,6 +158,7 @@ pub fn p_alloc_shared_and_global()
 pub fn p_read_global_on_grid<K: Protocol>(th: &mut Thread<K>, b: &Buf)
     requires
         0 < b.len(),
+        old(th)@.kernel.async_copies() ==> !old(th).lands_in(b.id(), 0),
         !b.shared(),
         old(th)@.launch.wf(),
         old(th)@.launch.gdim == 3,
@@ -167,6 +175,7 @@ pub fn p_read_global_on_grid<K: Protocol>(th: &mut Thread<K>, b: &Buf)
 pub fn p_read_not_quiescent<K: Protocol>(th: &mut Thread<K>, b: &Buf)
     requires
         0 < b.len(),
+        old(th)@.kernel.async_copies() ==> !old(th).lands_in(b.id(), 0),
         old(th)@.may_read(b.id(), 0),
 {
     let x = b.read(0, th);
@@ -179,6 +188,7 @@ pub fn p_read_not_quiescent<K: Protocol>(th: &mut Thread<K>, b: &Buf)
 pub fn p_store_then_load<K: Protocol>(th: &mut Thread<K>, b: &Buf)
     requires
         0 < b.len(),
+        old(th)@.kernel.async_copies() ==> !old(th).lands_in(b.id(), 0) && !old(th).feeds(b.id(), 0),
         old(th)@.may_write(b.id(), 0),
         old(th)@.undisturbed(b.id(), 0),
 {
