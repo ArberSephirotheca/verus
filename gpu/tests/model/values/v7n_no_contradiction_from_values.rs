@@ -8,6 +8,9 @@
 //    phase. The two loads need not agree: the cell is in the thread's own write footprint,
 //    so neither load is given a value.
 //  - `p_two_blocks`: the block-level values of two blocks are unrelated, also for one launch.
+//
+// Each function that loads for a kernel it does not know says that the kernel issues no
+// asynchronous copies, or that the cell is not one of a copy in flight (RFC 0009).
 use crate::gpu::*;
 use vstd::prelude::*;
 
@@ -16,6 +19,7 @@ verus! {
 pub fn p_read<K: Protocol>(b: &Buf, i: u32, th: &Thread<K>)
     requires
         i < b.len(),
+        th@.kernel.async_copies() ==> !th.lands_in(b.id(), i as int),
         th@.may_read(b.id(), i as int),
         th@.grid_quiescent(b.id(), i as int),
     opens_invariants none
@@ -29,6 +33,7 @@ pub fn p_read<K: Protocol>(b: &Buf, i: u32, th: &Thread<K>)
 pub fn p_two_cells<K: Protocol>(b: &Buf, th: &Thread<K>)
     requires
         2 <= b.len(),
+        th@.kernel.async_copies() ==> !th.lands_in(b.id(), 0) && !th.lands_in(b.id(), 1),
         th@.may_read(b.id(), 0),
         th@.may_read(b.id(), 1),
         th@.grid_quiescent(b.id(), 0),

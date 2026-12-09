@@ -195,5 +195,33 @@ TN4      rejected tensor_values/tn4_host_claims_another_row.rs
 TN5      rejected tensor_values/tn5_no_contradiction.rs
 TN6      rejected tensor_values/tn6_others_not_known_before.rs
 TJ1      verifies tensor_values/tj1_layout.rs
+# ---- asynchronous copies (new, RFC 0009): a copy (`Buf::cp_async`) loads its source at the issue and is the thread's store at the wait that ends it (`Thread::cp_async_wait`); while it is in flight nobody can tell when it runs (`async-in-flight`, `async-footprint`, `async-awaited`)
+# ---- accepted: a copy staged through shared memory, with its value to the host; two groups, one of them in flight across a barrier; the issuer's own load after the wait; a copy after the thread's own store to the source; a loop that fetches one tile ahead
+AP1      verifies async_copies/ap1_staged_copy.rs
+AP2      verifies async_copies/ap2_two_groups.rs
+AP3      verifies async_copies/ap3_own_copy.rs
+AP4      verifies async_copies/ap4_copy_after_own_store.rs
+AP5      verifies async_copies/ap5_prefetch_loop.rs
+# ---- rejected: each kernel is blamed on one obligation, at the line that is wrong
+AN1      rejected async_copies/an1_load_before_wait.rs
+AN2      rejected async_copies/an2_store_before_wait.rs
+AN3      rejected async_copies/an3_peer_without_barrier.rs
+AN4a     rejected async_copies/an4a_barrier_before_wait.rs
+AN4b     rejected async_copies/an4b_barrier_before_wait_declared.rs
+AN4c     rejected async_copies/an4c_source_stored_in_flight.rs
+AN5      rejected async_copies/an5_missing_wait.rs
+AN6      rejected async_copies/an6_uncommitted.rs
+AN7      rejected async_copies/an7_two_copies_one_cell.rs
+AN8      rejected async_copies/an8_wait_too_few.rs
+AN9      rejected async_copies/an9_prefetch_early.rs
+AN10     rejected async_copies/an10_not_declared.rs
+AN11     rejected async_copies/an11_undeclared_cells.rs
+AN12     rejected async_copies/an12_kind.rs
+AN13     rejected async_copies/an13_wrong_values.rs
+AN14     rejected async_copies/an14_other_block_stores.rs
+AN15     rejected async_copies/an15_loop_wait_too_few.rs
+AN16     rejected async_copies/an16_promise_before_wait.rs
+# ---- probes: the new contracts are not contradictory and do not prove too much
+AV1      rejected async_copies/av1_vacuity_of_the_new_contracts.rs
 # ---- the template for a new kernel written against the model: commented step by step, and checked like every item so that it stays true
 TPL      verifies template/kernel_template.rs

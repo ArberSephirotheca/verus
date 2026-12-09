@@ -300,6 +300,15 @@ pub trait Protocol: Sized {
         None
     }
 
+    /// Asynchronous copies (RFC 0009). Does the kernel issue asynchronous copies
+    /// (`Buf::cp_async`)? A kernel that says so is held to what they need: it waits for every
+    /// copy before it ends, it does not touch the cells of a copy that is in flight, and its
+    /// footprints declare a copy in every block phase in which it is in flight. A kernel
+    /// that does not say so cannot issue one, and nothing is asked of it.
+    open spec fn async_copies(&self) -> bool {
+        false
+    }
+
     /// Condition 1 inside one block, the two-thread obligation: whenever the footprints let
     /// two distinct threads of the block touch the same location, one of them writing, the two
     /// accesses are NOT concurrent under the checker's rule.
@@ -555,6 +564,7 @@ pub trait Kernel: Protocol {
         requires
             old(th)@.at_entry(*self),
             old(th).stores() == Map::<(nat, int), u32>::empty(),  // values (RFC 0005)
+            old(th).flights() == Map::<(nat, int), Flight>::empty(),  // asynchronous copies (RFC 0009)
         ensures
             final(th)@.block_done(),  // OBL[barrier-uniformity: thread ends without completing the block schedule]
             final(th)@.warp_done(),  // OBL[participation: thread ends without completing its warp schedule]
@@ -565,6 +575,8 @@ pub trait Kernel: Protocol {
             final(th)@.kernel.last_phase(final(th)@.launch) is Some ==> final(th)@.bphase == final(th)@.kernel.last_phase(
                 final(th)@.launch,
             ).unwrap(),  // OBL[values-phases: thread ends in another block phase than the contract declares (`last_phase`)]
+            // asynchronous copies (RFC 0009)
+            final(th)@.kernel.async_copies() ==> final(th).flights() == Map::<(nat, int), Flight>::empty(),  // OBL[async-awaited: thread ends with a copy that it has not waited for]
         opens_invariants none  // OBL[device-code: kernel code may only call device-side operations (functions declared `opens_invariants none`)]
     ;
 }
@@ -787,6 +799,39 @@ impl<K: Protocol> State<K> {
     }
 }
 
+/// Asynchronous copies (RFC 0009). A copy in flight: the cell it reads, the value it
+/// carries (what the source held when the copy was issued), and its group: `None` while the
+/// group is open, then the number of groups that the thread has committed after it.
+pub ghost struct Flight {
+    pub src: nat,
+    pub at: int,
+    pub value: u32,
+    pub group: Option<nat>,
+}
+
+/// `cp.async.commit_group` closes the open group: its copies are now of the most recent
+/// group, and every committed group is one group older.
+pub open spec fn committed(f: Flight) -> Flight {
+    Flight {
+        group: match f.group {
+            None => Some(0nat),
+            Some(k) => Some(k + 1),
+        },
+        ..f
+    }
+}
+
+/// Is the copy one that `cp.async.wait_group n` waits for: of a committed group that is not
+/// among the most recent `n`?
+pub open spec fn awaited(f: Flight, n: nat) -> bool {
+    f.group is Some && f.group.unwrap() >= n
+}
+
+/// Does `cp.async.wait_group n` end the flight of the copy to cell `d`?
+pub open spec fn ends(flights: Map<(nat, int), Flight>, d: (nat, int), n: nat) -> bool {
+    flights.contains_key(d) && awaited(flights[d], n)
+}
+
 /// The per-thread handle. Opaque and zero-sized; only the launch rules create one.
 /// `&Thread`  = capability to access memory within the current footprint;
 /// `&mut Thread` = capability to execute synchronisation events.
@@ -804,6 +849,114 @@ impl<K: Protocol> Thread<K> {
     /// and, for each, the value of its last store. Empty at the entry of the body
     /// (`launch_v` and the other launch rules create the handle so) and after `sync_threads`.
     pub uninterp spec fn stores(&self) -> Map<(nat, int), u32>;
+
+    // ---- Asynchronous copies (RFC 0009) --------------------------------------------------
+    /// The copies of this thread that are in flight, by the cell they write: issued
+    /// (`Buf::cp_async`) and not yet waited for (`cp_async_wait`). Empty at the entry of the
+    /// body.
+    pub uninterp spec fn flights(&self) -> Map<(nat, int), Flight>;
+
+    /// A copy of this thread is in flight to (buf, i).
+    pub open spec fn lands_in(&self, buf: nat, i: int) -> bool {
+        self.flights().contains_key((buf, i))
+    }
+
+    /// A copy of this thread is in flight from (buf, i).
+    pub open spec fn feeds(&self, buf: nat, i: int) -> bool {
+        exists|d: (nat, int)| #[trigger]
+            self.flights().contains_key(d) && self.flights()[d].src == buf && self.flights()[d].at == i
+    }
+
+    /// The footprints of block phase `bp` declare a copy of this thread from (src, j) to
+    /// (dst, i): the destination in the write footprint and the source in the read
+    /// footprint, in EVERY warp phase. So Condition 1 keeps every other thread away from
+    /// the destination, and every other thread's stores away from the source, for the whole
+    /// block phase: a warp barrier does not end a copy.
+    pub open spec fn declares(&self, bp: nat, dst: nat, i: int, src: nat, j: int) -> bool {
+        forall|q: nat|
+            #![trigger self@.kernel.wr(self@.launch, self@.cphase, bp, q, self@.tid, dst, i)]
+            #![trigger self@.kernel.rd(self@.launch, self@.cphase, bp, q, self@.tid, src, j)]
+            self@.kernel.wr(self@.launch, self@.cphase, bp, q, self@.tid, dst, i) && (self@.kernel.rd(
+                self@.launch,
+                self@.cphase,
+                bp,
+                q,
+                self@.tid,
+                src,
+                j,
+            ) || self@.kernel.wr(self@.launch, self@.cphase, bp, q, self@.tid, src, j))
+    }
+
+    /// The footprints of block phase `bp` declare every copy of this thread that is in
+    /// flight.
+    pub open spec fn flights_declared(&self, bp: nat) -> bool {
+        forall|d: (nat, int)| #[trigger]
+            self.flights().contains_key(d) ==> self.declares(bp, d.0, d.1, self.flights()[d].src, self.flights()[d].at)
+    }
+
+    /// `cp.async.commit_group`: the copies this thread has issued since its last commit
+    /// become a group. Local to the thread: no event of a schedule, no phase.
+    #[verifier::external_body]
+    pub fn cp_async_commit(&mut self)
+        requires
+            old(self)@.kernel.async_copies(),  // OBL[async-declared: the kernel does not say that it issues asynchronous copies (`async_copies`)]
+        ensures
+            final(self)@ == old(self)@,
+            final(self).stores() == old(self).stores(),
+            final(self).flights().dom() == old(self).flights().dom(),
+            forall|d: (nat, int)|
+                old(self).flights().contains_key(d) ==> #[trigger] final(self).flights()[d] == committed(
+                    old(self).flights()[d],
+                ),
+        opens_invariants none
+    {
+        unimplemented!()
+    }
+
+    /// `cp.async.wait_group n`: wait until the copies of every committed group of this
+    /// thread but the most recent `n` are complete. They are no longer in flight. A copy
+    /// whose group is still open is not waited for. Local to the thread.
+    ///
+    /// This is where the write of a copy becomes visible to the thread that issued it, and
+    /// where the reference execution has it: each copy that the wait ends is recorded here
+    /// as the thread's store of the copy's value to its destination, in the block phase of
+    /// the wait. The cells are then the thread's own: it can load from the destination and
+    /// store to either cell. Another thread can touch them only in a later block phase, as
+    /// for any store.
+    #[verifier::external_body]
+    pub fn cp_async_wait(&mut self, n: u32)
+        requires
+            old(self)@.kernel.async_copies(),  // OBL[async-declared: the kernel does not say that it issues asynchronous copies (`async_copies`)]
+        ensures
+            final(self)@ == old(self)@,
+            // the stores the thread had, and each copy that the wait ends as a store of its value
+            forall|d: (nat, int)| #[trigger]
+                final(self).stores().contains_key(d) <==> old(self).stores().contains_key(d) || ends(
+                    old(self).flights(),
+                    d,
+                    n as nat,
+                ),
+            forall|d: (nat, int)| #[trigger]
+                final(self).stores().contains_key(d) ==> final(self).stores()[d] == if ends(
+                    old(self).flights(),
+                    d,
+                    n as nat,
+                ) {
+                    old(self).flights()[d].value
+                } else {
+                    old(self).stores()[d]
+                },
+            forall|d: (nat, int)| #[trigger]
+                final(self).flights().contains_key(d) <==> old(self).flights().contains_key(d) && !awaited(
+                    old(self).flights()[d],
+                    n as nat,
+                ),
+            forall|d: (nat, int)|
+                final(self).flights().contains_key(d) ==> #[trigger] final(self).flights()[d] == old(self).flights()[d],
+        opens_invariants none
+    {
+        unimplemented!()
+    }
 
     /// The value this thread leaves in (buf, i) if it leaves the block phase now: its last
     /// store, or what the cell held when the block entered the phase.
@@ -930,6 +1083,7 @@ impl<K: Protocol> Thread<K> {
         ensures
             final(self)@ == (State { cphase: old(self)@.cphase + 1, ..old(self)@.cluster_step() }),
             final(self).stores() == Map::<(nat, int), u32>::empty(),  // values (RFC 0005)
+            final(self).flights() == old(self).flights(),  // asynchronous copies (RFC 0009)
         opens_invariants none
     {
         unimplemented!()
@@ -942,9 +1096,11 @@ impl<K: Protocol> Thread<K> {
         requires
             old(self)@.block_ev(BlockEv::Sync),  // OBL[barrier-uniformity: __syncthreads is not the next event of the block schedule]
             old(self).keeps_promise(),  // OBL[values: the thread ends a block phase leaving, in a cell of its write footprint, a value the kernel did not promise (`next`)]
+            old(self)@.kernel.async_copies() ==> old(self).flights_declared(old(self)@.bphase + 1),  // OBL[async-footprint: a copy is in flight in a block phase whose footprints do not declare it]
         ensures
             final(self)@ == (State { bphase: old(self)@.bphase + 1, ..old(self)@.block_step() }),
             final(self).stores() == Map::<(nat, int), u32>::empty(),  // values (RFC 0005)
+            final(self).flights() == old(self).flights(),  // asynchronous copies (RFC 0009)
         opens_invariants none
     {
         unimplemented!()
@@ -959,6 +1115,7 @@ impl<K: Protocol> Thread<K> {
         ensures
             final(self)@ == (State { wphase: old(self)@.wphase + 1, ..old(self)@.warp_step() }),
             final(self).stores() == old(self).stores(),  // values (RFC 0005)
+            final(self).flights() == old(self).flights(),  // asynchronous copies (RFC 0009)
         opens_invariants none
     {
         unimplemented!()
@@ -977,6 +1134,7 @@ impl<K: Protocol> Thread<K> {
             r == c,
             final(self)@ == old(self)@.cluster_step(),
             final(self).stores() == old(self).stores(),  // values (RFC 0005)
+            final(self).flights() == old(self).flights(),  // asynchronous copies (RFC 0009)
         opens_invariants none
     {
         c
@@ -994,6 +1152,7 @@ impl<K: Protocol> Thread<K> {
             r == c,
             final(self)@ == old(self)@.block_step(),
             final(self).stores() == old(self).stores(),  // values (RFC 0005)
+            final(self).flights() == old(self).flights(),  // asynchronous copies (RFC 0009)
         opens_invariants none
     {
         c
@@ -1010,6 +1169,7 @@ impl<K: Protocol> Thread<K> {
             r == c,
             final(self)@ == old(self)@.warp_step(),
             final(self).stores() == old(self).stores(),  // values (RFC 0005)
+            final(self).flights() == old(self).flights(),  // asynchronous copies (RFC 0009)
         opens_invariants none
     {
         c
@@ -1027,6 +1187,7 @@ impl<K: Protocol> Thread<K> {
         ensures
             final(self)@ == old(self)@.warp_step(),
             final(self).stores() == old(self).stores(),  // values (RFC 0005)
+            final(self).flights() == old(self).flights(),  // asynchronous copies (RFC 0009)
             old(self)@.launch.run.operand(old(self)@.warp(), old(self)@.wpc, old(self)@.lane()) == v,
             32 * old(self)@.warp() + src < old(self)@.launch.bdim ==> r == old(self)@.launch.run.operand(
                 old(self)@.warp(),
@@ -1049,6 +1210,7 @@ impl<K: Protocol> Thread<K> {
         ensures
             final(self)@ == old(self)@.warp_step(),
             final(self).stores() == old(self).stores(),  // values (RFC 0005)
+            final(self).flights() == old(self).flights(),  // asynchronous copies (RFC 0009)
             old(self)@.launch.run.operand(old(self)@.warp(), old(self)@.wpc, old(self)@.lane()) == v,
             32 * old(self)@.warp() + xor_lane(old(self)@.lane(), mask) < old(self)@.launch.bdim ==> r
                 == old(self)@.launch.run.operand(
@@ -1073,6 +1235,7 @@ impl<K: Protocol> Thread<K> {
         ensures
             final(self)@ == old(self)@.warp_step(),
             final(self).stores() == old(self).stores(),  // values (RFC 0005)
+            final(self).flights() == old(self).flights(),  // asynchronous copies (RFC 0009)
             old(self)@.launch.run.operand(old(self)@.warp(), old(self)@.wpc, old(self)@.lane()) == v,
             old(self)@.launch.warp_size(old(self)@.warp()) == 32 ==> r == reduce_result(
                 old(self)@.launch.run,
@@ -1126,6 +1289,7 @@ impl<K: Protocol> Thread<K> {
         ensures
             final(self)@ == old(self)@.warp_step(),
             final(self).stores() == old(self).stores(),  // values (RFC 0005)
+            final(self).flights() == old(self).flights(),  // asynchronous copies (RFC 0009)
             // what this lane supplied
             forall|s: nat|
                 s < 10 ==> #[trigger] old(self)@.launch.run.mma_operand(
@@ -1463,6 +1627,7 @@ impl Buf {
         requires
             i < self.len(),  // OBL[bounds: read index out of bounds]
             th@.may_read(self.id(), i as int),  // OBL[conformance: read outside the declared footprint of the current phase]
+            th@.kernel.async_copies() ==> !th.lands_in(self.id(), i as int),  // OBL[async-in-flight: access to a cell of a copy of this thread that is in flight]
         ensures
             th@.quiescent(self.id(), i as int) ==> r == th@.launch.run.stable(
                 self.id(),
@@ -1538,9 +1703,76 @@ impl Buf {
         requires
             i < self.len(),  // OBL[bounds: write index out of bounds]
             old(th)@.may_write(self.id(), i as int),  // OBL[conformance: write outside the declared footprint of the current phase]
+            old(th)@.kernel.async_copies() ==> !old(th).lands_in(self.id(), i as int) && !old(th).feeds(self.id(), i as int),  // OBL[async-in-flight: access to a cell of a copy of this thread that is in flight]
         ensures
             final(th)@ == old(th)@,
             final(th).stores() == old(th).stores().insert((self.id(), i as int), v),
+            final(th).flights() == old(th).flights(),  // asynchronous copies (RFC 0009)
+        opens_invariants none
+    {
+        unimplemented!()
+    }
+
+    /// Asynchronous copies (RFC 0009). `cp.async.cg.shared.global [self + i], [src + j], 4`:
+    /// start a copy of cell `j` of the global buffer `src` to cell `i` of this `__shared__`
+    /// array. The instruction returns at once; the copy is in flight until the thread waits
+    /// for it (`Thread::cp_async_commit`, then `Thread::cp_async_wait`).
+    ///
+    /// In the reference execution the copy loads the source when the instruction returns
+    /// and stores to the destination at the wait that ends it (`Thread::cp_async_wait`),
+    /// which is where PTX makes the write visible to the thread. The returned ghost value
+    /// is what the copy carries, with what `read` says of a load of the source at this
+    /// point; nothing is recorded as stored yet. What makes the reference speak for the
+    /// device, where the copy runs at some time between the two, is that nothing can tell
+    /// the difference while the copy is in flight:
+    ///  - the thread itself does not load from the destination and stores to neither cell
+    ///    (`read`, `write`, and the last three clauses below for another copy);
+    ///  - no other thread touches the destination or stores to the source: the footprints
+    ///    declare the copy in this block phase (here) and in every later one that it is
+    ///    still in flight in (`Thread::sync_threads`), so Condition 1 applies to it as to a
+    ///    store that takes that long;
+    ///  - the thread waits for it before it ends (`Kernel::body`).
+    /// The rule is stated for kernels without cluster barriers, like the rule for values.
+    #[verifier::external_body]
+    pub fn cp_async<K: Protocol>(&self, i: u32, src: &Buf, j: u32, th: &mut Thread<K>) -> (v: Ghost<u32>)
+        requires
+            old(th)@.kernel.async_copies(),  // OBL[async-declared: the kernel does not say that it issues asynchronous copies (`async_copies`)]
+            old(th)@.block_phases_only(),  // OBL[async-cluster: the rule for asynchronous copies is not stated for kernels with cluster barriers]
+            self.shared(),  // OBL[async-kind: cp.async copies from global memory to a `__shared__` array]
+            !src.shared(),  // OBL[async-kind: cp.async copies from global memory to a `__shared__` array]
+            i < self.len(),  // OBL[bounds: write index out of bounds]
+            j < src.len(),  // OBL[bounds: read index out of bounds]
+            old(th).declares(old(th)@.bphase, self.id(), i as int, src.id(), j as int),  // OBL[async-footprint: a copy is in flight in a block phase whose footprints do not declare it]
+            !old(th).lands_in(self.id(), i as int),  // OBL[async-in-flight: access to a cell of a copy of this thread that is in flight]
+            !old(th).feeds(self.id(), i as int),  // OBL[async-in-flight: access to a cell of a copy of this thread that is in flight]
+            !old(th).lands_in(src.id(), j as int),  // OBL[async-in-flight: access to a cell of a copy of this thread that is in flight]
+        ensures
+            final(th)@ == old(th)@,
+            final(th).flights() == old(th).flights().insert(
+                (self.id(), i as int),
+                Flight { src: src.id(), at: j as int, value: v@, group: None },
+            ),
+            final(th).stores() == old(th).stores(),
+            // what a load of the source returns here (`read`)
+            old(th)@.quiescent(src.id(), j as int) ==> v@ == old(th)@.launch.run.stable(
+                src.id(),
+                j as int,
+                old(th)@.cphase,
+                old(th)@.bphase,
+                old(th)@.warp(),
+                old(th)@.wphase,
+            ),
+            old(th)@.block_quiescent(src.id(), j as int) ==> v@ == old(th)@.launch.run.block_stable(
+                src.id(),
+                j as int,
+                old(th)@.cphase,
+                old(th)@.bphase,
+            ),
+            old(th)@.grid_quiescent(src.id(), j as int) ==> v@ == old(th)@.launch.run.grid().stable(
+                src.id(),
+                j as int,
+            ),
+            old(th)@.undisturbed(src.id(), j as int) ==> v@ == old(th).leaves(src.id(), j as int),
         opens_invariants none
     {
         unimplemented!()
