@@ -12,8 +12,9 @@ mechanised for a reference execution that terminates: with the paper for one war
 Lean (`warpDRF-core:lean/Statements.lean`, on the branch `lean` of
 `github.com/ArberSephirotheca/warpDRF-core`) also for blocks of several warps, grids of
 blocks and clusters, for a block barrier that waits for the threads that have not exited, as
-PTX has it, and for asynchronous copies. The model applies the conclusion to the kernels it
-accepts. That step is not mechanised: the contracts of the model are about ghost state, the
+PTX has it, for asynchronous copies, and for a device on which a store becomes visible to
+the other threads at any moment from the store to the barrier that orders it. The model
+applies the conclusion to the kernels it accepts. That step is not mechanised: the contracts of the model are about ghost state, the
 hypotheses of the theorems are about a trace, and that the first give the second is read
 off the two texts.
 
