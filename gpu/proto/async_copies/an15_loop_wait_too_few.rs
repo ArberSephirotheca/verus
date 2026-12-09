@@ -31,12 +31,13 @@ impl Tiles {
         }
     }
 
-    /// The copy of tile `t` by thread `tid`, in its group and not waited for.
-    pub open spec fn fetching(&self, t: int, tid: int) -> Map<(nat, int), Flight> {
-        Map::<(nat, int), Flight>::empty().insert(
-            (self.half(t), tid),
-            Flight { src: self.x.id(), at: t * 64 + tid, group: Some(0) },
-        )
+    /// The copy of tile `t` by thread `tid` is the one copy in flight, in its group and not
+    /// waited for. (What it carries is not said: the kernel is checked for safety only.)
+    pub open spec fn fetching(&self, f: Map<(nat, int), Flight>, t: int, tid: int) -> bool {
+        &&& f.dom() =~= set![(self.half(t), tid)]
+        &&& f[(self.half(t), tid)].src == self.x.id()
+        &&& f[(self.half(t), tid)].at == t * 64 + tid
+        &&& f[(self.half(t), tid)].group == Some(0nat)
     }
 }
 
@@ -94,13 +95,13 @@ impl Kernel for Tiles {
         let mut acc: u32 = 0;
         let v0 = self.s0.cp_async(tid, &self.x, tid, th);
         th.cp_async_commit();
-        assert(th.flights() =~= self.fetching(0, tid as int));
+        assert(self.fetching(th.flights(), 0, tid as int));
         let mut t: u32 = 0;
         while th.uniform_block(t < self.tiles)
             invariant
                 t <= self.tiles,
                 th@ == (State { bphase: 2 * t as nat, bpc: 3 * t as nat, ..old(th)@ }),
-                t < self.tiles ==> th.flights() == self.fetching(t as int, tid as int), //~ ERROR?[msg:invariant not satisfied]
+                t < self.tiles ==> self.fetching(th.flights(), t as int, tid as int), //~ ERROR?[msg:invariant not satisfied]
                 t == self.tiles ==> th.flights() == Map::<(nat, int), Flight>::empty(), //~ ERROR?[msg:invariant not satisfied]
             decreases self.tiles - t,
         {

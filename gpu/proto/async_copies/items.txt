@@ -22,6 +22,7 @@ AN12     rejected an12_kind.rs
 AN13     rejected an13_wrong_values.rs
 AN14     rejected an14_other_block_stores.rs
 AN15     rejected an15_loop_wait_too_few.rs
+AN16     rejected an16_promise_before_wait.rs
 # ---- probes: the new contracts are not contradictory and do not prove too much
 AV1      rejected av1_vacuity_of_the_new_contracts.rs
 # ---- the two items of gpu/tests/model that change: probes written for a kernel they do not know, with one more hypothesis per function

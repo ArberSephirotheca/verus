@@ -799,12 +799,13 @@ impl<K: Protocol> State<K> {
     }
 }
 
-/// Asynchronous copies (RFC 0009). A copy in flight: the cell it reads, and its group: `None`
-/// while the group is open, then the number of groups that the thread has committed after
-/// it.
+/// Asynchronous copies (RFC 0009). A copy in flight: the cell it reads, the value it
+/// carries (what the source held when the copy was issued), and its group: `None` while the
+/// group is open, then the number of groups that the thread has committed after it.
 pub ghost struct Flight {
     pub src: nat,
     pub at: int,
+    pub value: u32,
     pub group: Option<nat>,
 }
 
@@ -824,6 +825,11 @@ pub open spec fn committed(f: Flight) -> Flight {
 /// among the most recent `n`?
 pub open spec fn awaited(f: Flight, n: nat) -> bool {
     f.group is Some && f.group.unwrap() >= n
+}
+
+/// Does `cp.async.wait_group n` end the flight of the copy to cell `d`?
+pub open spec fn ends(flights: Map<(nat, int), Flight>, d: (nat, int), n: nat) -> bool {
+    flights.contains_key(d) && awaited(flights[d], n)
 }
 
 /// The per-thread handle. Opaque and zero-sized; only the launch rules create one.
@@ -911,16 +917,35 @@ impl<K: Protocol> Thread<K> {
     /// thread but the most recent `n` are complete. They are no longer in flight. A copy
     /// whose group is still open is not waited for. Local to the thread.
     ///
-    /// The cells are then the thread's own: it can load from the destination (it gets what
-    /// the copy stored, see `Buf::cp_async`) and store to either cell. Another thread can
-    /// touch them only in a later block phase, as for any store.
+    /// This is where the write of a copy becomes visible to the thread that issued it, and
+    /// where the reference execution has it: each copy that the wait ends is recorded here
+    /// as the thread's store of the copy's value to its destination, in the block phase of
+    /// the wait. The cells are then the thread's own: it can load from the destination and
+    /// store to either cell. Another thread can touch them only in a later block phase, as
+    /// for any store.
     #[verifier::external_body]
     pub fn cp_async_wait(&mut self, n: u32)
         requires
             old(self)@.kernel.async_copies(),  // OBL[async-declared: the kernel does not say that it issues asynchronous copies (`async_copies`)]
         ensures
             final(self)@ == old(self)@,
-            final(self).stores() == old(self).stores(),
+            // the stores the thread had, and each copy that the wait ends as a store of its value
+            forall|d: (nat, int)| #[trigger]
+                final(self).stores().contains_key(d) <==> old(self).stores().contains_key(d) || ends(
+                    old(self).flights(),
+                    d,
+                    n as nat,
+                ),
+            forall|d: (nat, int)| #[trigger]
+                final(self).stores().contains_key(d) ==> final(self).stores()[d] == if ends(
+                    old(self).flights(),
+                    d,
+                    n as nat,
+                ) {
+                    old(self).flights()[d].value
+                } else {
+                    old(self).stores()[d]
+                },
             forall|d: (nat, int)| #[trigger]
                 final(self).flights().contains_key(d) <==> old(self).flights().contains_key(d) && !awaited(
                     old(self).flights()[d],
@@ -1693,12 +1718,13 @@ impl Buf {
     /// array. The instruction returns at once; the copy is in flight until the thread waits
     /// for it (`Thread::cp_async_commit`, then `Thread::cp_async_wait`).
     ///
-    /// In the reference execution the copy is complete when the instruction returns: it is
-    /// a load of the source and a store to the destination, and it is recorded as that
-    /// store. The returned ghost value is what was copied, with what `read` says of a load
-    /// of the source at this point. What makes the reference speak for the device, where
-    /// the copy completes at some time before the wait, is that nothing can tell the
-    /// difference while the copy is in flight:
+    /// In the reference execution the copy loads the source when the instruction returns
+    /// and stores to the destination at the wait that ends it (`Thread::cp_async_wait`),
+    /// which is where PTX makes the write visible to the thread. The returned ghost value
+    /// is what the copy carries, with what `read` says of a load of the source at this
+    /// point; nothing is recorded as stored yet. What makes the reference speak for the
+    /// device, where the copy runs at some time between the two, is that nothing can tell
+    /// the difference while the copy is in flight:
     ///  - the thread itself does not load from the destination and stores to neither cell
     ///    (`read`, `write`, and the last three clauses below for another copy);
     ///  - no other thread touches the destination or stores to the source: the footprints
@@ -1724,9 +1750,9 @@ impl Buf {
             final(th)@ == old(th)@,
             final(th).flights() == old(th).flights().insert(
                 (self.id(), i as int),
-                Flight { src: src.id(), at: j as int, group: None },
+                Flight { src: src.id(), at: j as int, value: v@, group: None },
             ),
-            final(th).stores() == old(th).stores().insert((self.id(), i as int), v@),
+            final(th).stores() == old(th).stores(),
             // what a load of the source returns here (`read`)
             old(th)@.quiescent(src.id(), j as int) ==> v@ == old(th)@.launch.run.stable(
                 src.id(),
