@@ -130,17 +130,20 @@ The claim is the one the model makes for stores: in every execution of an accept
 on the device, each load returns what it returns in the reference execution, and memory at
 the end is the same.
 
-For one warp this is proved in Lean, in the WarpDRF core development (not part of this
-repository and not yet published; theorems `async_agreement` and
-`async_immediate_agreement`). There a copy in flight is an agent of its own: it reads the
-source and writes the destination at any time, ordered after its issue and before the wait
-that covers its group, and the wait hands the write to the waiting thread. The theorem:
+This is proved in Lean, in the WarpDRF core development (not part of this repository and
+not yet published), in two theorems. There a copy in flight is an agent of its own: it
+reads the source and writes the destination at any time, ordered after its issue and before
+the wait that covers its group, and the wait hands the write to the waiting thread.
+
+`async_agreement`, with `grid_async_agreement` for a launch on warps, blocks and clusters:
 if the reference execution, with one such agent per copy, has no two conflicting accesses
 that are unordered, then every completed execution in which plain stores become visible
 late and copies run at any time makes the same observations as the reference.
 
-That the three obligations give the theorem's hypothesis is an argument on paper. Take two
-conflicting accesses of which one is a copy's.
+`async_phase_drf`: a trace has no two conflicting accesses unordered if every barrier and
+warp primitive in it has its whole group, the accesses of threads are inside footprints
+that meet `race_free` and `grid_free`, and every copy follows the three obligations. The
+proof takes two conflicting accesses of which one is a copy's.
 
 - *The copy and another thread's access.* The other access is to a cell the copy's thread
   declares for every block phase from the issue to the wait, so by `race_free` it is in an
@@ -155,8 +158,10 @@ conflicting accesses of which one is a copy's.
 - *Another block.* The source is global and in the read footprint; `grid_free` excludes a
   store to it from another block altogether.
 
-What is not mechanised: this argument, and, as for stores, the step from one warp to
-blocks of several warps and to grids.
+What is not mechanised: that a kernel this model accepts has a reference trace of that
+form. The obligations here are contracts on ghost state, checked by Verus; the hypotheses
+of the theorem are predicates on a trace, in Lean; that the first give the second is read
+off the two texts, for copies as for stores.
 
 ## What the rule does not do
 
