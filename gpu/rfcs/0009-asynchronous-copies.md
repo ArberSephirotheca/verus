@@ -1,9 +1,12 @@
 # RFC 0009: asynchronous copies (`cp.async`)
 
-Status: proposed, not decided. Nothing of it is in the model (`gpu/lib/gpu.rs`). The
+Status: proposed, second revision. Nothing of it is in the model (`gpu/lib/gpu.rs`). The
 proposal is a copy of the model with the rule added, `gpu/proto/async_copies/gpu_async.rs`
-(206 lines added, none changed or removed), and 25 kernels checked against that copy
-(`gpu/proto/async_copies/run.sh`). What the maintainer is asked to decide is at the end.
+(232 lines added, none changed or removed), and 26 kernels checked against that copy
+(`gpu/proto/async_copies/run.sh`). The first revision recorded a copy as a store at its
+issue. The maintainer chose the reading closer to the specification, in which the write
+appears at the wait, and this revision is that rule. What was decided and what is left to
+decide is at the end.
 
 ## The question
 
@@ -17,6 +20,29 @@ while the next one is still arriving.
 A load or a store of the model happens where it is written. A copy happens at some time
 between its issue and its wait. What may a kernel do in between, and what does Verus know
 about memory afterwards?
+
+## What the specification says
+
+The CUDA Programming Guide (Asynchronous Execution Features): "An asynchronous operation
+is an operation initiated by a CUDA thread, but executed asynchronously as if by another
+thread, which we will refer to as an async thread." For this instruction: "Preceding
+generic proxy (normal) loads and stores to the same address are guaranteed to be ordered
+before the asynchronous operation. However, subsequent normal loads and stores to the same
+address are not guaranteed to maintain their ordering, potentially incurring a race
+condition until the async thread completes." And (Asynchronous Data Copies): "each thread
+only waits for its own LDGSTS copies. Thus, if you use LDGSTS to prefetch some data that
+will be shared with other threads, a `__syncthreads()` is necessary after synchronizing
+with the LDGSTS completion mechanism."
+
+The PTX ISA (Asynchronous copy): "Once an asynchronous copy operation is initiated,
+modifying the source memory location or tensor descriptor or reading from the destination
+memory location before the asynchronous operation completes, exhibits undefined behavior."
+And (`cp.async.wait_group`): "Writes performed by cp.async operations are made visible to
+the executing thread only after" the wait that covers their group.
+
+So a copy has three steps. The issue puts it in flight, as the work of another thread. The
+wait makes its write visible to the thread that issued it. A block barrier after the wait
+makes it visible to the other threads of the block.
 
 ## An example
 
@@ -59,8 +85,9 @@ fn body(&self, th: &mut Thread<Self>) {
 
 The author writes three things that `s[tid] = x[tid]` would not need: the kernel says that
 it issues copies; the footprints name the copy's two cells without a warp phase; and the
-commit and the wait are there. The promise for the first phase (`next`: `s[i]` holds
-`x[i]`), the barrier and the second phase are those of the kernel with a plain store.
+commit and the wait are there. The wait is in the first phase, so the promise for that
+phase (`next`: `s[i]` holds `x[i]`), the barrier and the second phase are those of the
+kernel with a plain store.
 
 Three mistakes, and what Verus answers:
 
@@ -75,15 +102,16 @@ Three mistakes, and what Verus answers:
 
 ## The rule
 
-**In the reference execution a copy is complete when it is issued.** `cp_async` is a load
-of the source and a store to the destination at that point. It is recorded as the thread's
-store, and returns, as a ghost value, what was copied, with the facts that a load of the
-source has there. Everything the model says about stores then applies: the promise of the
+**In the reference execution a copy loads its source at the issue and stores to its
+destination at the wait.** `cp_async` returns, as a ghost value, what the copy carries,
+with the facts that a load of the source has at that point; nothing is recorded as stored.
+`cp_async_wait` records, for every copy it ends, the thread's store of that value to the
+destination. From there everything the model says about stores applies: the promise of the
 phase, the step to the next phase, what the host learns.
 
-On the device the copy completes at some time before its wait. The reference speaks for
-the device if nothing can tell the difference, and three obligations see to that. A copy
-is *in flight* from its issue until a wait of its thread that covers its group.
+On the device the copy runs at some time between the two. The reference speaks for the
+device if nothing can tell the difference, and three obligations see to that. A copy is
+*in flight* from its issue until a wait of its thread that covers its group.
 
 1. **The thread that issued it** does not load from the destination and does not store to
    the destination or the source while the copy is in flight, and does not issue a second
@@ -100,6 +128,11 @@ is *in flight* from its issue until a wait of its thread that covers its group.
 So a wait makes a copy visible to the thread that issued it, and a block barrier after the
 wait makes it visible to the other threads of the block, as it does for a store.
 
+A copy that is in flight across a barrier is a store of the block phase of its wait. The
+phase of its issue ends with the destination as the thread found it, so the kernel promises
+nothing of the destination there (`AP2`); a kernel that promises the copied value one
+barrier early is rejected at that barrier (`AN16`).
+
 Groups are counted as in PTX. A copy starts in the open group. `cp_async_commit` closes
 the group: its copies are of group 0, and every older group is one older. `cp_async_wait(n)`
 ends the flight of every copy of a group numbered `n` or more. A commit with no copy since
@@ -113,9 +146,10 @@ not (the default) cannot issue a copy, and its obligations are the ones it has t
 
 - `Protocol::async_copies`, `false` unless the kernel says otherwise.
 - Ghost state of a thread, `Thread::flights`: the copies in flight, by destination cell,
-  each with its source cell and its group. Empty at the entry of `Kernel::body`; required
-  empty at its exit.
-- `Buf::cp_async`, `Thread::cp_async_commit`, `Thread::cp_async_wait`.
+  each with its source cell, the value it carries and its group. Empty at the entry of
+  `Kernel::body`; required empty at its exit.
+- `Buf::cp_async`, `Thread::cp_async_commit`, `Thread::cp_async_wait`. The wait is the one
+  operation besides `Buf::write` that adds to the thread's stores.
 - One more precondition on `Buf::read`, `Buf::write` and `Thread::sync_threads`
   (obligations 1 and 2), each guarded by `async_copies`.
 - Every other operation on a thread says that it leaves `flights` unchanged.
@@ -130,15 +164,20 @@ The claim is the one the model makes for stores: in every execution of an accept
 on the device, each load returns what it returns in the reference execution, and memory at
 the end is the same.
 
-This is proved in Lean, in the WarpDRF core development (not part of this repository and
-not yet published), in two theorems. There a copy in flight is an agent of its own: it
+This is proved in Lean, in the WarpDRF core development (not part of this repository:
+branch `lean` of `github.com/ArberSephirotheca/warpDRF-core`, where `lean/Statements.lean`
+restates the theorems in full), in two theorems. There a copy in flight is an agent of its own: it
 reads the source and writes the destination at any time, ordered after its issue and before
 the wait that covers its group, and the wait hands the write to the waiting thread.
 
 `async_agreement`, with `grid_async_agreement` for a launch on warps, blocks and clusters:
 if the reference execution, with one such agent per copy, has no two conflicting accesses
 that are unordered, then every completed execution in which plain stores become visible
-late and copies run at any time makes the same observations as the reference.
+late and copies run at any time makes the same observations as the reference. The
+reference of the Lean development runs each copy as soon as it is issued; the reference of
+this rule, with the load at the issue and the store at the wait, is another of the
+executions the theorem speaks of (`async_immediate_agreement`), so it makes the same
+observations.
 
 `async_phase_drf`: a trace has no two conflicting accesses unordered if every barrier and
 warp primitive in it has its whole group, the accesses of threads are inside footprints
@@ -197,7 +236,8 @@ Accepted:
 
 - `AP1` the example above, with its value to the host.
 - `AP2` two groups; the second is in flight across a barrier and is waited for with
-  `wait(0)` one phase later, the first with `wait(1)`; values to the host.
+  `wait(0)` one phase later, the first with `wait(1)`; the second copy is a store of the
+  later phase; values to the host.
 - `AP3` the thread loads its own copy after the wait, no barrier.
 - `AP4` a copy issued after the thread's own store to the source carries the stored value.
 - `AP5` a loop over tiles that fetches one tile ahead into two alternating halves of a
@@ -217,20 +257,30 @@ Rejected, by obligation:
 - `grid-race-free`: `AN14` another block stores to the source.
 - `async-awaited`: `AN5` no wait. `async-declared`: `AN10` a kernel that does not say that
   it issues copies. `async-kind`: `AN12`. Wrong values claimed: `AN13`.
+- `values`: `AN16` the kernel of `AP2` with the second copy's value promised for the phase
+  of its issue.
 - `AV1`: after each new operation `false` is not provable; a commit alone, a barrier, or a
-  wait that does not cover the group leaves the copy in flight; the value of a copy is not
-  known without a fact about its source.
+  wait that does not cover the group leaves the copy in flight; before its wait a copy is
+  not among the thread's stores; the value of a copy is not known without a fact about its
+  source.
 
-## For the maintainer to decide
+## Decided, and left to decide
 
-1. The rule as stated: a copy is a store at its issue in the reference execution, under the
-   three obligations. The alternative is to model the copy as an event of the schedule
-   that lands at the wait; it would make the wait a point where memory changes, and the
-   rule for values would have to learn about a second kind of store.
-2. The flag `async_copies`. With it no existing kernel changes, and a function written for
-   an unknown kernel needs one hypothesis. Without it every kernel with a loop would carry
-   "no copy is in flight" in its invariants.
-3. The limits of the first version listed above, in particular that a warp barrier does
-   not end a copy and that zero fill waits.
-4. Whether the kernel syntax for copies is the next RFC, before the first kernel that
-   needs them is written against the model by hand.
+Decided by the maintainer on the first revision:
+
+1. Of the two ways to record a copy, the one closer to the specification: the write
+   appears at the wait. This revision implements it.
+2. The flag `async_copies` stays. With it no existing kernel changes, and a function
+   written for an unknown kernel needs one hypothesis.
+3. The limits of the first version listed above are accepted, in particular that a warp
+   barrier does not end a copy and that zero fill waits.
+4. The kernel syntax for copies is the next RFC.
+
+Left to decide:
+
+- This revision as the rule that enters the model. One choice in it was not put before: the
+  value a copy carries is fixed at the issue (the ghost value `cp_async` returns), and the
+  wait records the store of that value. The alternative fixes the value at the wait too;
+  the author would then learn it only there, as a statement about every copy the wait
+  ends. The two agree on every accepted kernel, because nobody may store to the source
+  while the copy is in flight.

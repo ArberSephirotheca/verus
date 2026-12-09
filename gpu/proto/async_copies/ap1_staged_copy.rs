@@ -10,9 +10,9 @@
 //   }
 //
 // P1 of gpu/tests/model/phase_memory with the load and the store of the first phase replaced
-// by a copy. The copy is recorded as the thread's store to `s[tid]`, so the promise for the
-// first phase, the barrier and the second phase are as in P1: the wait makes the copy the
-// thread's own, the barrier makes it everybody's.
+// by a copy. The wait records the copy as the thread's store to `s[tid]`, in the first
+// phase, so the promise for that phase, the barrier and the second phase are as in P1: the
+// wait makes the copy the thread's own, the barrier makes it everybody's.
 use crate::gpu::*;
 use vstd::prelude::*;
 

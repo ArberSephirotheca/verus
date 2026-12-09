@@ -15,7 +15,8 @@
 //
 // The copy to `s2[tid]` is in flight in block phases 0 and 1, so the footprints declare it
 // in both (`wr` of `s2[tid]`, `rd` of `y[tid]`, in every warp phase), and nobody else touches
-// `s2[tid]` before phase 2.
+// `s2[tid]` before phase 2. Its store is the thread's in phase 1, where the wait is: phase 0
+// promises nothing of `s2`, phase 1 promises the value.
 use crate::gpu::*;
 use vstd::prelude::*;
 
@@ -80,7 +81,7 @@ impl Protocol for TwoTiles {
 
     open spec fn next(&self, l: Launch, cp: nat, bp: nat, buf: nat, i: int, v: u32) -> bool {
         &&& bp == 0 && buf == self.s.id() ==> v == self.x0(l, i)
-        &&& (bp == 0 || bp == 1) && buf == self.s2.id() ==> v == self.y0(l, i)
+        &&& bp == 1 && buf == self.s2.id() ==> v == self.y0(l, i)
         &&& bp == 2 && buf == self.out.id() ==> v == self.x0(l, Self::nb(l, i)).wrapping_add(self.y0(l, Self::nb(l, i)))
     }
 
@@ -100,6 +101,7 @@ impl Kernel for TwoTiles {
         let va = self.s.cp_async(tid, &self.x, tid, th);
         th.cp_async_commit();
         let vb = self.s2.cp_async(tid, &self.y, tid, th);
+        assert(vb@ == self.y0(l, tid as int));  // what the copy carries is known at its issue
         th.cp_async_commit();
         th.cp_async_wait(1);
         // the copy of group B is the one in flight
@@ -117,12 +119,8 @@ impl Kernel for TwoTiles {
         assert(a == self.x0(l, j as int));
         th.cp_async_wait(0);
         assert(th.flights() =~= Map::<(nat, int), Flight>::empty());
-        // s2[tid] holds in phase 1 what this thread's copy stored in phase 0
-        proof {
-            assert(self.wr(l, 0, 0, 0, tid as nat, self.s2.id(), tid as int));
-            assert(sole_writer(*self, l, 0, 0, tid as nat, self.s2.id(), tid as int));
-        }
-        th.left_phase(Ghost(0), Ghost(self.s2.id()), Ghost(tid as int));
+        // the wait is where the copy to s2[tid] becomes this thread's store, in phase 1
+        assert(th.leaves(self.s2.id(), tid as int) == vb@);
         th.sync_threads();
 
         // phase 2: s2[j] is everybody's

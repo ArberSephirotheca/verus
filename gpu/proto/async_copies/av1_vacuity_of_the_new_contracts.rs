@@ -116,6 +116,27 @@ pub fn p_commit_alone<K: Protocol>(th: &mut Thread<K>, s: &Buf, x: &Buf)
     assert(!th.lands_in(s.id(), 0)); //~ ERROR[msg:assertion failed]
 }
 
+// before its wait a copy is not one of the thread's stores: the thread leaves the
+// destination as it found it
+pub fn p_not_stored_before_wait<K: Protocol>(th: &mut Thread<K>, s: &Buf, x: &Buf)
+    requires
+        old(th)@.kernel.async_copies(),
+        old(th)@.block_phases_only(),
+        s.shared(),
+        !x.shared(),
+        0 < s.len(),
+        0 < x.len(),
+        old(th).declares(old(th)@.bphase, s.id(), 0, x.id(), 0),
+        old(th).flights() == Map::<(nat, int), Flight>::empty(),
+        old(th).stores() == Map::<(nat, int), u32>::empty(),
+    opens_invariants none
+{
+    let v = s.cp_async(0, x, 0, th);
+    th.cp_async_commit();
+    assert(!th.stores().contains_key((s.id(), 0int)));  // holds
+    assert(th.leaves(s.id(), 0) == v@); //~ ERROR[msg:assertion failed]
+}
+
 // a barrier completes nothing either
 #[verifier::block(convergent)]
 pub fn p_barrier<K: Protocol>(th: &mut Thread<K>, s: &Buf, x: &Buf)
