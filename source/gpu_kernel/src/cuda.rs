@@ -133,8 +133,13 @@ impl Printer<'_> {
                 matches!(m.method.to_string().as_str(), "max" | "exp2" | "log2")
                     && self.is_float(&m.receiver)
             }
-            Expr::Call(c) => ident_of(&c.func)
-                .is_some_and(|n| n == "uint_as_float" || crate::sym::FOp::from_exec(&n).is_some()),
+            Expr::Call(c) => ident_of(&c.func).is_some_and(|n| {
+                n == "uint_as_float"
+                    || crate::sym::FOp::from_exec(&n).is_some()
+                    // a shuffle gives what a lane sent
+                    || (matches!(n.as_str(), "shfl" | "shfl_xor")
+                        && c.args.first().is_some_and(|v| self.is_float(v)))
+            }),
             Expr::If(i) => match i.then_branch.stmts.as_slice() {
                 [Stmt::Expr(e, None)] => self.is_float(e),
                 _ => false,

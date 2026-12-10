@@ -13,7 +13,9 @@
 //! Floats (gpu/rfcs/0011) are not computed with: a float value is a literal, a parameter, the
 //! bits of a cell read as a float, or an operation of the device applied to float values, by
 //! its name in the model (`Sym::F`). Two float values are the same when they are the same
-//! operations on the same values.
+//! operations on the same values. A comparison of two floats is a condition with the name it
+//! has in the model (`Sym::Flt`), and no law: it is not decided, and `flt(a, b)` says nothing
+//! about `flt(b, a)`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -270,12 +272,15 @@ pub enum Sym {
     /// phase. The value is the template's, as an integer.
     Spec(String, Vec<Sym>),
     /// A float value (gpu/rfcs/0011), of the form and with the arguments that `F` says. It
-    /// is printed as an `f32`, not as an `int`. It never occurs in a protocol: where and
-    /// whether a thread accesses memory does not depend on a float.
+    /// is printed as an `f32`, not as an `int`. A protocol has one only under a comparison
+    /// (`Flt`) or as bits (`Bits`).
     F(F, Vec<Sym>),
     /// The bits of a float value, an integer (the model's `f32_to_bits`): what a store to a
     /// float buffer stores, `float_as_uint(x)`.
     Bits(Box<Sym>),
+    /// The device's comparison `a < b` of two float values, a condition (the model's `flt`,
+    /// `setp.lt.f32`).
+    Flt(Box<Sym>, Box<Sym>),
     Add(Box<Sym>, Box<Sym>),
     Sub(Box<Sym>, Box<Sym>),
     Mul(Box<Sym>, Box<Sym>),
@@ -329,12 +334,18 @@ pub fn bits(f: Sym) -> Sym {
     simp(Sym::Bits(Box::new(f)))
 }
 
+/// The device's `a < b` on two floats.
+pub fn flt(a: Sym, b: Sym) -> Sym {
+    simp(Sym::Flt(Box::new(a), Box::new(b)))
+}
+
 impl Sym {
     pub fn is_bool(&self) -> bool {
         match self {
             Sym::Bool(_)
             | Sym::Flag(_)
             | Sym::Cmp(..)
+            | Sym::Flt(..)
             | Sym::And(..)
             | Sym::Or(..)
             | Sym::Not(..) => true,
@@ -370,6 +381,7 @@ impl Sym {
             | Sym::Mod(a, b)
             | Sym::Wrap(_, _, a, b)
             | Sym::Cmp(_, a, b)
+            | Sym::Flt(a, b)
             | Sym::And(a, b)
             | Sym::Or(a, b) => {
                 a.walk(f);
@@ -441,6 +453,7 @@ impl Sym {
             Sym::Mod(a, b) => Sym::Mod(r(a), r(b)),
             Sym::Wrap(op, ty, a, b) => Sym::Wrap(*op, *ty, r(a), r(b)),
             Sym::Cmp(op, a, b) => Sym::Cmp(*op, r(a), r(b)),
+            Sym::Flt(a, b) => Sym::Flt(r(a), r(b)),
             Sym::And(a, b) => Sym::And(r(a), r(b)),
             Sym::Or(a, b) => Sym::Or(r(a), r(b)),
             Sym::Not(a) => Sym::Not(r(a)),
@@ -475,6 +488,7 @@ impl Sym {
             Sym::Mod(a, b) => Sym::Mod(r(a), r(b)),
             Sym::Wrap(op, ty, a, b) => Sym::Wrap(*op, *ty, r(a), r(b)),
             Sym::Cmp(op, a, b) => Sym::Cmp(*op, r(a), r(b)),
+            Sym::Flt(a, b) => Sym::Flt(r(a), r(b)),
             Sym::And(a, b) => Sym::And(r(a), r(b)),
             Sym::Or(a, b) => Sym::Or(r(a), r(b)),
             Sym::Not(a) => Sym::Not(r(a)),
@@ -675,6 +689,9 @@ pub fn simp(s: Sym) -> Sym {
             Sym::F(F::OfBits, mut args) if args.len() == 1 => args.remove(0),
             a => Sym::Bits(Box::new(a)),
         },
+        // (a comparison of floats is not decided, not even of two literals: the model does
+        // not say what it is)
+        Sym::Flt(a, b) => Sym::Flt(Box::new(simp(*a)), Box::new(simp(*b))),
         Sym::At(buf, a, bp) => Sym::At(buf, Box::new(simp(*a)), Box::new(simp(*bp))),
         Sym::BlockLoad(buf, a, bp) => Sym::BlockLoad(buf, Box::new(simp(*a)), Box::new(simp(*bp))),
         Sym::WarpLoad(buf, a, bp, wp) => {
@@ -1136,6 +1153,13 @@ fn put(s: &Sym, n: &Names, out: &mut String) {
             out.push_str(" })");
         }
         Sym::Cmp(op, a, b) => bin(op.text(), a, b, out),
+        Sym::Flt(a, b) => {
+            out.push_str("flt(");
+            put(a, n, out);
+            out.push_str(", ");
+            put(b, n, out);
+            out.push(')');
+        }
         Sym::And(a, b) => bin("&&", a, b, out),
         Sym::Or(a, b) => bin("||", a, b, out),
         Sym::Not(a) => {
@@ -1148,6 +1172,9 @@ fn put(s: &Sym, n: &Names, out: &mut String) {
 
 /// The value in the node shapes of faial-subgroup's protocol export, over mathematical
 /// integers (no `signed` field, no `convert` node). `var_name` names a loop variable.
+/// Floats have nodes of their own, which that export does not have: a float value is
+/// `{"kind": "float", "form": ..}`, its bits are `float-bits` and a comparison of two is
+/// `float-rel`.
 pub fn json(s: &Sym, var_name: &dyn Fn(usize) -> String) -> String {
     let mut out = String::new();
     put_json(s, var_name, &mut out);
@@ -1219,9 +1246,39 @@ fn put_json(s: &Sym, vn: &dyn Fn(usize) -> String, out: &mut String) {
             out.push('}');
         }
         // (a value of `crate::values`; no protocol contains one)
-        Sym::At(..) | Sym::Mem(..) | Sym::Spec(..) | Sym::F(..) | Sym::Bits(..) => {
+        Sym::At(..) | Sym::Mem(..) | Sym::Spec(..) | Sym::F(F::Kept, _) => {
             out.push_str("{\"kind\": \"values-only\"}")
         }
+        Sym::F(kind, args) => {
+            out.push_str("{\"kind\": \"float\", ");
+            match kind {
+                F::Lit(text) => {
+                    let _ = write!(out, "\"form\": \"literal\", \"text\": \"{}\"", text);
+                }
+                F::Param(p) => {
+                    let _ = write!(out, "\"form\": \"parameter\", \"name\": \"{}\"", p);
+                }
+                F::OfBits => out.push_str("\"form\": \"of-bits\""),
+                F::Op(op) => {
+                    let _ = write!(out, "\"form\": \"op\", \"op\": \"{}\"", op.spec());
+                }
+                F::Kept => {}
+            }
+            out.push_str(", \"args\": [");
+            for (k, a) in args.iter().enumerate() {
+                if k > 0 {
+                    out.push_str(", ");
+                }
+                put_json(a, vn, out);
+            }
+            out.push_str("]}");
+        }
+        Sym::Bits(f) => {
+            out.push_str("{\"kind\": \"float-bits\", \"arg\": ");
+            put_json(f, vn, out);
+            out.push('}');
+        }
+        Sym::Flt(a, b) => bin("float-rel", Some("lt"), a, b, out),
         Sym::Add(a, b) => bin("binary", Some("add"), a, b, out),
         Sym::Sub(a, b) => bin("binary", Some("sub"), a, b, out),
         Sym::Mul(a, b) => bin("binary", Some("mul"), a, b, out),

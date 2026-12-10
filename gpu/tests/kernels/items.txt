@@ -119,7 +119,7 @@ KV22     rejected values/tiles_wrong_invariant.rs
 KV23     verifies values/fold.rs
 KV24     verifies values/relay.rs
 KV25     rejected values/old_of_shared.rs
-# ---- floats: buffers of `f32` cells and the operations on floats (RFC 0011). A host learns which operations of the device were applied to which values, in which order
+# ---- floats: buffers of `f32` cells and the operations on floats (RFC 0011). A host learns which operations of the device were applied to which values, in which order; a comparison of floats is a condition by its name in the model (`flt`), also of a branch with a barrier; a shuffle of a float carries its bits; a condition on a local that an invariant names chooses a value and is no condition of the protocol
 KFP1     verifies floats/saxpy.rs
 KFP2     rejected floats/saxpy_other_order.rs
 KFP3     verifies floats/tile_max.rs
@@ -132,6 +132,15 @@ KFP9     verifies floats/compare.rs
 KFP10    verifies floats/copy_scaled.rs
 KFP11    verifies floats/relay.rs
 KFP12    verifies floats/grid_scale.rs
+KFP13    verifies floats/clamp.rs
+KFP14    rejected floats/clamp_other_way.rs
+KFP15    verifies floats/gated_barrier.rs
+KFP16    rejected floats/barrier_under_loaded_float.rs
+KFP17    verifies floats/lanes.rs
+KFP18    verifies floats/warp_gate.rs
+KFP19    verifies floats/bits_condition.rs
+KFP20    verifies floats/masked_max.rs
+KFP21    rejected floats/masked_max_no_fallback.rs
 # ---- copies: asynchronous copies (`cp_async`, `cp_async_commit`, `cp_async_wait`). No twin: the reference has no rule for cp.async
 KC1      verifies copies/rotate.rs
 KC2      verifies copies/tiles.rs
@@ -149,5 +158,5 @@ KU1      rejected unsupported/while_barrier.rs
 KU2      rejected unsupported/early_return.rs
 KU3      rejected unsupported/nested_barrier_loops.rs
 KU4      rejected unsupported/float_le.rs
-KU5      rejected unsupported/float_shuffle.rs
+KU5      rejected unsupported/float_reduce.rs
 KU6      rejected unsupported/buffer_of_other_cells.rs

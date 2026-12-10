@@ -243,6 +243,37 @@ EXPERIMENTS = [
         ],
         "values",
     ),
+    (
+        "float-comparison-exchanged",
+        "floats/clamp.rs",
+        "a kernel that asks the device `v < lo` is said to ask `lo < v`, which the model does not relate to "
+        "it: in the value of the store, the lemma for its cell, the postcondition of the launch and the "
+        "host's claim; the proof in the body that the thread leaves the promised value is left out",
+        [
+            ("flt(f32_of_bits(l.run.grid().stable(self.x.id(), (tid as int))), self.lo)",
+             "flt(self.lo, f32_of_bits(l.run.grid().stable(self.x.id(), (tid as int))))", 2),
+            ("flt(f32_of_bits(mem0__.mem(self.x.id(), (t__ as int))), self.lo)",
+             "flt(self.lo, f32_of_bits(mem0__.mem(self.x.id(), (t__ as int))))", 4),
+            ("flt(f32_of_bits((*old(dev)).mem(x.id(), (t__ as int))), lo)",
+             "flt(lo, f32_of_bits((*old(dev)).mem(x.id(), (t__ as int))))", 2),
+            ("flt(f32_of_bits(mem0__.mem(x.id(), (t__ as int))), lo)",
+             "flt(lo, f32_of_bits(mem0__.mem(x.id(), (t__ as int))))", 2),
+            ("flt(1.5f32, 2.0f32)", "flt(2.0f32, 1.5f32)", 1),
+            ("implies self.next(l__, 0, 0, buf__, i__, th__.leaves(buf__, i__),) by {", "implies true by {", 1),
+        ],
+        "values",
+    ),
+    (
+        "float-guard-exchanged",
+        "floats/gated_barrier.rs",
+        "the barrier under `gain > 1.0` is declared under `1.0 > gain`: the block's schedule, the phase of "
+        "every access after the branch and the number of barriers all name the comparison with its "
+        "operands exchanged, while the body asks the device the true one",
+        [
+            ("flt(1.0f32, self.gain)", "flt(self.gain, 1.0f32)", 10),
+        ],
+        "barrier-uniformity",
+    ),
 ]
 
 

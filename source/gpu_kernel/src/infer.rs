@@ -47,9 +47,10 @@
 //! the model names (`fadd(a, b)`). A float value is that name applied to the values of its
 //! operands (`Sym::F`). Whether an expression is a float is read off its text before it is
 //! lowered (`Walker::is_float`), because the walk keeps no type for a value it does not
-//! know. A float never reaches the protocol: a comparison of floats is a condition the
-//! inference does not know, and the bits of an operation's result (`float_as_uint`) are a
-//! value only in the walk for values, and there only while no access depends on them.
+//! know. A comparison of floats is the model's `f_lt`, and a condition with the name the
+//! model gives it (`Sym::Flt`): of a branch, of a store, of a barrier (it is then the same
+//! in every thread only if its operands are). The bits of a float (`float_as_uint`) are an
+//! integer value like another. A shuffle of a float carries its bits.
 //!
 //! Correspondence with faial-subgroup:
 //!   protocol extraction        -> `Walker::site`, the environment and the path
@@ -60,8 +61,8 @@
 
 use crate::kernel::{Error, Kernel, Missing, ParamKind};
 use crate::sym::{
-    self, CmpOp, F, FOp, Names, Sym, Ty, WrapOp, add, bits, cmp, int, ite, mul, not, of_bits, simp,
-    sub,
+    self, CmpOp, F, FOp, Names, Sym, Ty, WrapOp, add, bits, cmp, flt, int, ite, mul, not, of_bits,
+    simp, sub,
 };
 use crate::values::{self, NotFollowed, Plan};
 use proc_macro2::Span;
@@ -1102,10 +1103,6 @@ struct Walker<'k> {
     /// attempt of the walk for values, after a first in which such a value reached the
     /// place or the condition of an access: the protocol does not know it there.)
     capture: bool,
-    /// Are the bits of a float that an operation computed (`float_as_uint(a + b)`) a value?
-    /// Only in the walk for values, and there not in a second attempt after a first in which
-    /// such a value reached the place or the condition of an access.
-    float_bits: bool,
     /// From `counted` to the caller that writes the loop: the invariants taken (which of
     /// the loop's, the local, what it holds at the head of an iteration).
     kept_out: Vec<(usize, String, Val)>,
@@ -1169,6 +1166,13 @@ fn scopes_of(first: &Walker) -> Vec<(String, Option<Scope>)> {
             (l.buf.clone(), scope)
         })
         .collect()
+}
+
+/// Can a protocol name the value? Not what a loop invariant says a local holds (`Sym::Spec`):
+/// that is a value for what a store stores, and where an access is, or whether it happens,
+/// is then something the inference does not know.
+fn named(s: &Sym) -> bool {
+    !s.mentions(&|x| matches!(x, Sym::Spec(..)))
 }
 
 fn uniform(s: &Sym, level: Level) -> bool {
@@ -2445,7 +2449,7 @@ impl<'k> Walker<'k> {
                     self.expr(&mut ix.index);
                     return None;
                 };
-                let index = self.expr(&mut ix.index);
+                let index = self.expr(&mut ix.index).filter(|v| named(&v.sym));
                 // Nobody writes a cell of a buffer parameter that the kernel never stores to,
                 // so the value loaded from a known cell has a name. From any other buffer it
                 // has one where a barrier or a collective depends on it.
@@ -2804,7 +2808,11 @@ impl<'k> Walker<'k> {
             }
             Expr::Call(c) => match call_name(&c.func) {
                 Some(name) if self.lookup(&name).is_none() => {
-                    name == "uint_as_float" || FOp::from_exec(&name).is_some()
+                    name == "uint_as_float"
+                        || FOp::from_exec(&name).is_some()
+                        // a shuffle gives what a lane sent
+                        || (matches!(name.as_str(), "shfl" | "shfl_xor")
+                            && c.args.first().is_some_and(|v| self.float_in(v, inner)))
                 }
                 _ => false,
             },
@@ -2877,6 +2885,13 @@ impl<'k> Walker<'k> {
         }
         let text = format!("{}{}f32", if negative { "-" } else { "" }, digits);
         Some(Val { sym: Sym::F(F::Lit(text), Vec::new()), ty: Ty::F32 })
+    }
+
+    /// The device's `a < b` on two floats, a condition, if both are known.
+    fn float_lt(a: Option<Val>, b: Option<Val>) -> Option<Val> {
+        let a = a.filter(|v| v.ty == Ty::F32)?;
+        let b = b.filter(|v| v.ty == Ty::F32)?;
+        Some(Val { sym: flt(a.sym, b.sym), ty: Ty::Bool })
     }
 
     /// The float value of an operation of the model on these operands, if all are known.
@@ -3020,18 +3035,18 @@ impl<'k> Walker<'k> {
                         *e = parse_quote_spanned! {span=> #f(#left, #right) };
                         Some(Self::float_op(op, operands))
                     }
-                    // A comparison of floats is a condition that the inference does not know.
+                    // A comparison of floats is the device's, by its name in the model.
                     Form::Lt => {
-                        self.expr(&mut b.left);
-                        self.expr(&mut b.right);
+                        let l = self.expr(&mut b.left);
+                        let r = self.expr(&mut b.right);
                         let (left, right) = (&b.left, &b.right);
                         *e = parse_quote_spanned! {span=> f_lt(#left, #right) };
-                        Some(None)
+                        Some(Self::float_lt(l, r))
                     }
                     // `a > b` is `b < a`, with `a` evaluated first as written
                     Form::Gt => {
-                        self.expr(&mut b.left);
-                        self.expr(&mut b.right);
+                        let l = self.expr(&mut b.left);
+                        let r = self.expr(&mut b.right);
                         let n = self.fresh;
                         self.fresh += 1;
                         let (x, y) = (
@@ -3044,7 +3059,7 @@ impl<'k> Walker<'k> {
                             let #y = #right;
                             f_lt(#y, #x)
                         })};
-                        Some(None)
+                        Some(Self::float_lt(r, l))
                     }
                     Form::Assign(op) => {
                         let name = local_name(&b.left)?;
@@ -3078,16 +3093,15 @@ impl<'k> Walker<'k> {
                     );
                 }
                 // the right operand runs only when the left one allows it
-                match &l {
-                    Some(v) => {
-                        self.path.push(if is_and { v.sym.clone() } else { not(v.sym.clone()) })
-                    }
+                let guard = l.as_ref().map(|v| &v.sym).filter(|c| named(c));
+                match guard {
+                    Some(c) => self.path.push(if is_and { c.clone() } else { not(c.clone()) }),
                     None => self.maybe.push(Maybe::Condition),
                 }
                 self.cond_depth += 1;
                 let r = self.expr(&mut b.right).filter(|v| v.ty == Ty::Bool);
                 self.cond_depth -= 1;
-                match &l {
+                match guard {
                     Some(_) => {
                         self.path.pop();
                     }
@@ -3256,11 +3270,22 @@ impl<'k> Walker<'k> {
                 if !arity(n, c, &mut self.errors) {
                     return None;
                 }
-                if c.args.iter().any(|a| self.is_float(a)) {
+                // A shuffle moves 32 bits: of a float, its bits. A sum is of integers.
+                let shuffle = matches!(ev, Ev::Shfl | Ev::ShflXor);
+                let float = shuffle && self.is_float(&c.args[0]);
+                if ev == Ev::Reduce && self.is_float(&c.args[0]) {
                     self.unsupported(
                         span,
                         Missing::FloatOperation,
-                        "a float across lanes (`shfl`, `shfl_xor` and `reduce_sum` of an `f32`)",
+                        "the sum of floats across lanes (`reduce_sum` of an `f32`: the model's sum is of integers and wraps)",
+                    );
+                    return None;
+                }
+                if shuffle && self.is_float(&c.args[1]) {
+                    self.unsupported(
+                        span,
+                        Missing::FloatOperation,
+                        "a float as the lane or the mask of a shuffle",
                     );
                     return None;
                 }
@@ -3270,8 +3295,15 @@ impl<'k> Walker<'k> {
                 let phase = self.c.bp.clone();
                 self.event(ev, span);
                 let method = Ident::new(q, span);
-                let args = c.args.iter();
-                let call: Expr = parse_quote_spanned! {span=> #th.#method(#(#args),*)};
+                let call: Expr = if float {
+                    let (sent, rest) = (&c.args[0], c.args.iter().skip(1));
+                    parse_quote_spanned! {span=>
+                        uint_as_float(#th.#method(float_as_uint(#sent) #(, #rest)*))
+                    }
+                } else {
+                    let args = c.args.iter();
+                    parse_quote_spanned! {span=> #th.#method(#(#args),*)}
+                };
                 // before a block barrier: the promise of the phase, and where the copies in
                 // flight are declared
                 let mut before = proc_macro2::TokenStream::new();
@@ -3320,11 +3352,16 @@ impl<'k> Walker<'k> {
                     return None;
                 }
                 let x = self.expr(&mut c.args[0]).filter(|x| x.ty == Ty::F32)?;
-                let u = bits(x.sym);
-                if !self.float_bits && u.mentions(&|y| matches!(y, Sym::F(..))) {
+                Some(Val { sym: bits(x.sym), ty: Ty::U32 })
+            }
+            // The comparison of the model, written by its name.
+            Some("f_lt") => {
+                if !arity(2, c, &mut self.errors) {
                     return None;
                 }
-                Some(Val { sym: u, ty: Ty::U32 })
+                let a = self.expr(&mut c.args[0]);
+                let b = self.expr(&mut c.args[1]);
+                Self::float_lt(a, b)
             }
             // An operation of the model, written by its name.
             Some(q) if FOp::from_exec(q).is_some() => {
@@ -3406,17 +3443,20 @@ impl<'k> Walker<'k> {
         let base_env = self.env.clone();
 
         if !levels.any() {
-            match &cond {
+            // what the accesses of the two branches are declared under; the condition may
+            // also be a value only, and then it chooses between the values of the branches
+            let guard = cond.as_ref().filter(|c| named(c));
+            match guard {
                 Some(c) => self.path.push(c.clone()),
                 None => self.maybe.push(Maybe::Condition),
             }
             self.cond_depth += 1;
             let v_then = self.block(&mut i.then_branch);
-            if cond.is_some() {
+            if guard.is_some() {
                 self.path.pop();
             }
             let env_then = std::mem::replace(&mut self.env, base_env);
-            if let Some(c) = &cond {
+            if let Some(c) = guard {
                 self.path.push(not(c.clone()));
             }
             let v_else = match &mut i.else_branch {
@@ -3424,7 +3464,7 @@ impl<'k> Walker<'k> {
                 None => None,
             };
             self.cond_depth -= 1;
-            match &cond {
+            match guard {
                 Some(_) => {
                     self.path.pop();
                 }
@@ -3447,7 +3487,7 @@ impl<'k> Walker<'k> {
         // The branch encloses a barrier or a collective: its guard must be uniform.
         let level = levels.coarsest();
         let group = if level == Level::Block { "block" } else { "warp" };
-        let Some(c) = cond else {
+        let Some(c) = cond.filter(named) else {
             self.err(
                 cond_span,
                 format!(
@@ -4751,6 +4791,7 @@ impl<'k> Walker<'k> {
         // A condition the inference knows is over values the loop does not change, so it
         // holds throughout the body.
         let cond = self.expr(&mut w.cond).filter(|v| v.ty == Ty::Bool).map(|v| v.sym);
+        let cond = cond.filter(named);
         if let Some(c) = &cond {
             self.path.push(c.clone());
         }
@@ -4930,7 +4971,6 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         flat_loops: 0,
         loop_flights: None,
         capture: true,
-        float_bits: false,
         kept_out: Vec::new(),
         kept_depth: 0,
     };
@@ -4952,11 +4992,10 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     // The walk for values, on a copy: what does every store store, with every load named?
     let mut capture = true;
     let plan = {
-        let values = |capture: bool, float_bits: bool| {
+        let values = |capture: bool| {
             let mut v = walker(Some(scopes.clone()), None);
             v.value_mode = true;
             v.capture = capture;
-            v.float_bits = float_bits;
             v.block(&mut body.clone());
             v.finish_copies();
             v
@@ -4975,18 +5014,13 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
                 .iter()
                 .any(|b| b.lo.as_ref().is_some_and(what) || b.hi.as_ref().is_some_and(what))
         };
-        let mut v = values(true, true);
+        let mut v = values(true);
         // A value that an invariant gives a local is one the protocol does not know. Where
         // an access is, or whether it happens, depends on it: the walk again, without.
         let kept = |s: &Sym| s.mentions(&|x| matches!(x, Sym::Spec(..)));
         if reaches(&v, &kept) {
             capture = false;
-            v = values(false, true);
-        }
-        // The same for the bits of a float that an operation computed.
-        let float = |s: &Sym| s.mentions(&|x| matches!(x, Sym::F(..)));
-        if reaches(&v, &float) {
-            v = values(capture, false);
+            v = values(false);
         }
         let log: Vec<(usize, Option<(Sym, Ty)>)> = std::mem::take(&mut v.value_log)
             .into_iter()
