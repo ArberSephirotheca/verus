@@ -324,7 +324,8 @@ translation of `at`, `entry` and `old`.
   is now derived; where it loads from a buffer of the rounds, the reason printed by
   `gpu-kernel followed` is `load-origin` (it was `barrier-count`).
 
-Where it differs from the example above, and what is the maintainer's to confirm:
+Where it differs from the example above. The maintainer confirmed these points, and those
+of kind C above (2026-12-10):
 
 - The stride of the reduction is written `let mut stride: u32 = 4; while stride > 0 { ..;
   stride = stride / 2; }`. A shift by a loop variable (`4 >> r`) is not a value the

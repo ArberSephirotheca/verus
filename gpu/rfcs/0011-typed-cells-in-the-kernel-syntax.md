@@ -188,5 +188,5 @@ with floats: a comparison of floats is a condition that may hold, for both sides
 The reference takes a `float` parameter, and a `float` that a thread loaded, as a value that
 two threads may have differently. It therefore reports a barrier or a collective under a
 comparison of such floats as not uniform, where the port shows that every thread decides
-alike (`gpu/tests/kernels/DISAGREEMENTS.md`, rows `KFP15` and `KFP18`, both proposed as
+alike (`gpu/tests/kernels/DISAGREEMENTS.md`, rows `KFP15` and `KFP18`, both confirmed as
 limitations of the reference).
