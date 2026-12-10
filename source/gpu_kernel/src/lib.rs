@@ -1145,6 +1145,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_kernel_value_of_launch_has_a_name_of_the_expansion() {
+        // `launch` builds the kernel from its arguments and names it; a parameter `k` (the
+        // keys of an attention kernel) is not shadowed by that name
+        let (text, errors) = expansion(
+            "kernel fn add(q: &Buf, k: &Buf, out: &Buf) {
+                out[thread_idx()] = q[thread_idx()].wrapping_add(k[thread_idx()]);
+            }",
+        );
+        assert!(errors.is_empty(), "{:?}", errors);
+        assert!(text.contains("let k__ = add {"), "{}", text);
+        assert!(text.contains("launch_grid_v (dev , & k__ , grid_dim , block_dim)"), "{}", text);
+        // the buffer keeps its name, in the contract of `launch` and in the body
+        assert!(text.contains("old (dev) . allocated () . contains (k . id ())"), "{}", text);
+        assert!(text.contains("let k = self . k ;"), "{}", text);
+    }
+
     const TILES: &str = "kernel fn tiles(n: u32, x: &Buf, out: &Buf)
         requires block_dim() == 64
     {
@@ -1198,7 +1215,7 @@ mod tests {
             // in the lemma of the launch: the closure over the launch's memory is the one
             // over the device
             "assert ((| i : int | (l__ . run . grid () . stable (self . x . id () , (i) as int))) =~= (| i : int | (mem0__ . mem (self . x . id () , (i) as int)))) ;",
-            "assert (block_ran (k , l__ , mem0__ , * dev)) ; k . out_holds (l__ , mem0__ , * dev , t__) ;",
+            "assert (block_ran (k__ , l__ , mem0__ , * dev)) ; k__ . out_holds (l__ , mem0__ , * dev , t__) ;",
         ] {
             assert!(text.contains(part), "missing `{}` in\n{}", part, text);
         }
@@ -1374,7 +1391,7 @@ mod tests {
             "assert (self . s_at (l__ , (1) as int , (0) as int) == mem0__ . mem (x . id () , (0) as int))",
             // the launch: for every block, by plain names
             "forall | b__ : nat | # ! [trigger Self :: block (b__)] ! (Self :: block (b__) && b__ < grid_dim) || (b__ < (grid_dim as nat) && (block_dim as nat) <= 64 && final (dev) . mem (out . id () , (0) as int) == old (dev) . mem (x . id () , (0) as int)",
-            "k . ensures__ (l__ , mem0__ , * dev)",
+            "k__ . ensures__ (l__ , mem0__ , * dev)",
         ] {
             assert!(out.contains(part), "{}\n\n{}", part, out);
         }
