@@ -62,7 +62,7 @@ pub enum Step {
     /// Thread `thread` stored to cell `index` of `buf` in block phase `bp`, at write site
     /// `site` (in the iteration `vars` of the loops around it), and is the only thread of
     /// the block that may have: the cell holds the value of that store when the phase ends.
-    Stored { site: usize, buf: String, bp: i128, thread: Sym, index: Sym, vars: Vec<Sym> },
+    Stored { site: usize, buf: String, bp: Sym, thread: Sym, index: Sym, vars: Vec<Sym> },
     /// No thread of the block stores to `buf` in block phase `bp`: the cell is unchanged.
     Kept { buf: String, bp: i128, index: Sym },
 }
@@ -78,6 +78,11 @@ pub struct Output {
     /// The value, over the device before the launch (`Sym::Mem`).
     pub value: Sym,
     pub steps: Vec<Step>,
+    /// The expressions of loop invariants in the value (`Sym::Spec`), each as the kernel
+    /// has it, for the thread that holds it, and as the host has it. They differ in how
+    /// they name a cell before the launch; where that is inside a closure, the lemma says
+    /// that the two closures are the same function.
+    pub same: Vec<(Sym, Sym)>,
 }
 
 /// In a `Transition`: the block phase that the block enters (`Sym::Var(PHASE)`) and the
@@ -217,7 +222,12 @@ fn loaded(s: &Sym) -> bool {
     s.mentions(&|x| {
         matches!(
             x,
-            Sym::Load(..) | Sym::BlockLoad(..) | Sym::WarpLoad(..) | Sym::At(..) | Sym::Mem(..)
+            Sym::Load(..)
+                | Sym::BlockLoad(..)
+                | Sym::WarpLoad(..)
+                | Sym::At(..)
+                | Sym::Mem(..)
+                | Sym::Spec(..)
         )
     })
 }
@@ -236,6 +246,7 @@ struct Resolver<'a> {
     is_param: &'a dyn Fn(&str) -> bool,
     steps: Vec<Step>,
     conds: Vec<Sym>,
+    same: Vec<(Sym, Sym)>,
 }
 
 impl Resolver<'_> {
@@ -342,7 +353,7 @@ impl Resolver<'_> {
                         self.step(Step::Stored {
                             site: s.site,
                             buf: buf.clone(),
-                            bp: at,
+                            bp: int(at),
                             thread: w.clone(),
                             index: i.clone(),
                             vars: Vec::new(),
@@ -353,6 +364,27 @@ impl Resolver<'_> {
                         return self.value(&s.value, &w);
                     }
                 }
+            }
+            Sym::Spec(template, args) => {
+                // What the invariant of a loop says a local holds. A cell before the launch
+                // is the device's; a cell at the entry of a block phase is not followed
+                // back from here.
+                if sym::template_has(template, sym::AT) {
+                    return Err(NotFollowed::new(
+                        Kind::LoadOrigin,
+                        "a local that a loop invariant names by `entry(..)[..]` (what a cell holds when the block enters a block phase is for an `ensures` to say)",
+                    ));
+                }
+                let mut on_host = Vec::new();
+                for a in args {
+                    on_host.push(self.host(a)?);
+                }
+                let out =
+                    Sym::Spec(sym::template_rename(template, sym::STABLE, sym::BEFORE), on_host);
+                if !self.same.iter().any(|(k, _)| k == v) {
+                    self.same.push((v.clone(), out.clone()));
+                }
+                out
             }
             Sym::Add(a, b) => Sym::Add(r(a, self)?, r(b, self)?),
             Sym::Sub(a, b) => Sym::Sub(r(a, self)?, r(b, self)?),
@@ -690,7 +722,14 @@ pub fn plan(
                 format!("two stores to `{}`", s.buf),
             ));
         }
-        let (Some(bp), Some(last)) = (s.bp.as_int(), last.as_int()) else {
+        // The phases of the store and of the end are constants, or the store is in the
+        // last phase and in no loop: then no phase follows in which the cell could change.
+        let konst = match (s.bp.as_int(), last.as_int()) {
+            (Some(bp), Some(last)) => Some((bp, last)),
+            _ => None,
+        };
+        let at_end = s.binders.is_empty() && s.from == s.bp && s.bp == last;
+        if konst.is_none() && !at_end {
             return Err(NotFollowed::new(
                 Kind::BarrierCount,
                 format!(
@@ -698,9 +737,14 @@ pub fn plan(
                     s.buf
                 ),
             ));
+        }
+        let mut r = Resolver {
+            stores: &stores,
+            is_param: &is_param,
+            steps: Vec::new(),
+            conds: Vec::new(),
+            same: Vec::new(),
         };
-        let mut r =
-            Resolver { stores: &stores, is_param: &is_param, steps: Vec::new(), conds: Vec::new() };
         // the iteration is one of the loop's, and the store's conditions hold
         for b in &s.binders {
             let binder = &proto.binders[*b];
@@ -715,16 +759,18 @@ pub fn plan(
         r.step(Step::Stored {
             site: s.site,
             buf: s.buf.clone(),
-            bp,
+            bp: s.bp.clone(),
             thread: Sym::Tid,
             index: s.index.clone(),
             vars: s.binders.iter().map(|b| Sym::Var(*b)).collect(),
         });
-        for q in (bp + 1)..=last {
-            r.step(Step::Kept { buf: s.buf.clone(), bp: q, index: s.index.clone() });
+        if let Some((bp, last)) = konst {
+            for q in (bp + 1)..=last {
+                r.step(Step::Kept { buf: s.buf.clone(), bp: q, index: s.index.clone() });
+            }
         }
         let value = r.value(&s.value, &Sym::Tid)?;
-        Ok(Output { store: k, stored: r.conds, value, steps: r.steps })
+        Ok(Output { store: k, stored: r.conds, value, steps: r.steps, same: r.same })
     };
     let mut outputs = Vec::new();
     let mut underived = Vec::new();
@@ -1136,8 +1182,13 @@ mod tests {
         let w = plan(kernel, proto, last, proto, &log, true, Some(refused.clone())).unwrap_err();
         assert_eq!(w, refused);
         // a load in a block phase that is not a constant, when a value is followed back
-        let mut r =
-            Resolver { stores: &[], is_param: &|_| true, steps: Vec::new(), conds: Vec::new() };
+        let mut r = Resolver {
+            stores: &[],
+            is_param: &|_| true,
+            steps: Vec::new(),
+            conds: Vec::new(),
+            same: Vec::new(),
+        };
         let w = r.host(&Sym::At("y".into(), Box::new(int(0)), Box::new(Sym::Bdim))).unwrap_err();
         assert_eq!(
             (w.code(), w.to_string()),

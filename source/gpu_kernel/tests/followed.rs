@@ -38,9 +38,9 @@ mod m {
 
 kernel fn rounds(n: u32, y: &Buf) {
     for r in 0..n {
+        y[thread_idx()] = 1;
         sync_threads();
     }
-    y[thread_idx()] = 1;
 }
 
 } // verus!

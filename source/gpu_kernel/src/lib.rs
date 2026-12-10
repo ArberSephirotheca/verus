@@ -1074,7 +1074,7 @@ mod tests {
             .iter()
             .map(|(k, why)| (plan.stores[*k].buf.as_str(), why.code()))
             .collect();
-        assert_eq!(underived, [("out", "barrier-count")]);
+        assert_eq!(underived, [("out", "load-origin")]);
         // who stores to cell `i__` of `s` in the phase before `p__`: thread `i__`, in the
         // first phase or in round `p__ - 2`
         let names = |v: usize| match v {
@@ -1115,7 +1115,7 @@ mod tests {
                 Err(e) => panic!("{}", e[0].msg),
             }
         };
-        let why = "; underived out barrier-count: a store to `out` in or after a loop with barriers (the number of block barriers is not a constant)";
+        let why = "; underived out load-origin: a load from `s`, which the kernel stores to, in or after a loop with barriers (what a cell holds across the rounds is for an `ensures` to say)";
         assert_eq!(line(&ROUNDS.replace("ENSURES", "")), format!("rounds followed{}", why));
         assert_eq!(
             line(&ROUNDS.replace("ENSURES", "ensures out[0] == old(x)[0]")),
@@ -1125,7 +1125,7 @@ mod tests {
         let (out, errors) = expansion(&ROUNDS.replace("ENSURES", ""));
         assert!(errors.is_empty(), "{:?}", errors);
         assert!(
-            out.contains("what its rounds leave in `out` is not derived (the kernel has a store to `out` in or after a loop with barriers (the number of block barriers is not a constant))"),
+            out.contains("what its rounds leave in `out` is not derived (the kernel has a load from `s`, which the kernel stores to, in or after a loop with barriers (what a cell holds across the rounds is for an `ensures` to say))"),
             "{}",
             out
         );
@@ -1140,6 +1140,137 @@ mod tests {
             "{}",
             out
         );
+    }
+
+    const TILES: &str = "kernel fn tiles(n: u32, x: &Buf, out: &Buf)
+        requires block_dim() == 64
+    {
+        let s = shared_buf(64);
+        let mut acc: u32 = 0;
+        for t in 0..n
+            invariant INVARIANT
+        {
+            s[thread_idx()] = x[t * 64 + thread_idx()];
+            sync_threads();
+            acc = acc.wrapping_add(s[(thread_idx() + 1) % 64]);
+            sync_threads();
+        }
+        out[thread_idx()] = STORED;
+    }";
+
+    #[test]
+    fn an_invariant_says_what_a_local_holds_across_barriers() {
+        let kernel = |invariant: &str, stored: &str| {
+            TILES.replace("INVARIANT", invariant).replace("STORED", stored)
+        };
+        let partial = "acc == partial(|i: int| old(x)[i], (thread_idx() + 1) % 64, t as nat)";
+        let a = analysed(&kernel(partial, "acc"));
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        // the store after the loop stores what the invariant says of the last iteration:
+        // the author's expression, with the kernel's values as arguments
+        let out = plan.stores.iter().find(|s| s.buf == "out").expect("the store to out");
+        let sym::Sym::Spec(template, args) = &out.value else { panic!("{:?}", out.value) };
+        assert_eq!(
+            template,
+            "partial (| i : int | (stable__x ((i) as int)) , ((hole__0 as nat) + 1) % 64 , (hole__1 as u32) as nat)"
+        );
+        assert_eq!(args, &[sym::Sym::Tid, sym::Sym::Param("n".into())]);
+        // and the launch says it of the device: the store is in the last block phase
+        assert!(plan.underived.is_empty());
+        assert_eq!(plan.outputs.len(), 1);
+        let on_host = &plan.outputs[0];
+        let sym::Sym::Spec(template, _) = &on_host.value else { panic!("{:?}", on_host.value) };
+        assert!(template.contains("(mem__x ((i) as int))"), "{}", template);
+        assert_eq!(on_host.same.len(), 1);
+        assert_eq!(text(&a, &plan.stores[on_host.store].bp), "(2int * (n as int))");
+        let (text, errors) = expansion(&kernel(partial, "acc"));
+        assert!(errors.is_empty(), "{:?}", errors);
+        for part in [
+            // the invariant, from the same text as the value of the store
+            "acc == (partial (| i : int | (th__ @ . launch . run . grid () . stable (self . x . id () , (i) as int)) , (((th__ @ . tid as int) as nat) + 1) % 64 , ((t as int) as u32) as nat))",
+            "(((partial (| i : int | (l . run . grid () . stable (self . x . id () , (i) as int)) , (((tid as int) as nat) + 1) % 64 , ((self . n as int) as u32) as nat)) as int)) as u32",
+            // at the load from `s`: what its cell held one phase back
+            "th__ . left_phase (Ghost (((((2int * (t as int)) + 1int)) - 1) as nat) , Ghost (self . s . id ()) , Ghost (idx__2 as int)) ;",
+            "let p__ : int = ((2int * (t as int)) + 1int) ; let i__ : int = idx__2 as int ;",
+            // in the lemma of the launch: the closure over the launch's memory is the one
+            // over the device
+            "assert ((| i : int | (l__ . run . grid () . stable (self . x . id () , (i) as int))) =~= (| i : int | (mem0__ . mem (self . x . id () , (i) as int)))) ;",
+            "assert (block_ran (k , l__ , mem0__ , * dev)) ; k . out_holds (l__ , mem0__ , * dev , t__) ;",
+        ] {
+            assert!(text.contains(part), "missing `{}` in\n{}", part, text);
+        }
+
+        // what the expression binds itself is not the kernel's: a closure parameter named
+        // like the loop variable, a `let`
+        let a = analysed(&kernel(
+            "acc == f(|t: int| old(x)[t + n], { let n = t; n + thread_idx() })",
+            "acc",
+        ));
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let out = plan.stores.iter().find(|s| s.buf == "out").expect("the store to out");
+        let sym::Sym::Spec(template, args) = &out.value else { panic!("{:?}", out.value) };
+        assert_eq!(
+            template,
+            "f (| t : int | (stable__x ((t + (hole__0 as u32)) as int)) , { let n = (hole__1 as u32) ; n + (hole__2 as nat) })"
+        );
+        assert_eq!(
+            args,
+            &[sym::Sym::Param("n".into()), sym::Sym::Param("n".into()), sym::Sym::Tid]
+        );
+
+        // an invariant in another form is an invariant and no more: the local is not known
+        // after the loop
+        let a = analysed(&kernel(
+            "partial(|i: int| old(x)[i], (thread_idx() + 1) % 64, t as nat) == acc",
+            "acc",
+        ));
+        assert_eq!(a.inferred.values.as_ref().unwrap_err().code(), "store-value");
+        // so is one that mentions a local the inference does not know
+        let a = analysed(&kernel("acc == g(acc, t as nat)", "acc"));
+        assert_eq!(a.inferred.values.as_ref().unwrap_err().code(), "store-value");
+        // in a kernel that is followed, an invariant that names memory still gets, at the
+        // loads of the loop, what their cells held a phase back
+        let (text, errors) = expansion(&kernel(
+            "partial(|i: int| old(x)[i], (thread_idx() + 1) % 64, t as nat) == acc",
+            "0",
+        ));
+        assert!(errors.is_empty(), "{:?}", errors);
+        assert!(text.contains("th__ . left_phase ("), "{}", text);
+        assert!(text.contains(
+            "partial (| i : int | (th__ @ . launch . run . grid () . stable (self . x . id () , (i) as int)) , ((th__ @ . tid) + 1) % 64 , t as nat) == acc"
+        ), "{}", text);
+        // without such an invariant a load is a load
+        let (text, _) = expansion(&kernel("acc <= u32::MAX", "0"));
+        assert!(!text.contains("left_phase"), "{}", text);
+
+        // the cell at the entry of the block phase: in the value of a store it is the model's
+        // memory at the phase of the loop's end, and the launch does not say what that is
+        let a = analysed(&kernel("acc == entry(s)[thread_idx() as int]", "acc"));
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let out = plan.stores.iter().find(|s| s.buf == "out").expect("the store to out");
+        assert_eq!(
+            text_of(&a, &out.value),
+            "(((l.run.at(self.s.id(), (((tid as int) as nat) as int) as int , 0nat , ((2int * (self.n as int))) as nat))) as int)"
+        );
+        let underived: Vec<&str> = plan.underived.iter().map(|(_, why)| why.code()).collect();
+        assert_eq!(underived, ["load-origin"]);
+
+        // a cell before the launch is a cell of a buffer nobody stores to
+        let (_, errors) = expansion(&kernel("acc == f(old(s)[0])", "0"));
+        assert_eq!(errors.len(), 1, "{:?}", errors);
+        assert!(errors[0].starts_with("`old(s)[..]` in the body of a kernel is a cell of a buffer argument that the kernel never stores to"), "{}", errors[0]);
+        let (_, errors) = expansion(&kernel("acc == f(entry(q)[0])", "0"));
+        assert_eq!(errors, ["`entry(..)[..]` names a cell of a buffer of the kernel"]);
+    }
+
+    /// A value as the kernel type's specification functions print it.
+    fn text_of(a: &Analysed, s: &sym::Sym) -> String {
+        let binders = &a.inferred.protocol.binders;
+        let var = |v: usize| binders[v].name.clone();
+        sym::verus(
+            s,
+            &Names { launch: "l", tid: "tid", warp: None, var: &var, param_prefix: "self." },
+        )
     }
 
     #[test]

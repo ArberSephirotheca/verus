@@ -178,6 +178,22 @@ EXPERIMENTS = [
         ],
         "values",
     ),
+    (
+        "local-holds-other-column",
+        "values/tiles.rs",
+        "a kernel whose local adds up the column of the right neighbour is said to store the sum of the "
+        "column after that one: the value of the store after the loop, the lemma of the launch, the "
+        "postcondition and what the host learns all say so; the invariant in the body is the true one, "
+        "and the proof that the thread leaves the promised value at its end is left out",
+        [
+            ("(((tid as int) as nat) + 1) % 64", "(((tid as int) as nat) + 2) % 64", 1),
+            ("(((t__ as int) as nat) + 1) % 64", "(((t__ as int) as nat) + 2) % 64", 3),
+            ("assert (a == 30);", "assert (a == 0);", 1),
+            ("implies self.next(l__, 0, (((2int * (self.n as int))) as nat), buf__, i__, th__.leaves(buf__, i__),) by {",
+             "implies true by {", 1),
+        ],
+        "values",
+    ),
 ]
 
 

@@ -526,6 +526,10 @@ struct Counted {
     iter: Option<Sym>,
     trips: Option<Sym>,
     first: Option<Sym>,
+    /// The loop's invariants of the form `local == e`, for a local that it assigns.
+    kept: Vec<Kept>,
+    /// An invariant of the loop names a cell of memory.
+    cells: bool,
 }
 
 /// The names a pattern binds.
@@ -584,6 +588,288 @@ impl VisitMut for SpecQueries<'_> {
             Err(err) => self.errors.push(Error::new(c.span(), format!("internal error: {}", err))),
         }
     }
+}
+
+/// `old(BUF)[INDEX]` or `entry(BUF)[INDEX]`, in a specification of the body: which of the
+/// two, and the buffer.
+fn cell_query(ix: &verus_syn::ExprIndex) -> Option<(String, &Expr)> {
+    let mut callee: &Expr = &ix.expr;
+    while let Expr::Paren(p) = callee {
+        callee = &p.expr;
+    }
+    let Expr::Call(c) = callee else { return None };
+    let name = call_name(&c.func)?;
+    if (name == "old" || name == "entry") && c.args.len() == 1 {
+        Some((name, &c.args[0]))
+    } else {
+        None
+    }
+}
+
+/// Rewrites the cells of memory that a specification of the body names (an invariant, an
+/// assertion): `old(buf)[i]`, cell `i` of a buffer argument that the kernel never stores to,
+/// as it was before the launch (every thread of the launch loads that value); `entry(buf)[i]`,
+/// cell `i` of a buffer or a shared array in the block's view of memory at the entry of the
+/// block phase the thread is in.
+struct BodyCells<'a> {
+    buffer_of: &'a dyn Fn(&Expr) -> Option<String>,
+    read_only: &'a dyn Fn(&str) -> bool,
+    errors: Vec<Error>,
+}
+
+impl VisitMut for BodyCells<'_> {
+    fn visit_expr_mut(&mut self, e: &mut Expr) {
+        visit_mut::visit_expr_mut(self, e);
+        let Expr::Index(ix) = e else { return };
+        let Some((query, buf_expr)) = cell_query(ix) else { return };
+        let span = ix.span();
+        let Some(buf) = (self.buffer_of)(buf_expr) else {
+            self.errors.push(Error::new(
+                buf_expr.span(),
+                format!("`{}(..)[..]` names a cell of a buffer of the kernel", query),
+            ));
+            return;
+        };
+        let (b, th, idx) = (Ident::new(&buf, span), Ident::new(TH, span), &ix.index);
+        if query == "old" {
+            if !(self.read_only)(&buf) {
+                self.errors.push(Error::new(
+                    buf_expr.span(),
+                    format!(
+                        "`old({b})[..]` in the body of a kernel is a cell of a buffer argument that the kernel never stores to, as it was before the launch; `{b}` is not such a buffer (`entry({b})[..]` is its cell at the entry of the block phase)",
+                        b = buf
+                    ),
+                ));
+                return;
+            }
+            *e = parse_quote_spanned! {span=>
+                (#th@.launch.run.grid().stable(self.#b.id(), (#idx) as int))
+            };
+        } else {
+            *e = parse_quote_spanned! {span=>
+                (#th@.launch.run.at(self.#b.id(), (#idx) as int, #th@.cphase, #th@.bphase))
+            };
+        }
+    }
+}
+
+/// Does a specification name a cell of memory (`old(..)[..]`, `entry(..)[..]`)?
+#[derive(Default)]
+struct NamesCells(bool);
+
+impl<'ast> Visit<'ast> for NamesCells {
+    fn visit_expr_index(&mut self, ix: &'ast verus_syn::ExprIndex) {
+        if cell_query(ix).is_some() {
+            self.0 = true;
+        }
+        visit::visit_expr_index(self, ix);
+    }
+}
+
+/// A loop invariant `NAME == E` about a local that the loop assigns: a candidate for what
+/// the inference takes the local to hold at the head of an iteration (`Capture`).
+#[derive(Clone)]
+struct Kept {
+    name: String,
+    ty: Ty,
+    rhs: Expr,
+    /// Which of the loop's invariants it is.
+    at: usize,
+}
+
+/// Turns the right-hand side of such an invariant into the template of a `Sym::Spec`: the
+/// values of the kernel that it mentions become holes, the cells of memory markers. What
+/// the expression binds itself (the parameter of a closure, a `let`) and every name that is
+/// not the body's (a specification function, a constant) stay as they are. A hole has the
+/// type the author sees: `thread_idx()` and the other launch queries are `nat`, a loop
+/// variable, a parameter or a local of the kernel has its Rust type (an integer whose type
+/// the inference does not know: `int`). `ok` is false if the expression is not one the
+/// inference takes: it mentions a local whose value it does not know, or has a form that
+/// binds names in other ways.
+struct Capture<'a> {
+    slot: &'a dyn Fn(&str) -> Option<Slot>,
+    read_only: &'a dyn Fn(&str) -> bool,
+    /// The block phase at the head of the iteration.
+    head_bp: &'a Sym,
+    bound: Vec<Vec<String>>,
+    args: Vec<Sym>,
+    ok: bool,
+}
+
+impl Capture<'_> {
+    fn arg(&mut self, s: Sym) -> usize {
+        match self.args.iter().position(|a| *a == s) {
+            Some(k) => k,
+            None => {
+                self.args.push(s);
+                self.args.len() - 1
+            }
+        }
+    }
+
+    fn hole(&mut self, s: Sym, ty: Option<&str>) -> Option<Expr> {
+        let k = self.arg(s);
+        let text = match ty {
+            Some(t) => format!("({}{} as {})", sym::HOLE, k, t),
+            None => format!("{}{}", sym::HOLE, k),
+        };
+        verus_syn::parse_str::<Expr>(&text).ok()
+    }
+
+    fn typed(&mut self, v: &Val) -> Option<Expr> {
+        match v.ty {
+            Ty::Bool | Ty::Lit => self.hole(v.sym.clone(), None),
+            ty => self.hole(v.sym.clone(), Some(ty.name())),
+        }
+    }
+
+    fn is_bound(&self, name: &str) -> bool {
+        self.bound.iter().any(|scope| scope.iter().any(|n| n == name))
+    }
+
+    fn put(&mut self, e: &mut Expr, new: Option<Expr>) {
+        match new {
+            Some(n) => *e = n,
+            None => self.ok = false,
+        }
+    }
+}
+
+impl VisitMut for Capture<'_> {
+    fn visit_expr_mut(&mut self, e: &mut Expr) {
+        if !self.ok {
+            return;
+        }
+        match e {
+            Expr::Macro(_)
+            | Expr::Match(_)
+            | Expr::Let(_)
+            | Expr::Struct(_)
+            | Expr::Assign(_)
+            | Expr::ForLoop(_)
+            | Expr::While(_)
+            | Expr::Loop(_) => self.ok = false,
+            Expr::Closure(c) => {
+                let mut names = Bound::default();
+                for p in c.inputs.iter() {
+                    names.visit_pat(&p.pat);
+                }
+                self.bound.push(names.0);
+                self.visit_expr_mut(&mut c.body);
+                self.bound.pop();
+            }
+            Expr::Block(b) => {
+                self.bound.push(Vec::new());
+                for st in b.block.stmts.iter_mut() {
+                    match st {
+                        Stmt::Local(l) => {
+                            if let Some(init) = &mut l.init {
+                                if init.diverge.is_some() {
+                                    self.ok = false;
+                                }
+                                self.visit_expr_mut(&mut init.expr);
+                            }
+                            let mut names = Bound::default();
+                            names.visit_pat(&l.pat);
+                            if let Some(scope) = self.bound.last_mut() {
+                                scope.extend(names.0);
+                            }
+                        }
+                        Stmt::Expr(x, _) => self.visit_expr_mut(x),
+                        _ => self.ok = false,
+                    }
+                }
+                self.bound.pop();
+            }
+            Expr::Index(ix) if cell_query(ix).is_some() => {
+                self.visit_expr_mut(&mut ix.index);
+                let Some((query, buf_expr)) = cell_query(ix) else { return };
+                let buf = match local_name(buf_expr) {
+                    Some(b) if !self.is_bound(&b) && (self.slot)(&b) == Some(Slot::Buf) => b,
+                    _ => {
+                        self.ok = false;
+                        return;
+                    }
+                };
+                let idx = quote::ToTokens::to_token_stream(&ix.index).to_string();
+                let text = if query == "old" {
+                    if !(self.read_only)(&buf) {
+                        self.ok = false;
+                        return;
+                    }
+                    format!("({}{}(({}) as int))", sym::STABLE, buf, idx)
+                } else {
+                    let phase = self.arg(self.head_bp.clone());
+                    format!(
+                        "({}{}(({}) as int, 0nat, ({}{}) as nat))",
+                        sym::AT,
+                        buf,
+                        idx,
+                        sym::HOLE,
+                        phase
+                    )
+                };
+                let new = verus_syn::parse_str::<Expr>(&text).ok();
+                self.put(e, new);
+            }
+            Expr::Call(c) => {
+                let Some(name) = call_name(&c.func) else {
+                    visit_mut::visit_expr_call_mut(self, c);
+                    return;
+                };
+                let query = match name.as_str() {
+                    "thread_idx" => Some(Sym::Tid),
+                    "block_dim" => Some(Sym::Bdim),
+                    "block_idx" => Some(Sym::Bidx),
+                    "grid_dim" => Some(Sym::Gdim),
+                    _ => None,
+                };
+                match query {
+                    Some(q) => {
+                        if !c.args.is_empty() {
+                            self.ok = false;
+                            return;
+                        }
+                        let new = self.hole(q, Some("nat"));
+                        self.put(e, new);
+                    }
+                    // a function by its name: its arguments
+                    None => {
+                        for a in c.args.iter_mut() {
+                            self.visit_expr_mut(a);
+                        }
+                    }
+                }
+            }
+            Expr::Path(p) => {
+                if p.qself.is_some() {
+                    return;
+                }
+                let Some(name) = p.path.get_ident().map(|i| i.to_string()) else { return };
+                if self.is_bound(&name) {
+                    return;
+                }
+                let new = match (self.slot)(&name) {
+                    // not a name of the body
+                    None => return,
+                    Some(Slot::LoopVar(b, ty)) => self.typed(&Val { sym: Sym::Var(b), ty }),
+                    Some(Slot::Val(Some(v))) | Some(Slot::Fixed(Some(v))) => self.typed(&v),
+                    Some(_) => None,
+                };
+                self.put(e, new);
+            }
+            _ => visit_mut::visit_expr_mut(self, e),
+        }
+    }
+}
+
+/// Does the code use a word that a template keeps for itself?
+fn has_template_word(ts: proc_macro2::TokenStream) -> bool {
+    ts.into_iter().any(|tt| match tt {
+        proc_macro2::TokenTree::Ident(i) => sym::template_word(&i.to_string()),
+        proc_macro2::TokenTree::Group(g) => has_template_word(g.stream()),
+        _ => false,
+    })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -779,6 +1065,16 @@ struct Walker<'k> {
     flat_loops: usize,
     /// From `counted` to the caller that writes the loop.
     loop_flights: Option<LoopFlights>,
+    /// Is a loop invariant `local == e` taken as what the local holds? (Not in the second
+    /// attempt of the walk for values, after a first in which such a value reached the
+    /// place or the condition of an access: the protocol does not know it there.)
+    capture: bool,
+    /// From `counted` to the caller that writes the loop: the invariants taken (which of
+    /// the loop's, the local, what it holds at the head of an iteration).
+    kept_out: Vec<(usize, String, Val)>,
+    /// How many of the enclosing loops have such an invariant, or one that names a cell of
+    /// memory: a load in them comes with what its cell held a phase back (`step_back`).
+    kept_depth: usize,
 }
 
 /// The interval for which the value of a load is named, when the cell is one that the kernel
@@ -996,6 +1292,118 @@ impl<'k> Walker<'k> {
 
     fn lower_bound(&self, v: usize) -> Option<Sym> {
         self.proto.binders.get(v).and_then(|b| b.lo.clone())
+    }
+
+    /// The expression of a `Sym::Spec`, as the author wrote it, over the names of the body.
+    fn body_template(&self, s: &Sym) -> Option<String> {
+        let Sym::Spec(template, args) = s else { return None };
+        for a in args {
+            a.walk(&mut |x| {
+                if x.is_load() {
+                    self.printed.borrow_mut().insert(x.clone());
+                }
+            });
+        }
+        let binders = &self.proto.binders;
+        let var = |v: usize| binders[v].exec.to_string();
+        let launch = format!("{}@.launch", TH);
+        let tid = format!("{}@.tid", TH);
+        Some(sym::expand(
+            template,
+            args,
+            &Names { launch: &launch, tid: &tid, warp: None, var: &var, param_prefix: "self." },
+        ))
+    }
+
+    /// The invariants `local == e` of a loop, at the head of an iteration (the loop's scope
+    /// is open, `head_bp` is the block phase there): those whose `e` the inference takes as
+    /// what the local holds. In the walk for values the local then holds it.
+    fn capture(&mut self, kept: &[Kept], head_bp: &Sym) -> Vec<(usize, String, Val)> {
+        let mut out: Vec<(usize, String, Val)> = Vec::new();
+        if !self.capture {
+            return out;
+        }
+        for k in kept {
+            if has_template_word(quote::ToTokens::to_token_stream(&k.rhs)) {
+                continue;
+            }
+            let mut e = k.rhs.clone();
+            let (template, args) = {
+                let slot = |n: &str| self.lookup(n).cloned();
+                let read_only = |b: &str| self.read_only(b);
+                let mut c = Capture {
+                    slot: &slot,
+                    read_only: &read_only,
+                    head_bp,
+                    bound: Vec::new(),
+                    args: Vec::new(),
+                    ok: true,
+                };
+                c.visit_expr_mut(&mut e);
+                if !c.ok {
+                    continue;
+                }
+                (quote::ToTokens::to_token_stream(&e).to_string(), c.args)
+            };
+            let v = Val { sym: Sym::Spec(template, args), ty: k.ty };
+            if self.value_mode {
+                self.set_local(&k.name, Some(v.clone()));
+            }
+            out.push((k.at, k.name.clone(), v));
+        }
+        out
+    }
+
+    /// In a loop with an invariant `local == e`, at a load from a buffer the kernel stores
+    /// to: what the cell held when the block entered the phase, one phase back. The
+    /// invariant is in terms of the memory before the launch (or of another phase); the load
+    /// returns the cell as the block phase found it; what connects the two is the store of
+    /// the phase before, by the one thread that may have stored to the cell, or the absence
+    /// of one (`step` of the model, which the handle gives for a phase the thread has
+    /// left). Returns the call on the handle and the proof by cases over the stores.
+    fn step_back(
+        &mut self,
+        buf: &str,
+        idx: &Ident,
+        span: Span,
+    ) -> Option<(proc_macro2::TokenStream, proc_macro2::TokenStream)> {
+        let plan = self.plan.clone()?;
+        if self.kept_depth == 0 || self.read_only(buf) {
+            return None;
+        }
+        let t = plan.transitions.iter().find(|t| t.buf == buf)?;
+        // the phase is not the first: with every loop variable counted from its lower bound,
+        // `bp - 1` is a sum of non-negative terms
+        let bp = self.c.bp.clone();
+        let mut before = sub(bp.clone(), int(1));
+        for b in &self.active {
+            if let Some(lo) = self.lower_bound(*b) {
+                before = before.subst(*b, &add(lo, Sym::Var(*b)));
+            }
+        }
+        if !sym::nonneg(&before, &|_| Some(int(0))) {
+            return None;
+        }
+        let binders = &self.proto.binders;
+        let var = |v: usize| binders.get(v).map(|b| b.name.clone()).unwrap_or_default();
+        let cases = crate::ensures::step_cases(t, &plan, &var)?;
+        let phase = self.body_text(&bp);
+        let left = parse_expr(&format!("Ghost((({}) - 1) as nat)", phase), span, &mut self.errors);
+        let proof = parse_expr(
+            &format!(
+                "{{ let l__ = {th}@.launch; let p__: int = {phase}; let i__: int = {idx} as int; {cases} }}",
+                th = TH
+            ),
+            span,
+            &mut self.errors,
+        );
+        let (b, th) = (Ident::new(buf, span), Ident::new(TH, span));
+        Some((
+            quote::quote_spanned! {span=>
+                #th.left_phase(#left, Ghost(self.#b.id()), Ghost(#idx as int));
+            },
+            quote::quote_spanned! {span=> #proof },
+        ))
     }
 
     /// Verus's default solver mode does not reason about a product of two unknowns: it only
@@ -1829,6 +2237,15 @@ impl<'k> Walker<'k> {
 
     /// Specification code inside the body: only the launch queries are rewritten.
     fn spec(&mut self, e: &mut Expr) {
+        let mut errors = {
+            let buffer_of = |x: &Expr| self.buffer_of(x);
+            let read_only = |b: &str| self.read_only(b);
+            let mut cells =
+                BodyCells { buffer_of: &buffer_of, read_only: &read_only, errors: Vec::new() };
+            cells.visit_expr_mut(e);
+            cells.errors
+        };
+        self.errors.append(&mut errors);
         let launch = format!("{}@.launch", TH);
         let tid = format!("{}@.tid", TH);
         let mut q = SpecQueries { launch: &launch, tid: Some(&tid), errors: Vec::new() };
@@ -2019,14 +2436,19 @@ impl<'k> Walker<'k> {
                     }
                     _ => None,
                 };
-                if let Some(proof) = proof {
+                let back = self.step_back(&buf, &idx, span);
+                if proof.is_some() || back.is_some() {
                     let ld = Ident::new(&format!("ld__{}", n), span);
+                    let proof = proof.unwrap_or_default();
+                    let (left, cases) = back.unwrap_or_default();
                     *e = parse_quote_spanned! {span=> ({
                         let #idx = #index_expr;
                         #witness
                         let #ld = #b.read(#idx, #th);
+                        #left
                         proof {
                             #proof
+                            #cases
                         }
                         #ld
                     })};
@@ -2824,11 +3246,17 @@ impl<'k> Walker<'k> {
             for (name, v) in &c.presets {
                 self.set_local(name, Some(v.clone()));
             }
+            let head_bp = self.c.bp.clone();
+            let kept = self.capture(&c.kept, &head_bp);
+            let deep = (!kept.is_empty() || c.cells) as usize;
+            self.kept_depth += deep;
             self.flat_loops += 1;
             self.block(body);
             self.flat_loops -= 1;
+            self.kept_depth -= deep;
             self.env.pop();
             self.active.pop();
+            self.kept_out = kept;
             return Some(None);
         }
         let level = levels.coarsest();
@@ -2942,6 +3370,9 @@ impl<'k> Walker<'k> {
             self.flights = head.clone();
             crossed = Some((before, head, lo, hi));
         }
+        let kept = self.capture(&c.kept, &at_head.bp);
+        let deep = (!kept.is_empty() || c.cells) as usize;
+        self.kept_depth += deep;
         self.flat_loops += flat as usize;
         if levels.block {
             self.phase_at_loop_edge(span);
@@ -2951,6 +3382,7 @@ impl<'k> Walker<'k> {
             self.phase_at_loop_edge(span);
         }
         self.flat_loops -= flat as usize;
+        self.kept_depth -= deep;
         self.env.pop();
         self.active.pop();
         let body_block = std::mem::replace(&mut self.block_sched, outer_block);
@@ -3035,6 +3467,7 @@ impl<'k> Walker<'k> {
             self.loop_flights =
                 Some(LoopFlights { invariants, before: before_fact, at_end, after: after_fact });
         }
+        self.kept_out = kept;
         Some(Some(at_head))
     }
 
@@ -3127,6 +3560,29 @@ impl<'k> Walker<'k> {
         assigned.visit_block(&f.body);
         let inductions: Vec<Induction> =
             if lo_sym.is_some() { self.inductions(&f.body, &assigned.0) } else { Vec::new() };
+        // The invariants `local == e` about a local the loop assigns (gpu/rfcs/0007, a value
+        // kept in a local): what the local holds at the head of an iteration.
+        let mut kept: Vec<Kept> = Vec::new();
+        if let (Some(inv), true) = (&f.invariant, lo_sym.is_some() && hi_sym.is_some()) {
+            for (at, user) in inv.exprs.exprs.iter().enumerate() {
+                let Expr::Binary(b) = user else { continue };
+                if !matches!(b.op, BinOp::Eq(_)) {
+                    continue;
+                }
+                let Some(name) = local_name(&b.left) else { continue };
+                if !assigned.0.contains(&name)
+                    || inductions.iter().any(|i| i.name == name)
+                    || kept.iter().any(|k| k.name == name)
+                {
+                    continue;
+                }
+                let Some(Slot::Val(Some(v))) = self.lookup(&name) else { continue };
+                if v.ty == Ty::Bool || v.ty == Ty::Lit {
+                    continue;
+                }
+                kept.push(Kept { name, ty: v.ty, rhs: (*b.right).clone(), at });
+            }
+        }
         self.kill(&assigned.0);
 
         // a name for the variable in specification functions, distinct from their parameters
@@ -3198,10 +3654,31 @@ impl<'k> Walker<'k> {
             iter,
             trips,
             first: lo_sym.clone(),
+            kept,
+            cells: {
+                let mut names = NamesCells::default();
+                if let Some(inv) = &f.invariant {
+                    for user in inv.exprs.exprs.iter() {
+                        names.visit_expr(user);
+                    }
+                }
+                names.0
+            },
         };
         let Some(head) = self.counted(&mut f.body, counted, levels, span) else { return };
         let crossing = self.loop_flights.take();
+        let kept = std::mem::take(&mut self.kept_out);
         self.kill(&assigned.0);
+        // After the loop the local holds what its invariant says of the variable's last
+        // value.
+        if let (true, Some(lo_s), Some(hi_s)) = (self.value_mode, &lo_sym, &hi_sym) {
+            let (trips, _) = self.trips(lo_s, hi_s);
+            let end = add(lo_s.clone(), trips);
+            for (_, name, v) in &kept {
+                let after = Val { sym: v.sym.subst(this_loop, &end), ty: v.ty };
+                self.set_local(name, Some(after));
+            }
+        }
         // After the loop an induction variable has advanced once per iteration.
         let mut induction_invariants: Vec<Expr> = Vec::new();
         let mut induction_hints = proc_macro2::TokenStream::new();
@@ -3331,9 +3808,25 @@ impl<'k> Walker<'k> {
             }
         };
         if let Some(inv) = &mut f.invariant {
-            for mut user in inv.exprs.exprs.iter().cloned() {
-                self.spec(&mut user);
-                invariants.push(user);
+            for (at, mut user) in inv.exprs.exprs.iter().cloned().enumerate() {
+                // An invariant that says what a local holds is printed from the same text
+                // as the value of a store of that local, so that the two are one term.
+                let taken = kept
+                    .iter()
+                    .find(|(k, _, _)| *k == at)
+                    .and_then(|(_, name, v)| Some((name, self.body_template(&v.sym)?)));
+                match taken {
+                    Some((name, text)) => {
+                        let at_user = user.span();
+                        let x = Ident::new(name, at_user);
+                        let rhs = parse_expr(&text, at_user, &mut self.errors);
+                        invariants.push(parse_quote_spanned! {at_user=> #x == (#rhs) });
+                    }
+                    None => {
+                        self.spec(&mut user);
+                        invariants.push(user);
+                    }
+                }
             }
         }
         let body = &f.body;
@@ -3722,6 +4215,16 @@ impl<'k> Walker<'k> {
             iter: Some(Sym::Var(b)),
             trips: Some(int(trips as i128)),
             first: Some(int(0)),
+            kept: Vec::new(),
+            cells: {
+                let mut names = NamesCells::default();
+                if let Some(inv) = &w.invariant {
+                    for user in inv.exprs.exprs.iter() {
+                        names.visit_expr(user);
+                    }
+                }
+                names.0
+            },
         };
         let Some(head) = self.counted(&mut w.body, counted, levels, span) else { return true };
         self.kill(&assigned.0);
@@ -3977,6 +4480,9 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         cond_depth: 0,
         flat_loops: 0,
         loop_flights: None,
+        capture: true,
+        kept_out: Vec::new(),
+        kept_depth: 0,
     };
     // Walk 1, on a copy: of the loads from cells the kernel may store to, which does a
     // barrier or a collective depend on, and for which interval is each of those named?
@@ -3994,11 +4500,30 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     let mut used = first.printed.borrow().clone();
     loads_of(&first.proto, &mut used);
     // The walk for values, on a copy: what does every store store, with every load named?
+    let mut capture = true;
     let plan = {
-        let mut v = walker(Some(scopes.clone()), None);
-        v.value_mode = true;
-        v.block(&mut body.clone());
-        v.finish_copies();
+        let values = |capture: bool| {
+            let mut v = walker(Some(scopes.clone()), None);
+            v.value_mode = true;
+            v.capture = capture;
+            v.block(&mut body.clone());
+            v.finish_copies();
+            v
+        };
+        let mut v = values(true);
+        // A value that an invariant gives a local is one the protocol does not know. Where
+        // an access is, or whether it happens, depends on it: the walk again, without.
+        let kept = |s: &Sym| s.mentions(&|x| matches!(x, Sym::Spec(..)));
+        if v.proto.sites.iter().any(|s| {
+            s.index.as_ref().is_some_and(kept)
+                || s.guards.iter().any(kept)
+                || kept(&s.bp)
+                || kept(&s.wp)
+                || s.until.as_ref().is_some_and(kept)
+        }) {
+            capture = false;
+            v = values(false);
+        }
         let log: Vec<(usize, Option<(Sym, Ty)>)> = std::mem::take(&mut v.value_log)
             .into_iter()
             .map(|(site, value)| (site, value.map(|x| (x.sym, x.ty))))
@@ -4019,6 +4544,7 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     }
     // Walk 3: the same, with the proof at each load of one of those values.
     let mut w = walker(Some(scopes), Some(Rc::new(used)));
+    w.capture = capture;
     w.plan = plan.as_ref().ok().cloned().map(Rc::new);
     w.block(&mut body);
     w.finish_copies();
