@@ -159,6 +159,25 @@ EXPERIMENTS = [
         ],
         "async-footprint",
     ),
+    (
+        "round-adds-two",
+        "values/rounds.rs",
+        "a kernel that adds 1 in every round is said to add 2, consistently: the value of the store of a "
+        "round, the author's function and lemma for what the rounds add up to, the proof of the `ensures` "
+        "and what the host learns all say 2, and the proof in the body that the thread leaves the promised "
+        "value before the barrier of a round is left out",
+        [
+            ("(((r as int) + 1int)) as nat) as int) as u32).wrapping_add(1int as u32) as int)) as u32",
+             "(((r as int) + 1int)) as nat) as int) as u32).wrapping_add(2int as u32) as int)) as u32", 1),
+            ("wadd(bumped(v, (r - 1) as nat), 1)", "wadd(bumped(v, (r - 1) as nat), 2)", 1),
+            ("== wadd(#[trigger] cell(p), 1)", "== wadd(#[trigger] cell(p), 2)", None),
+            ("assert (a == 22);", "assert (a == 24);", 1),
+            ("assert (b == 33);", "assert (b == 36);", 1),
+            ("implies self.next(l__, 0, ((((r as int) + 1int)) as nat), buf__, i__, th__.leaves(buf__, i__),) by {",
+             "implies true by {", 1),
+        ],
+        "values",
+    ),
 ]
 
 

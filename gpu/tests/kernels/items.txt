@@ -108,6 +108,12 @@ KV11     verifies values/copy_rows.rs
 KV12     verifies values/store_after_while.rs
 KV13     verifies values/store_in_while.rs
 KV14     verifies values/store_under_unknown_condition.rs
+KV15     verifies values/tree_sum.rs
+KV16     rejected values/tree_sum_no_proof.rs
+KV17     rejected values/tree_sum_wrong_claim.rs
+KV18     verifies values/rounds.rs
+KV19     verifies values/tree_sum_no_ensures.rs
+KV20     rejected values/ensures_not_followed.rs
 # ---- copies: asynchronous copies (`cp_async`, `cp_async_commit`, `cp_async_wait`). No twin: the reference has no rule for cp.async
 KC1      verifies copies/rotate.rs
 KC2      verifies copies/tiles.rs

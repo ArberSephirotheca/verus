@@ -397,6 +397,17 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
     let mut post_clauses: Vec<Expr> = Vec::new();
     let mut post_proofs: Vec<Expr> = Vec::new();
     let values_doc = match &inferred.values {
+        Ok(plan) if !plan.underived.is_empty() => {
+            let mut bufs: Vec<&str> =
+                plan.underived.iter().map(|(k, _)| plan.stores[*k].buf.as_str()).collect();
+            bufs.dedup();
+            let named: Vec<String> = bufs.iter().map(|b| format!("`{}`", b)).collect();
+            format!(
+                " The kernel has a loop with barriers: what its rounds leave in {} is not derived (the kernel has {}). Its postcondition says what an `ensures` of the kernel says, and that every buffer argument the kernel has no store to holds what it held.",
+                named.join(", "),
+                plan.underived[0].1
+            )
+        }
         Ok(_) => " Its postcondition says, for every store of the kernel to a buffer argument, what the device holds in the cell that thread `t__` of block `b__` stores to, in terms of the device before the launch (`assert(K::BUF_cell(b, t))` asks it about one cell), and that every other cell of the buffer arguments holds what it held.".to_string(),
         Err(why) => format!(" Its postcondition says that a buffer argument the kernel has no store to holds what it held. It says nothing about the buffers the kernel stores to: the kernel has {}.", why),
     };
@@ -433,7 +444,6 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             let alone = format_ident!("alone_{}", s.site);
             let wr_k = format_ident!("wr_{}", s.site);
             let b = format_ident!("{}", s.buf);
-            let bp = proc_macro2::Literal::i128_unsuffixed(s.bp);
             let value = em.parse(&format!("({}) as u32", em.spec(&s.value, None)));
             let line = proto.sites[s.site].span.start().line;
             let doc = format!(
@@ -449,20 +459,20 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                 }
 
                 /// The thread of that store is the only thread of its block that may store to
-                /// the cell in the block phase: the kernel's race proof.
-                pub proof fn #alone(&self, l: Launch, tid: nat, i: int)
+                /// the cell in block phase `bp`: the kernel's race proof.
+                pub proof fn #alone(&self, l: Launch, tid: nat, bp: nat, i: int)
                     requires
                         l.wf(),
                         self.pre(l),
                         tid < l.bdim,
-                        self.#wr_k(l, 0, #bp, 0, tid, self.#b.id(), i),
+                        self.#wr_k(l, 0, bp, 0, tid, self.#b.id(), i),
                     ensures
-                        sole_writer(*self, l, 0, #bp, tid, self.#b.id(), i),
+                        sole_writer(*self, l, 0, bp, tid, self.#b.id(), i),
                 {
-                    assert(self.wr(l, 0, #bp, 0, tid, self.#b.id(), i));
-                    assert forall|t2: nat, q2: nat| t2 < l.bdim && t2 != tid implies !#[trigger] self.wr(l, 0, #bp, q2, t2, self.#b.id(), i) by {
-                        if self.wr(l, 0, #bp, q2, t2, self.#b.id(), i) {
-                            self.race_free(l, tid, 0, #bp, 0, t2, 0, #bp, q2, self.#b.id(), i);
+                    assert(self.wr(l, 0, bp, 0, tid, self.#b.id(), i));
+                    assert forall|t2: nat, q2: nat| t2 < l.bdim && t2 != tid implies !#[trigger] self.wr(l, 0, bp, q2, t2, self.#b.id(), i) by {
+                        if self.wr(l, 0, bp, q2, t2, self.#b.id(), i) {
+                            self.race_free(l, tid, 0, bp, 0, t2, 0, bp, q2, self.#b.id(), i);
                         }
                     }
                 }
@@ -473,7 +483,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                 format!(
                     "(self.wr_{k}_at(l, tid) && bp == {bp} && buf == self.{buf}.id() && i == {idx} ==> v == self.val_{k}(l, tid))",
                     k = s.site,
-                    bp = s.bp,
+                    bp = em.spec(&s.bp, None),
                     buf = s.buf,
                     idx = em.spec(&s.index, None)
                 )
@@ -488,7 +498,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                     "(forall|{decls}| #![trigger self.wr_{k}_at(l, tid{call_vars})] self.wr_{k}_at(l, tid{call_vars}) && bp == {bp} && buf == self.{buf}.id() && i == {idx} ==> v == self.val_{k}(l, tid{call_vars}))",
                     decls = decls.join(", "),
                     k = s.site,
-                    bp = s.bp,
+                    bp = em.spec(&s.bp, None),
                     buf = s.buf,
                     idx = em.spec(&s.index, None)
                 )
@@ -561,7 +571,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                             ));
                         }
                         steps.push_str(&format!(
-                            "assert(self.wr_{site}(l__, 0, {bp}, 0, ({t}) as nat, self.{buf}.id(), {i})); assert(self.wr(l__, 0, {bp}, 0, ({t}) as nat, self.{buf}.id(), {i})); self.alone_{site}(l__, ({t}) as nat, {i}); assert(step(*self, l__, 0, {bp}, self.{buf}.id(), {i})); "
+                            "assert(self.wr_{site}(l__, 0, {bp}, 0, ({t}) as nat, self.{buf}.id(), {i})); assert(self.wr(l__, 0, {bp}, 0, ({t}) as nat, self.{buf}.id(), {i})); self.alone_{site}(l__, ({t}) as nat, {bp}, {i}); assert(step(*self, l__, 0, {bp}, self.{buf}.id(), {i})); "
                         ));
                     }
                     Step::Kept { buf, bp, index } => {
@@ -572,9 +582,10 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                     }
                 }
             }
+            // (a store whose cell after the launch is derived is in a constant block phase)
             steps.push_str(&format!(
                 "lemma_owner_alone(*self, l__, 0, {}, 0, t__, self.{}.id(), {}); }}",
-                s.bp,
+                s.bp.as_int().unwrap_or(0),
                 s.buf,
                 inside(&s.index)
             ));
@@ -646,6 +657,29 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             )));
         }
     }
+    // What the author states of a block (`crate::ensures`).
+    let mut ensures_doc = String::new();
+    if let Some(first) = kernel.ensures.first() {
+        match &inferred.values {
+            Ok(plan) => {
+                let mut e = crate::ensures::emit(kernel, proto, plan, &mut em.errors);
+                value_fns.append(&mut e.fns);
+                post_clauses.append(&mut e.post);
+                post_proofs.append(&mut e.proofs);
+                ensures_doc = format!(
+                    " For every block `b__` of the grid it says what the `ensures` of the kernel says of that block (`assert({}::block(b))` asks it about block `b`).",
+                    name
+                );
+            }
+            Err(why) => em.errors.push(Error::new(
+                verus_syn::spanned::Spanned::span(&first.clause),
+                format!(
+                    "`ensures` on a kernel whose stores the inference does not follow: the kernel has {}",
+                    why
+                ),
+            )),
+        }
+    }
     // Every kernel declares the block phase in which its threads end, so that every launch
     // can say what it leaves in memory (`launch_grid_v`).
     {
@@ -686,7 +720,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             }
         });
     }
-    let launch_doc = format!("{}{}", launch_doc, values_doc);
+    let launch_doc = format!("{}{}{}", launch_doc, values_doc, ensures_doc);
     let launch_body = quote! {
         let ghost mem0__ = *dev;
         #(#shared_allocs)*

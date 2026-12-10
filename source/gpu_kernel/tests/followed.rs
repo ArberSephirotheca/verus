@@ -61,7 +61,7 @@ kernel fn fill(y: &Buf) {
         "\
 copy followed
 with_warp_barrier not-followed warp-barrier: a warp barrier (what a cell holds across one is not derived yet)
-rounds not-followed barrier-count: the number of block barriers is not a constant
+rounds followed; underived y barrier-count: a store to `y` in or after a loop with barriers (the number of block barriers is not a constant)
 fill followed
 "
     );

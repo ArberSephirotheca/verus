@@ -86,8 +86,6 @@ missing! {
         "a reference parameter other than `&Buf` (the cells of a buffer are `u32`)"
     GenericKernel "generic-kernel"
         "a kernel with generic parameters"
-    KernelPostcondition "kernel-postcondition"
-        "`ensures` on a kernel"
     NestedItem "nested-item"
         "an item inside a kernel body"
     Closure "closure"
@@ -140,6 +138,17 @@ pub struct Shared {
     pub len: u64,
 }
 
+/// The name under which `crate::preprocess` hands over the proof of an `ensures` clause:
+/// `CLAUSE by { PROOF }` arrives as the two clauses `CLAUSE, ensures_by__({ PROOF })`.
+pub const BY: &str = "ensures_by__";
+
+/// A clause of the `ensures` of a kernel, with its proof if it has one (`by { .. }`).
+#[derive(Clone)]
+pub struct Ensure {
+    pub clause: Expr,
+    pub proof: Option<Block>,
+}
+
 #[derive(Clone)]
 pub struct Kernel {
     pub attrs: Vec<Attribute>,
@@ -147,6 +156,9 @@ pub struct Kernel {
     pub name: Ident,
     pub params: Vec<Param>,
     pub requires: Vec<Expr>,
+    /// What one block of a launch leaves in memory, as the author states it
+    /// (`crate::ensures`).
+    pub ensures: Vec<Ensure>,
     pub shared: Vec<Shared>,
     /// The body without the `shared_buf` declarations.
     pub body: Block,
@@ -247,12 +259,29 @@ pub fn parse(f: ItemFn) -> Result<Kernel, Vec<Error>> {
         ));
     }
     let spec = &sig.spec;
-    if let Some(e) = &spec.ensures {
-        errors.push(Error::unsupported(
-            e.token.span(),
-            Missing::KernelPostcondition,
-            "`ensures` on a kernel",
-        ));
+    let mut ensures: Vec<Ensure> = Vec::new();
+    for clause in spec.ensures.iter().flat_map(|e| e.exprs.exprs.iter()) {
+        // the proof of the clause before it
+        let proof = match clause {
+            Expr::Call(c) if matches!(&*c.func, Expr::Path(p) if p.path.is_ident(BY)) => {
+                match c.args.first() {
+                    Some(Expr::Block(b)) if c.args.len() == 1 => Some(b.block.clone()),
+                    _ => {
+                        errors.push(Error::new(c.span(), "the proof of a clause is `by { .. }`"));
+                        continue;
+                    }
+                }
+            }
+            _ => None,
+        };
+        match (proof, ensures.last_mut()) {
+            (None, _) => ensures.push(Ensure { clause: clause.clone(), proof: None }),
+            (Some(p), Some(last)) if last.proof.is_none() => last.proof = Some(p),
+            (Some(_), _) => errors.push(Error::new(
+                clause.span(),
+                "`by { .. }` follows the clause it proves: `ensures CLAUSE by { PROOF }`",
+            )),
+        }
     }
     if spec.recommends.is_some()
         || spec.default_ensures.is_some()
@@ -266,7 +295,7 @@ pub fn parse(f: ItemFn) -> Result<Kernel, Vec<Error>> {
     {
         errors.push(Error::new(
             sig.ident.span(),
-            "the only specification clause of a kernel is `requires`",
+            "the specification clauses of a kernel are `requires` and `ensures`",
         ));
     }
     let requires: Vec<Expr> =
@@ -354,7 +383,7 @@ pub fn parse(f: ItemFn) -> Result<Kernel, Vec<Error>> {
     body.stmts = rest;
 
     if errors.is_empty() {
-        Ok(Kernel { attrs: f.attrs, vis: f.vis, name, params, requires, shared, body })
+        Ok(Kernel { attrs: f.attrs, vis: f.vis, name, params, requires, ensures, shared, body })
     } else {
         Err(errors)
     }
