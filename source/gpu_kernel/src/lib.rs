@@ -313,6 +313,59 @@ mod tests {
             }
             Missing::Stride => "kernel fn k(y: &Buf) { for i in (0..4).rev() { y[i] = 1; } }",
             Missing::Expression => "kernel fn k(y: &Buf) { unsafe { y[thread_idx()] = 1; } }",
+            Missing::AsyncWaitForm => {
+                "kernel fn k(n: u32, x: &Buf) {
+                    let s = shared_buf(64);
+                    cp_async(&s[thread_idx()], &x[thread_idx()]);
+                    cp_async_commit();
+                    cp_async_wait(n);
+                }"
+            }
+            Missing::AsyncConditional => {
+                "kernel fn k(n: u32, x: &Buf) {
+                    let s = shared_buf(64);
+                    cp_async(&s[thread_idx()], &x[thread_idx()]);
+                    if n > 0 { cp_async_commit(); }
+                    cp_async_wait(0);
+                }"
+            }
+            Missing::AsyncLongFlight => {
+                "kernel fn k(n: u32, x: &Buf) {
+                    let s = shared_buf(64);
+                    cp_async(&s[thread_idx()], &x[thread_idx()]);
+                    cp_async_commit();
+                    for t in 0..n { cp_async_commit(); sync_threads(); }
+                    cp_async_wait(0);
+                }"
+            }
+            Missing::AsyncLoop => {
+                "kernel fn k(x: &Buf) {
+                    let s = shared_buf(64);
+                    for i in 0..4 { cp_async(&s[i], &x[i]); }
+                    cp_async_commit();
+                    cp_async_wait(0);
+                }"
+            }
+            Missing::AsyncKind => {
+                "kernel fn k(x: &Buf, y: &Buf) {
+                    cp_async(&y[thread_idx()], &x[thread_idx()]);
+                    cp_async_commit();
+                    cp_async_wait(0);
+                }"
+            }
+            Missing::AsyncLoopForm => {
+                "kernel fn k(x: &Buf) {
+                    let s = shared_buf(64);
+                    let mut o: u32 = 4;
+                    while o > 0 {
+                        cp_async(&s[thread_idx()], &x[thread_idx()]);
+                        cp_async_commit();
+                        cp_async_wait(0);
+                        sync_threads();
+                        o = o / 2;
+                    }
+                }"
+            }
         }
     }
 
@@ -339,6 +392,10 @@ mod tests {
             "{ }",
             "proof { }",
             "assert(true);",
+            "cp_async(&sh[thread_idx()], &x[thread_idx()]);",
+            "cp_async_commit();",
+            "cp_async_wait(0);",
+            "for c_T in 0..n { cp_async_commit(); cp_async_wait(0); sync_threads(); }",
         ]
         .iter()
         .map(|s| s.replace("_T", tag))
@@ -352,7 +409,10 @@ mod tests {
         let (first, second) = (shapes("_1"), shapes("_2"));
         for a in &first {
             for b in &second {
-                let src = format!("kernel fn k(n: u32, x: &Buf, y: &Buf) {{ {} {} }}", a, b);
+                let src = format!(
+                    "kernel fn k(n: u32, x: &Buf, y: &Buf) {{ let sh = shared_buf(64); {} {} }}",
+                    a, b
+                );
                 let tokens = preprocess(src.parse().unwrap());
                 let Ok(Items(items)) = verus_syn::parse2::<Items>(tokens) else {
                     // a block that the author wrote after a loop: Verus refuses the source
@@ -371,6 +431,158 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_copy_is_in_flight_from_its_issue_to_its_wait() {
+        let a = analysed(
+            "kernel fn k(x: &Buf, out: &Buf) {
+                let s = shared_buf(64);
+                cp_async(&s[thread_idx()], &x[thread_idx()]);
+                cp_async_commit();
+                sync_threads();
+                cp_async_wait(0);
+                sync_threads();
+                out[thread_idx()] = s[thread_idx()];
+            }",
+        );
+        let p = &a.inferred.protocol;
+        assert!(p.async_copies);
+        let flight = |s: &infer::Site| {
+            (s.buf.clone(), text(&a, &s.bp), s.until.as_ref().map(|u| text(&a, u)))
+        };
+        let sites: Vec<_> = p.sites.iter().map(flight).collect();
+        let phase = |n: u32| format!("{}int", n);
+        assert_eq!(
+            sites,
+            [
+                // the copy: its destination and its source, from phase 0 to the wait in phase 1
+                ("s".to_string(), phase(0), Some(phase(1))),
+                ("x".to_string(), phase(0), Some(phase(1))),
+                ("s".to_string(), phase(2), None),
+                ("out".to_string(), phase(2), None),
+            ]
+        );
+        // the value is the one the source has before the launch, a store in the wait's phase
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let copy = plan.stores.iter().find(|s| s.buf == "s").expect("the copy is a store");
+        assert_eq!((copy.from, copy.bp), (0, 1));
+        // the exported protocol marks the two sites
+        let json = export::kernel(&a.kernel, p);
+        assert_eq!(json.matches("\"until\": ").count(), 2, "{}", json);
+
+        // a kernel without a copy says nothing about copies
+        let plain =
+            analysed("kernel fn k(x: &Buf, y: &Buf) { y[thread_idx()] = x[thread_idx()]; }");
+        assert!(!plain.inferred.protocol.async_copies);
+        let text = expand_analysed(&plain).unwrap();
+        let text = quote::quote!(#(#text)*).to_string();
+        assert!(!text.contains("flights") && !text.contains("async_copies"), "{}", text);
+    }
+
+    #[test]
+    fn a_copy_fetched_ahead_in_a_loop_ends_in_the_next_iteration() {
+        let a = analysed(
+            "kernel fn k(n: u32, x: &Buf, out: &Buf) {
+                let s0 = shared_buf(64);
+                let s1 = shared_buf(64);
+                cp_async(&s0[thread_idx()], &x[thread_idx()]);
+                cp_async_commit();
+                for t in 0..n {
+                    if t + 1 < n {
+                        if (t + 1) % 2 == 0 {
+                            cp_async(&s0[thread_idx()], &x[(t + 1) * 64 + thread_idx()]);
+                        } else {
+                            cp_async(&s1[thread_idx()], &x[(t + 1) * 64 + thread_idx()]);
+                        }
+                    }
+                    cp_async_commit();
+                    cp_async_wait(1);
+                    sync_threads();
+                    out[thread_idx()] = s0[thread_idx()];
+                    sync_threads();
+                }
+            }",
+        );
+        let p = &a.inferred.protocol;
+        let copies: Vec<(String, String, String)> = p
+            .sites
+            .iter()
+            .filter(|s| s.mode == infer::Mode::Write && s.until.is_some())
+            .map(|s| (s.buf.clone(), text(&a, &s.bp), text(&a, s.until.as_ref().unwrap())))
+            .collect();
+        assert_eq!(
+            copies,
+            [
+                // before the loop: ended by the wait of the first iteration, if there is one
+                (
+                    "s0".to_string(),
+                    "0int".to_string(),
+                    "(if (0int < (n as int)) { 0int } else { (2int * (n as int)) })".to_string()
+                ),
+                // in iteration t: ended by the wait of iteration t + 1 (the guard of the
+                // copy says that there is one)
+                (
+                    "s0".to_string(),
+                    "(2int * (t as int))".to_string(),
+                    "((2int * (t as int)) + 2int)".to_string()
+                ),
+                (
+                    "s1".to_string(),
+                    "(2int * (t as int))".to_string(),
+                    "((2int * (t as int)) + 2int)".to_string()
+                ),
+            ]
+        );
+        assert!(expand_analysed(&a).is_ok());
+    }
+
+    #[test]
+    fn which_copies_have_a_followed_value() {
+        let why = |src: &str| {
+            analysed(src).inferred.values.err().expect("the values are not followed").to_string()
+        };
+        // the source is a buffer the kernel stores to
+        let w = why("kernel fn k(x: &Buf, out: &Buf) {
+                let s = shared_buf(64);
+                cp_async(&s[thread_idx()], &x[thread_idx()]);
+                cp_async_commit();
+                cp_async_wait(0);
+                sync_threads();
+                out[thread_idx()] = s[thread_idx()];
+                x[thread_idx()] = 0;
+            }");
+        assert!(w.contains("a copy to `s` whose value the inference does not follow"), "{}", w);
+        // no wait ends the copy: the kernel is rejected by the model, at its end, and by
+        // nothing else
+        let w = why("kernel fn k(x: &Buf) {
+                let s = shared_buf(64);
+                cp_async(&s[thread_idx()], &x[thread_idx()]);
+                cp_async_commit();
+            }");
+        assert!(w.contains("a copy to `s` whose value the inference does not follow"), "{}", w);
+        // a load in a phase at whose entry the copy is still in flight (and a data race)
+        let w = why("kernel fn k(x: &Buf, out: &Buf) {
+                let s = shared_buf(64);
+                cp_async(&s[thread_idx()], &x[thread_idx()]);
+                cp_async_commit();
+                sync_threads();
+                out[thread_idx()] = s[(thread_idx() + 1) % 64];
+                cp_async_wait(0);
+            }");
+        assert!(w.contains("a copy to it is in flight"), "{}", w);
+        // under a condition on the thread: followed
+        let a = analysed(
+            "kernel fn k(n: u32, x: &Buf, out: &Buf) {
+                let s = shared_buf(64);
+                if thread_idx() < n { cp_async(&s[thread_idx()], &x[thread_idx()]); }
+                cp_async_commit();
+                cp_async_wait(0);
+                sync_threads();
+                if thread_idx() < n { out[thread_idx()] = s[thread_idx()]; }
+            }",
+        );
+        assert!(a.inferred.values.is_ok());
     }
 
     #[test]

@@ -223,7 +223,7 @@ AN15     rejected async_copies/an15_loop_wait_too_few.rs
 AN16     rejected async_copies/an16_promise_before_wait.rs
 # ---- probes: the new contracts are not contradictory and do not prove too much
 AV1      rejected async_copies/av1_vacuity_of_the_new_contracts.rs
-# ---- targets for the kernel syntax, written by hand (RFC 0010): what the expansion is to write for a kernel that stages its input with a copy, and for a loop that fetches one tile ahead
+# ---- the targets of the kernel syntax, written by hand (RFC 0010): what the expansion writes for a kernel that stages its input with a copy, and for a loop that fetches one tile ahead (KC1 and KC2 of ../kernels)
 AT1      verifies async_copies/at1_expansion_target_staged_copy.rs
 AT2      verifies async_copies/at2_expansion_target_prefetch.rs
 # ---- the template for a new kernel written against the model: commented step by step, and checked like every item so that it stays true

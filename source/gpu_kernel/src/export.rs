@@ -1,6 +1,8 @@
 //! The inferred protocol as JSON (`gpu-kernel emit-protocol`), format `verus-gpu-protocol`
 //! version 1 (read by `gpu/tools/events.py`). Expressions use the node shapes of
 //! faial-subgroup's `faial-protocol` export, so that one evaluator reads both.
+//! A site of an asynchronous copy has one more field, `until`: the copy is in flight over the
+//! block phases `block_phase ..= until`, and its `warp_phase` means nothing.
 
 use crate::infer::{Mode, Protocol, Sched};
 use crate::kernel::{Kernel, ParamKind};
@@ -150,11 +152,14 @@ pub fn kernel(k: &Kernel, p: &Protocol) -> String {
         }
         let _ = write!(
             out,
-            "], \"block_phase\": {}, \"warp_phase\": {}, \"line\": {}}}",
+            "], \"block_phase\": {}, \"warp_phase\": {}",
             sym::json(&s.bp, &var),
-            sym::json(&s.wp, &var),
-            s.span.start().line
+            sym::json(&s.wp, &var)
         );
+        if let Some(until) = &s.until {
+            let _ = write!(out, ", \"until\": {}", sym::json(until, &var));
+        }
+        let _ = write!(out, ", \"line\": {}}}", s.span.start().line);
     }
     out.push_str("\n  ],\n  \"block_events\": ");
     sched(&p.block, p, &mut out);
