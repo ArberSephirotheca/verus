@@ -1,6 +1,6 @@
 // BN1 rejected. Nothing relates the two conversions. A kernel that takes a float to 16 bits
 // and back stores `f32_of_bf16(bf16_of_f32(x))`; the host cannot conclude that it reads the
-// float it uploaded (it would not: most floats have no BF16 value, and the proposal does not
+// float it uploaded (it would not: most floats have no BF16 value, and the model does not
 // say which ones have).
 //
 //   __global__ void through16(const float *x, float *y) {                  // one block

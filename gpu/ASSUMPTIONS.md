@@ -51,6 +51,9 @@ are about a launch that has finished (partial correctness).
   B and its element of C. A float is its 32 bits. Which lane holds which element is PTX's
   text (`tests/model/tensor_values/tj1_layout.rs` has it as functions); it has not been
   probed on a device.
+- 16-bit floats. The two conversions between `f32` and BF16 are each a function of its
+  operand, and the result of the conversion to BF16 has 16 bits (`lemma_bf16_is_16_bits`,
+  the one assumed lemma). No law relates the two conversions, and no pattern is computed.
 
 ## The participation pass and the kernel profile
 
@@ -82,6 +85,6 @@ Verus, rustc and Z3, and the changes this branch makes to upstream files
 checks everything it produces, and `gpu/x step tamper` checks that a wrong inference is
 caught.
 
-Comments cite the decisions behind the model as RFC 0001 to 0009. An RFC is in `rfcs/` while
+Comments cite the decisions behind the model as RFC 0001 to 0009 and RFC 0012. An RFC is in `rfcs/` while
 it is a decision that is not yet code; the others are in the history of this branch
 (`git log --diff-filter=D --name-only -- gpu/rfcs`).
