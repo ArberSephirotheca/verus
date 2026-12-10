@@ -524,8 +524,8 @@ pub fn emit(kernel: &Kernel, proto: &Protocol, plan: &Plan, errors: &mut Vec<Err
     let proofs: Vec<Expr> = vec![verus_syn::parse_quote! {{
         assert forall|b__: nat| #[trigger] Self::block(b__) && b__ < grid_dim implies #((#shown))&&* by {
             let l__ = block_of(run__@, grid_dim as nat, b__, block_dim as nat);
-            assert(block_ran(k, l__, mem0__, *dev));
-            k.ensures__(l__, mem0__, *dev);
+            assert(block_ran(k__, l__, mem0__, *dev));
+            k__.ensures__(l__, mem0__, *dev);
         }
     }}];
     Emitted { fns, post, proofs }

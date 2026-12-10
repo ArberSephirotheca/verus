@@ -727,11 +727,11 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             // changed), so that a closure over that device is the term of the postcondition.
             let call = if o.same.is_empty() {
                 format!(
-                    "k.{holds}(block_of(run__@, grid_dim as nat, b__, block_dim as nat), before__, *dev, t__{call_vars});"
+                    "k__.{holds}(block_of(run__@, grid_dim as nat, b__, block_dim as nat), before__, *dev, t__{call_vars});"
                 )
             } else {
                 format!(
-                    "let l__ = block_of(run__@, grid_dim as nat, b__, block_dim as nat); assert(block_ran(k, l__, mem0__, *dev)); k.{holds}(l__, mem0__, *dev, t__{call_vars});"
+                    "let l__ = block_of(run__@, grid_dim as nat, b__, block_dim as nat); assert(block_ran(k__, l__, mem0__, *dev)); k__.{holds}(l__, mem0__, *dev, t__{call_vars});"
                 )
             };
             post_proofs.push(em.parse(&format!(
@@ -755,7 +755,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             )));
             let (gd, ix) = (guards("mem0__"), plain(host(&s.index), "mem0__"));
             post_proofs.push(em.parse(&format!(
-                "{{ assert forall|i__: int| (forall|b__: nat, t__: nat| #![trigger Self::{cell}(b__, t__)] Self::{cell}(b__, t__) && b__ < grid_dim && t__ < block_dim && ({gd}) ==> {ix} != i__) implies #[trigger] dev.mem({p}.id(), i__) == mem0__.mem({p}.id(), i__) by {{ assert forall|b__: nat| b__ < grid_dim implies never_writes(k, #[trigger] block_of(run__@, grid_dim as nat, b__, block_dim as nat), {p}.id(), i__) by {{ assert forall|c__: nat, p__: nat, q__: nat, t__: nat| t__ < block_dim implies !#[trigger] k.wr(block_of(run__@, grid_dim as nat, b__, block_dim as nat), c__, p__, q__, t__, {p}.id(), i__) by {{ assert(Self::{cell}(b__, t__)); }} }} }} }}"
+                "{{ assert forall|i__: int| (forall|b__: nat, t__: nat| #![trigger Self::{cell}(b__, t__)] Self::{cell}(b__, t__) && b__ < grid_dim && t__ < block_dim && ({gd}) ==> {ix} != i__) implies #[trigger] dev.mem({p}.id(), i__) == mem0__.mem({p}.id(), i__) by {{ assert forall|b__: nat| b__ < grid_dim implies never_writes(k__, #[trigger] block_of(run__@, grid_dim as nat, b__, block_dim as nat), {p}.id(), i__) by {{ assert forall|c__: nat, p__: nat, q__: nat, t__: nat| t__ < block_dim implies !#[trigger] k__.wr(block_of(run__@, grid_dim as nat, b__, block_dim as nat), c__, p__, q__, t__, {p}.id(), i__) by {{ assert(Self::{cell}(b__, t__)); }} }} }} }}"
             )));
         }
     }
@@ -802,7 +802,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             "forall|i__: int| #![trigger final(dev).mem({b}.id(), i__)] final(dev).mem({b}.id(), i__) == old(dev).mem({b}.id(), i__)"
         )));
         post_proofs.push(em.parse(&format!(
-            "{{ assert forall|i__: int| #[trigger] dev.mem({b}.id(), i__) == mem0__.mem({b}.id(), i__) by {{ assert forall|b__: nat| b__ < grid_dim implies never_writes(k, #[trigger] block_of(run__@, grid_dim as nat, b__, block_dim as nat), {b}.id(), i__) by {{}} }} }}"
+            "{{ assert forall|i__: int| #[trigger] dev.mem({b}.id(), i__) == mem0__.mem({b}.id(), i__) by {{ assert forall|b__: nat| b__ < grid_dim implies never_writes(k__, #[trigger] block_of(run__@, grid_dim as nat, b__, block_dim as nat), {b}.id(), i__) by {{}} }} }}"
         )));
     }
     // Asynchronous copies: the kernel says that it issues them, and has a name for what
@@ -826,9 +826,9 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
     let launch_body = quote! {
         let ghost mem0__ = *dev;
         #(#shared_allocs)*
-        let k = #name { #(#param_names,)* #(#shared_inits,)* };
+        let k__ = #name { #(#param_names,)* #(#shared_inits,)* };
         let ghost before__ = *dev;
-        let run__ = launch_grid_v(dev, &k, grid_dim, block_dim);
+        let run__ = launch_grid_v(dev, &k__, grid_dim, block_dim);
         proof {
             #(#post_proofs)*
         }
