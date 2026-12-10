@@ -6,8 +6,9 @@
 
 use crate::infer::{Inferred, Level, Mode, Protocol, Sched, SpecQueries, TH, item_len, sched_len};
 use crate::kernel::{Error, Kernel, ParamKind};
+use crate::mma::Sig;
 use crate::sym::{self, Names, Sym, add, int};
-use crate::values::Step;
+use crate::values::{Output, Step, Store};
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use verus_syn::visit::{self, Visit};
@@ -575,7 +576,18 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             let decl_vars: String = vars.iter().map(|v| format!(", {}: int", v)).collect();
             let p = format_ident!("{}", s.buf);
             let cell = format_ident!("{}_cell", s.buf);
-            let holds = format_ident!("{}_holds", s.buf);
+            // The stores of a thread to this buffer (several of one block phase are stores
+            // to different cells, gpu/rfcs/0012): one name asks `launch` about the cells of
+            // all of them, and each has its lemma.
+            let group: Vec<&Output> =
+                plan.outputs.iter().filter(|x| plan.stores[x.store].buf == s.buf).collect();
+            let first_of_group = std::ptr::eq(group[0], o);
+            let last_of_group = std::ptr::eq(group[group.len() - 1], o);
+            let holds = if group.len() == 1 {
+                format_ident!("{}_holds", s.buf)
+            } else {
+                format_ident!("{}_holds_{}", s.buf, s.site)
+            };
             let conj = |f: &dyn Fn(&Sym) -> String| -> String {
                 if o.stored.is_empty() {
                     "true".to_string()
@@ -673,18 +685,33 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             steps.push('}');
             let steps = em.parse(&steps);
             let line = proto.sites[s.site].span.start().line;
-            let cell_doc = format!(
-                " A name for the cell of `{}` that thread `t__` of block `b__` stores to{} (line {} of the kernel): `assert` it to ask the postcondition of `launch` about that cell.",
-                s.buf,
-                if vars.is_empty() { "" } else { " in one iteration" },
-                line
-            );
+            let cell_doc = if group.len() == 1 {
+                format!(
+                    " A name for the cell of `{}` that thread `t__` of block `b__` stores to{} (line {} of the kernel): `assert` it to ask the postcondition of `launch` about that cell.",
+                    s.buf,
+                    if vars.is_empty() { "" } else { " in one iteration" },
+                    line
+                )
+            } else {
+                let lines: Vec<String> = group
+                    .iter()
+                    .map(|x| proto.sites[plan.stores[x.store].site].span.start().line.to_string())
+                    .collect();
+                format!(
+                    " A name for the cells of `{}` that thread `t__` of block `b__` stores to (lines {} of the kernel): `assert` it to ask the postcondition of `launch` about those cells.",
+                    s.buf,
+                    lines.join(", ")
+                )
+            };
+            if first_of_group {
+                value_fns.push(quote! {
+                    #[doc = #cell_doc]
+                    pub open spec fn #cell(b__: nat, t__: nat #(, #var_idents: int)*) -> bool {
+                        true
+                    }
+                });
+            }
             value_fns.push(quote! {
-                #[doc = #cell_doc]
-                pub open spec fn #cell(b__: nat, t__: nat #(, #var_idents: int)*) -> bool {
-                    true
-                }
-
                 /// The cell on the device after the launch, for thread `t__` of block `l__`: the
                 /// store of the thread, the stores of earlier phases that its value was loaded
                 /// from, and Condition 1 between blocks. `mem0__` is the device before.
@@ -737,26 +764,165 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             post_proofs.push(em.parse(&format!(
                 "{{ assert forall|b__: nat, t__: nat{decl_vars}| #[trigger] Self::{cell}(b__, t__{call_vars}) && b__ < grid_dim && t__ < block_dim && ({st}) implies {fo}dev.mem({p}.id(), {ix}){fc} == {va} by {{ {call} }} }}"
             )));
-            // A cell of the buffer that no thread stores to holds what it held. (For a store
-            // in a loop this is not said yet.)
-            if !vars.is_empty() {
+            // A cell of the buffer that no thread stores to holds what it held: said once
+            // for the buffer, of the cells of all its stores. (For a store in a loop this is
+            // not said yet, nor for a buffer with a store whose cell is not derived.)
+            let all: Vec<&Store> = plan.stores.iter().filter(|x| x.buf == s.buf).collect();
+            if !last_of_group
+                || all.len() != group.len()
+                || all.iter().any(|x| !x.binders.is_empty())
+            {
                 continue;
             }
-            let guards = |mem: &str| -> String {
-                if s.guards.is_empty() {
+            let guards = |x: &Store, mem: &str| -> String {
+                if x.guards.is_empty() {
                     "true".to_string()
                 } else {
-                    plain(s.guards.iter().map(&host).collect::<Vec<_>>().join(" && "), mem)
+                    plain(x.guards.iter().map(&host).collect::<Vec<_>>().join(" && "), mem)
                 }
             };
-            let (gd, ix) = (guards("(*old(dev))"), plain(host(&s.index), "(*old(dev))"));
+            // of the thread `t__` of block `b__` under the name of the cells: no store of it
+            // is to cell `i__`
+            let elsewhere = |mem: &str| -> String {
+                let named = format!("Self::{cell}(b__, t__) && b__ < grid_dim && t__ < block_dim");
+                match all.as_slice() {
+                    [x] => format!(
+                        "{named} && ({}) ==> {} != i__",
+                        guards(x, mem),
+                        plain(host(&x.index), mem)
+                    ),
+                    several => {
+                        let each: Vec<String> = several
+                            .iter()
+                            .map(|x| {
+                                format!(
+                                    "(({}) ==> {} != i__)",
+                                    guards(x, mem),
+                                    plain(host(&x.index), mem)
+                                )
+                            })
+                            .collect();
+                        format!("{named} ==> {}", each.join(" && "))
+                    }
+                }
+            };
+            let other = elsewhere("(*old(dev))");
             post_clauses.push(em.parse(&format!(
-                "forall|i__: int| #![trigger final(dev).mem({p}.id(), i__)] (forall|b__: nat, t__: nat| #![trigger Self::{cell}(b__, t__)] Self::{cell}(b__, t__) && b__ < grid_dim && t__ < block_dim && ({gd}) ==> {ix} != i__) ==> final(dev).mem({p}.id(), i__) == old(dev).mem({p}.id(), i__)"
+                "forall|i__: int| #![trigger final(dev).mem({p}.id(), i__)] (forall|b__: nat, t__: nat| #![trigger Self::{cell}(b__, t__)] {other}) ==> final(dev).mem({p}.id(), i__) == old(dev).mem({p}.id(), i__)"
             )));
-            let (gd, ix) = (guards("mem0__"), plain(host(&s.index), "mem0__"));
+            let other = elsewhere("mem0__");
             post_proofs.push(em.parse(&format!(
-                "{{ assert forall|i__: int| (forall|b__: nat, t__: nat| #![trigger Self::{cell}(b__, t__)] Self::{cell}(b__, t__) && b__ < grid_dim && t__ < block_dim && ({gd}) ==> {ix} != i__) implies #[trigger] dev.mem({p}.id(), i__) == mem0__.mem({p}.id(), i__) by {{ assert forall|b__: nat| b__ < grid_dim implies never_writes(k__, #[trigger] block_of(run__@, grid_dim as nat, b__, block_dim as nat), {p}.id(), i__) by {{ assert forall|c__: nat, p__: nat, q__: nat, t__: nat| t__ < block_dim implies !#[trigger] k__.wr(block_of(run__@, grid_dim as nat, b__, block_dim as nat), c__, p__, q__, t__, {p}.id(), i__) by {{ assert(Self::{cell}(b__, t__)); }} }} }} }}"
+                "{{ assert forall|i__: int| (forall|b__: nat, t__: nat| #![trigger Self::{cell}(b__, t__)] {other}) implies #[trigger] dev.mem({p}.id(), i__) == mem0__.mem({p}.id(), i__) by {{ assert forall|b__: nat| b__ < grid_dim implies never_writes(k__, #[trigger] block_of(run__@, grid_dim as nat, b__, block_dim as nat), {p}.id(), i__) by {{ assert forall|c__: nat, p__: nat, q__: nat, t__: nat| t__ < block_dim implies !#[trigger] k__.wr(block_of(run__@, grid_dim as nat, b__, block_dim as nat), c__, p__, q__, t__, {p}.id(), i__) by {{ assert(Self::{cell}(b__, t__)); }} }} }} }}"
             )));
+        }
+    }
+    // ---- the multiply-accumulates of the tensor cores (gpu/rfcs/0012) --------------------
+    // For each whose words the kernel states of every lane: the word of a thread, the
+    // element of the result as the device's function of the words of the warp, the lemma
+    // that the model's result is that, and in `mma_inv` what every lane supplies.
+    let mut mma_fns = Vec::new();
+    if let Ok(plan) = &inferred.values {
+        let binders = &proto.binders;
+        let var_name = |v: usize| binders[v].name.clone();
+        // in the kernel, for the launch `l` and the warp `warp` (where an instruction is and
+        // under which conditions is the same for every lane of a warp: no thread is named)
+        let names = Names {
+            launch: "l",
+            tid: "(warp * 32)",
+            warp: Some("warp"),
+            var: &var_name,
+            param_prefix: "self.",
+        };
+        let mut said: Vec<String> = Vec::new();
+        for m in &plan.mmas {
+            let Some(words) = &m.words else { continue };
+            let sig = Sig::of(kernel, m.id, words);
+            let line = m.span.start().line;
+            let params: Vec<TokenStream> = sig
+                .params()
+                .iter()
+                .map(|(n, ty)| format!("{}: {}", n, ty).parse().expect("a parameter"))
+                .collect();
+            let word = format_ident!("{}", sig.item("word"));
+            let word_body = em.parse(&sig.word_body(words));
+            let doc = format!(
+                " Word `slot__` of what thread `tid__` supplies to the multiply-accumulate at line {} of the kernel: registers 0 to 3 of A, 4 and 5 of B, and in 6 to 9 the bits of its four elements of C. A buffer is a function of the cell.",
+                line
+            );
+            mma_fns.push(quote! {
+                #[doc = #doc]
+                pub open spec fn #word(#(#params,)* tid__: nat, slot__: nat) -> u32 {
+                    #word_body
+                }
+            });
+            for (what, last, ty, body) in sig.layout() {
+                let f = format_ident!("{}", sig.item(what));
+                let last: TokenStream = last.parse().expect("parameters");
+                let ty = format_ident!("{}", ty);
+                let body = em.parse(&body);
+                let doc = match what {
+                    "d" => {
+                        " Element (r__, j__) of what that multiply-accumulate computes in warp `warp__`: the device's function of row r__ of A, column j__ of B and C[r__][j__], each taken from the lane and the register that hold it (PTX's layout of the fragments)."
+                    }
+                    "a" => " Element (r__, k__) of its A: one half of a register of a lane.",
+                    "b" => " Element (k__, j__) of its B: one half of a register of a lane.",
+                    _ => " Element (r__, j__) of its C: the float whose bits a lane supplies.",
+                };
+                mma_fns.push(quote! {
+                    #[doc = #doc]
+                    pub open spec fn #f(#(#params,)* warp__: nat, #last) -> #ty {
+                        #body
+                    }
+                });
+            }
+            let (prefix, args) = sig.prefix();
+            let prefix = sym::expand(&prefix, &args, &names);
+            let pos = match m.pos.as_int() {
+                Some(k) => k.to_string(),
+                None => format!("(({}) as nat)", sym::verus(&m.pos, &names)),
+            };
+            let guards: Vec<String> = m.guards.iter().map(|g| sym::verus(g, &names)).collect();
+            let when: Vec<Expr> = guards.iter().map(|g| em.parse(g)).collect();
+            let all = em.parse(&format!(
+                "forall|lane: nat, slot: nat| lane < 32 && slot < 10 ==> self.mma_inv(l, warp, {pos}, lane, slot, #[trigger] l.run.mma_operand(warp, {pos}, lane, slot))"
+            ));
+            let computed = em.parse(&format!(
+                "mma_d(l.run, warp, {pos}, r, j) == Self::{}({prefix}warp, r, j)",
+                sig.item("d")
+            ));
+            let proof = em.parse(&sig.kept_proof(&prefix, &pos));
+            let kept = format_ident!("{}", sig.item("kept"));
+            let doc = format!(
+                " Every lane of the warp supplied what `mma_inv` says (the model gives this to a lane after the instruction): the device then computed `{}`.",
+                sig.item("d")
+            );
+            mma_fns.push(quote! {
+                #[doc = #doc]
+                pub proof fn #kept(&self, l: Launch, warp: nat, r: int, j: int)
+                    requires
+                        0 <= r < 16,
+                        0 <= j < 8,
+                        #(#when,)*
+                        #all,
+                    ensures
+                        #computed,
+                #proof
+            });
+            let when: String = guards.iter().map(|g| format!(" && {}", g)).collect();
+            said.push(format!(
+                "(pos == {pos}{when} ==> v == Self::{}({prefix}warp * 32 + lane, slot))",
+                sig.item("word")
+            ));
+        }
+        if !said.is_empty() {
+            let body = em.parse(&said.join(" && "));
+            value_impls.push(quote! {
+                /// What every lane supplies to a multiply-accumulate: each lane proves it of
+                /// its own ten words and may assume it of the words of the other lanes.
+                open spec fn mma_inv(&self, l: Launch, warp: nat, pos: nat, lane: nat, slot: nat, v: u32) -> bool {
+                    #body
+                }
+            });
         }
     }
     // What the author states of a block (`crate::ensures`).
@@ -884,6 +1050,8 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             #(#sched_fns)*
 
             #(#value_fns)*
+
+            #(#mma_fns)*
 
             #(#copy_fns)*
 

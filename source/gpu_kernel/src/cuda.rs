@@ -532,6 +532,16 @@ pub fn emit(kernel: &Kernel) -> Result<String, Vec<Error>> {
                 .to_string(),
         )]);
     }
+    if crate::infer::has_mma(&kernel.body) {
+        // The reference reads a multiply-accumulate as `mma_sync` of CUDA's `wmma` interface,
+        // on fragments that `load_matrix_sync` or `fill_fragment` filled. A kernel in this
+        // syntax fills its registers itself, in PTX's layout: that has no form it reads.
+        return Err(vec![Error::new(
+            kernel.name.span(),
+            "a kernel with a tensor-core multiply-accumulate has no CUDA twin: the reference reads `mma_sync` on `wmma` fragments, not registers that the kernel fills itself"
+                .to_string(),
+        )]);
+    }
     let mut p = Printer { kernel, errors: Vec::new(), uses_reduce: false, floats: Vec::new() };
     let cell = |c: Cell| match c {
         Cell::U32 => "unsigned int",

@@ -60,6 +60,7 @@
 //!                                 inside a barrier loop `entry + (v - lo) * per_iteration`
 
 use crate::kernel::{Error, Kernel, Missing, ParamKind};
+use crate::mma::{self, Mma};
 use crate::sym::{
     self, CmpOp, F, FOp, Names, Sym, Ty, WrapOp, add, bits, cmp, flt, int, ite, mul, not, of_bits,
     simp, sub,
@@ -97,6 +98,8 @@ pub enum Ev {
     Shfl,
     ShflXor,
     Reduce,
+    /// `mma_bf16(c, a, b)`: the multiply-accumulate of the tensor cores (gpu/rfcs/0012)
+    Mma,
 }
 
 impl Ev {
@@ -115,6 +118,7 @@ impl Ev {
             Ev::Shfl => "WarpEv::Shfl",
             Ev::ShflXor => "WarpEv::ShflXor",
             Ev::Reduce => "WarpEv::Reduce",
+            Ev::Mma => "WarpEv::Mma",
         }
     }
 
@@ -125,6 +129,7 @@ impl Ev {
             Ev::Shfl => "shfl",
             Ev::ShflXor => "shfl-xor",
             Ev::Reduce => "reduce",
+            Ev::Mma => "mma",
         }
     }
 }
@@ -250,6 +255,8 @@ pub struct Protocol {
     pub quiet: BTreeSet<String>,
     /// The kernel has an operation on asynchronous copies (`Protocol::async_copies`).
     pub async_copies: bool,
+    /// The multiply-accumulates of the tensor cores, in the order of the walk.
+    pub mmas: Vec<Mma>,
 }
 
 /// The loaded values that a value mentions.
@@ -304,6 +311,12 @@ fn loads_of(p: &Protocol, out: &mut BTreeSet<Sym>) {
     }
     sched(&p.block, out);
     sched(&p.warp, out);
+    for m in &p.mmas {
+        note(&m.pos, out);
+        for g in &m.guards {
+            note(g, out);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -325,6 +338,7 @@ fn event_of(name: &str) -> Option<Ev> {
         "shfl" => Ev::Shfl,
         "shfl_xor" => Ev::ShflXor,
         "reduce_sum" => Ev::Reduce,
+        mma::CALL => Ev::Mma,
         _ => return None,
     })
 }
@@ -374,6 +388,22 @@ impl<'ast> Visit<'ast> for Levels {
 /// Whether the body of a kernel contains an operation on asynchronous copies.
 pub fn has_copies(body: &Block) -> bool {
     CopyOps::of_block(body).any()
+}
+
+/// Whether the body of a kernel contains a multiply-accumulate of the tensor cores.
+pub fn has_mma(body: &Block) -> bool {
+    struct Found(bool);
+    impl<'ast> Visit<'ast> for Found {
+        fn visit_expr_call(&mut self, c: &'ast verus_syn::ExprCall) {
+            if call_name(&c.func).as_deref() == Some(mma::CALL) {
+                self.0 = true;
+            }
+            visit::visit_expr_call(self, c);
+        }
+    }
+    let mut found = Found(false);
+    found.visit_block(body);
+    found.0
 }
 
 /// Which operations on asynchronous copies a piece of code contains.
@@ -437,13 +467,24 @@ fn local_name(e: &Expr) -> Option<String> {
     }
 }
 
+/// The local that an assignment to `e` changes: `e` itself, or the register (a local array,
+/// gpu/rfcs/0012) that `e` is an element of. (For a store, that is the name of the buffer,
+/// which is no local: nothing is kept for it that an assignment would change.)
+fn assigned_name(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Index(ix) => local_name(&ix.expr),
+        Expr::Paren(p) => assigned_name(&p.expr),
+        other => local_name(other),
+    }
+}
+
 /// The locals a piece of code may assign.
 #[derive(Default)]
 struct Assigned(HashSet<String>);
 
 impl<'ast> Visit<'ast> for Assigned {
     fn visit_expr_assign(&mut self, a: &'ast verus_syn::ExprAssign) {
-        if let Some(n) = local_name(&a.left) {
+        if let Some(n) = assigned_name(&a.left) {
             self.0.insert(n);
         }
         visit::visit_expr_assign(self, a);
@@ -451,11 +492,21 @@ impl<'ast> Visit<'ast> for Assigned {
 
     fn visit_expr_binary(&mut self, b: &'ast ExprBinary) {
         if is_assign_op(&b.op) {
-            if let Some(n) = local_name(&b.left) {
+            if let Some(n) = assigned_name(&b.left) {
                 self.0.insert(n);
             }
         }
         visit::visit_expr_binary(self, b);
+    }
+
+    // `r.set(k, v)` of vstd assigns an element of the array `r`
+    fn visit_expr_method_call(&mut self, m: &'ast verus_syn::ExprMethodCall) {
+        if m.method == "set" {
+            if let Some(n) = local_name(&m.receiver) {
+                self.0.insert(n);
+            }
+        }
+        visit::visit_expr_method_call(self, m);
     }
 
     fn visit_expr_reference(&mut self, r: &'ast verus_syn::ExprReference) {
@@ -925,6 +976,48 @@ enum Slot {
     /// A local or a parameter of type `f32`; `None` when its value is not known. (Its type
     /// is known all the same: an operation on it is one on floats.)
     Float(Option<Val>),
+    /// A register of several words (gpu/rfcs/0012): a local array.
+    Reg(Reg),
+}
+
+/// A register of several words: a fixed-size array of `u32` or of `f32`, with what each
+/// element holds if the inference knows it. It is a local of the thread like a `u32`: it is
+/// not a buffer, has no footprint and cannot race.
+#[derive(Clone, PartialEq, Debug)]
+struct Reg {
+    float: bool,
+    elems: Vec<Option<Val>>,
+}
+
+impl Reg {
+    /// What an element of a register of floats, or of integers, holds, if `v` is that.
+    fn elem(float: bool, v: Option<Val>) -> Option<Val> {
+        v.filter(|v| if float { v.ty == Ty::F32 } else { v.ty.is_int() })
+    }
+
+    fn forget(&mut self) {
+        for x in self.elems.iter_mut() {
+            *x = None;
+        }
+    }
+
+    /// The literal `e` as an index into the register.
+    fn index(&self, e: &Expr) -> Option<usize> {
+        let mut e = e;
+        while let Expr::Paren(p) = e {
+            e = &p.expr;
+        }
+        let Expr::Lit(l) = e else { return None };
+        let Lit::Int(i) = &l.lit else { return None };
+        i.base10_parse::<usize>().ok().filter(|k| *k < self.elems.len())
+    }
+}
+
+/// The length of an array type or of `[e; N]`, if it is a literal (and small: a register).
+fn register_len(len: &Expr) -> Option<usize> {
+    let Expr::Lit(l) = len else { return None };
+    let Lit::Int(i) = &l.lit else { return None };
+    i.base10_parse::<usize>().ok().filter(|n| *n <= 16)
 }
 
 type Env = Vec<HashMap<String, Slot>>;
@@ -1242,8 +1335,10 @@ impl<'k> Walker<'k> {
         for scope in self.env.iter_mut() {
             for (k, slot) in scope.iter_mut() {
                 if names.contains(k) {
-                    if let Slot::Val(v) | Slot::Float(v) = slot {
-                        *v = None;
+                    match slot {
+                        Slot::Val(v) | Slot::Float(v) => *v = None,
+                        Slot::Reg(r) => r.forget(),
+                        _ => {}
                     }
                 }
             }
@@ -1257,6 +1352,8 @@ impl<'k> Walker<'k> {
                 match slot {
                     Slot::Val(x) => *x = v.filter(|v| v.ty != Ty::F32),
                     Slot::Float(x) => *x = v.filter(|v| v.ty == Ty::F32),
+                    // (a register that is assigned as a whole: `set_reg`)
+                    Slot::Reg(r) => r.forget(),
                     Slot::LoopVar(..) | Slot::Fixed(_) => {
                         problem = Some("the variable of a counted loop cannot be assigned")
                     }
@@ -2234,14 +2331,36 @@ impl<'k> Walker<'k> {
                     }
                     return;
                 }
+                // `let x = e;` or `let x: T = e;` keeps the value; any other pattern does not.
+                let (simple, declared): (bool, Option<&Type>) = match &local.pat {
+                    Pat::Ident(p) => (p.by_ref.is_none() && p.subpat.is_none(), None),
+                    Pat::Type(pt) => match &*pt.pat {
+                        Pat::Ident(p) => (p.by_ref.is_none() && p.subpat.is_none(), Some(&*pt.ty)),
+                        _ => (false, None),
+                    },
+                    _ => (false, None),
+                };
+                let simple = simple && bound.0.len() == 1;
                 let mut value = None;
                 let mut float = false;
+                // a register: an array literal, the result of `mma_bf16`, or by its type
+                let mut register = None;
                 if let Some(init) = &mut local.init {
                     if let Some((_, div)) = &init.diverge {
                         self.unsupported(div.span(), Missing::EarlyExit, "`let ... else`");
                     }
-                    float = self.is_float(&init.expr);
-                    value = self.expr(&mut init.expr);
+                    if simple {
+                        register = self.register(&mut init.expr);
+                    }
+                    if register.is_none() {
+                        float = self.is_float(&init.expr);
+                        value = self.expr(&mut init.expr);
+                    }
+                }
+                if let (true, None, Some(Type::Array(a))) = (simple, &register, declared) {
+                    if let Some(len) = register_len(&a.len) {
+                        register = Some(Reg { float: float_type(&a.elem), elems: vec![None; len] });
+                    }
                 }
                 for n in &bound.0 {
                     if self.active.iter().any(|b| self.proto.binders[*b].exec == n) {
@@ -2254,16 +2373,11 @@ impl<'k> Walker<'k> {
                         );
                     }
                 }
-                // `let x = e;` or `let x: T = e;` keeps the value; any other pattern does not.
-                let (simple, declared): (bool, Option<&Type>) = match &local.pat {
-                    Pat::Ident(p) => (p.by_ref.is_none() && p.subpat.is_none(), None),
-                    Pat::Type(pt) => match &*pt.pat {
-                        Pat::Ident(p) => (p.by_ref.is_none() && p.subpat.is_none(), Some(&*pt.ty)),
-                        _ => (false, None),
-                    },
-                    _ => (false, None),
-                };
-                if simple && bound.0.len() == 1 {
+                if let Some(reg) = register {
+                    self.bind(bound.0[0].clone(), Slot::Reg(reg));
+                    return;
+                }
+                if simple {
                     let type_name = declared.and_then(|ty| match ty {
                         Type::Path(p) => p.path.get_ident().map(|i| i.to_string()),
                         _ => None,
@@ -2365,7 +2479,7 @@ impl<'k> Walker<'k> {
                 match self.lookup(&name)? {
                     Slot::Val(v) | Slot::Fixed(v) | Slot::Float(v) => v.clone(),
                     Slot::LoopVar(b, ty) => Some(Val { sym: Sym::Var(*b), ty: *ty }),
-                    Slot::Buf => None,
+                    Slot::Buf | Slot::Reg(_) => None,
                 }
             }
             Expr::Unary(u) => match u.op {
@@ -2444,6 +2558,16 @@ impl<'k> Walker<'k> {
                 }
             }
             Expr::Index(ix) => {
+                // an element of a register: what it holds, at a literal index
+                if let Some((_, reg)) = self.reg_of(&ix.expr) {
+                    return match reg.index(&ix.index) {
+                        Some(k) => reg.elems[k].clone(),
+                        None => {
+                            self.expr(&mut ix.index);
+                            None
+                        }
+                    };
+                }
                 let Some(buf) = self.buffer_of(&ix.expr) else {
                     self.expr(&mut ix.expr);
                     self.expr(&mut ix.index);
@@ -2649,8 +2773,25 @@ impl<'k> Walker<'k> {
                         }};
                         return None;
                     }
+                    // an element of a register
+                    if let Some((name, reg)) = self.reg_of(&ix.expr) {
+                        let v = self.expr(&mut a.right);
+                        let k = reg.index(&ix.index);
+                        if k.is_none() {
+                            self.expr(&mut ix.index);
+                        }
+                        self.set_reg_elem(&name, k, v);
+                        return None;
+                    }
                 }
-                if let Some(name) = local_name(&a.left) {
+                if let Some((name, _)) = self.reg_of(&a.left) {
+                    // a register as a whole
+                    let reg = self.register(&mut a.right);
+                    if reg.is_none() {
+                        self.expr(&mut a.right);
+                    }
+                    self.set_reg(&name, reg);
+                } else if let Some(name) = local_name(&a.left) {
                     let v = self.expr(&mut a.right);
                     self.assign(&name, v, span);
                 } else {
@@ -2663,6 +2804,16 @@ impl<'k> Walker<'k> {
             Expr::MethodCall(m) => {
                 let recv = self.expr(&mut m.receiver);
                 let args: Vec<Option<Val>> = m.args.iter_mut().map(|a| self.expr(a)).collect();
+                // a method of an array may change it (`r.set(k, v)` of vstd)
+                if let Some((name, reg)) = self.reg_of(&m.receiver) {
+                    match (m.method == "set", m.args.first(), args.get(1)) {
+                        (true, Some(k), Some(v)) if args.len() == 2 => {
+                            self.set_reg_elem(&name, reg.index(k), v.clone())
+                        }
+                        _ => self.set_reg(&name, None),
+                    }
+                    return None;
+                }
                 let op = match m.method.to_string().as_str() {
                     "wrapping_add" => WrapOp::Add,
                     "wrapping_sub" => WrapOp::Sub,
@@ -2774,6 +2925,222 @@ impl<'k> Walker<'k> {
         }
     }
 
+    // ---- registers and the multiply-accumulate of the tensor cores (gpu/rfcs/0012) -------
+
+    /// The local `e`, if it is a register: its name and what it holds.
+    fn reg_of(&self, e: &Expr) -> Option<(String, Reg)> {
+        let name = local_name(e)?;
+        match self.lookup(&name) {
+            Some(Slot::Reg(r)) => Some((name, r.clone())),
+            _ => None,
+        }
+    }
+
+    /// The register `name` is assigned as a whole: `reg`, if that is one of its kind that
+    /// the inference has; otherwise what it holds is not known.
+    fn set_reg(&mut self, name: &str, reg: Option<Reg>) {
+        for scope in self.env.iter_mut().rev() {
+            if let Some(slot) = scope.get_mut(name) {
+                if let Slot::Reg(old) = slot {
+                    match reg {
+                        Some(r) if r.float == old.float && r.elems.len() == old.elems.len() => {
+                            *old = r
+                        }
+                        _ => old.forget(),
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    /// Element `k` of the register `name` is assigned `v`. `k` is `None`: an element that
+    /// the inference does not know.
+    fn set_reg_elem(&mut self, name: &str, k: Option<usize>, v: Option<Val>) {
+        for scope in self.env.iter_mut().rev() {
+            if let Some(slot) = scope.get_mut(name) {
+                if let Slot::Reg(r) = slot {
+                    match k {
+                        Some(k) if k < r.elems.len() => r.elems[k] = Reg::elem(r.float, v),
+                        _ => r.forget(),
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    /// A register, where one is expected: an array literal, `[e; N]` with a literal `N`, a
+    /// local that is a register, the result of `mma_bf16`. `e` is lowered in place. `None`:
+    /// `e` is none of these, and is not touched.
+    fn register(&mut self, e: &mut Expr) -> Option<Reg> {
+        let span = e.span();
+        match e {
+            Expr::Paren(p) => self.register(&mut p.expr),
+            Expr::Group(g) => self.register(&mut g.expr),
+            Expr::Array(a) => {
+                // (asked of the elements as the author wrote them)
+                let float = a.elems.iter().any(|el| self.is_float(el));
+                let mut elems = Vec::new();
+                for el in a.elems.iter_mut() {
+                    let v = self.expr(el);
+                    elems.push(Reg::elem(float, v));
+                }
+                Some(Reg { float, elems })
+            }
+            Expr::Repeat(r) => {
+                let len = register_len(&r.len)?;
+                let float = self.is_float(&r.expr);
+                let v = self.expr(&mut r.expr);
+                // As the literal with that many elements: Rust's `[e; N]` is a function of
+                // the library to Verus, and kernel code calls device operations only.
+                let n = self.fresh;
+                self.fresh += 1;
+                let x = Ident::new(&format!("rep__{}", n), span);
+                let (elem, copies) = (&r.expr, std::iter::repeat_n(&x, len));
+                *e = parse_quote_spanned! {span=> ({
+                    let #x = #elem;
+                    [#(#copies),*]
+                })};
+                Some(Reg { float, elems: vec![Reg::elem(float, v); len] })
+            }
+            Expr::Path(_) => self.reg_of(e).map(|(_, reg)| reg),
+            Expr::Call(c) => {
+                let name = call_name(&c.func).filter(|n| self.lookup(n).is_none());
+                if name.as_deref() == Some(mma::CALL) { Some(self.mma(e, span)) } else { None }
+            }
+            _ => None,
+        }
+    }
+
+    /// `mma_bf16(c, a, b)`: an event of the warp schedule, and the thread's fragment of the
+    /// result.
+    ///
+    /// In the walk for values, of an instruction whose ten words can be stated of every lane
+    /// (`mma::Mma::words`), the result is, element by element, `mma_K_d` at the lane's row
+    /// and column; of any other it is four floats the inference does not know. In the last
+    /// walk the call comes with what the model asks of a lane when the kernel says what
+    /// the lanes supply (`mma_inv`): that its own ten words are that, and afterwards the
+    /// lemma that the device computed `mma_K_d` from the words of the warp.
+    fn mma(&mut self, e: &mut Expr, span: Span) -> Reg {
+        let unknown = Reg { float: true, elems: vec![None; 4] };
+        let Expr::Call(c) = e else { return unknown };
+        if c.args.len() != 3 {
+            for a in c.args.iter_mut() {
+                self.expr(a);
+            }
+            self.err(
+                span,
+                "`mma_bf16(c, a, b)` takes three registers: the lane's fragment of C (`[f32; 4]`), of A (`[u32; 4]`) and of B (`[u32; 2]`)",
+            );
+            return unknown;
+        }
+        // the operands, in the order of evaluation
+        let mut operands: Vec<Option<Reg>> = Vec::new();
+        for a in c.args.iter_mut() {
+            let reg = self.register(a);
+            if reg.is_none() {
+                self.expr(a);
+            }
+            operands.push(reg);
+        }
+        // the ten words: registers 0 to 3 of A, 4 and 5 of B, the bits of the four of C
+        let mut words: Option<Vec<Sym>> = Some(Vec::new());
+        for (which, float, len) in [(1usize, false, 4usize), (2, false, 2), (0, true, 4)] {
+            let reg = operands[which].as_ref().filter(|r| r.float == float && r.elems.len() == len);
+            for k in 0..len {
+                let word = reg
+                    .and_then(|r| r.elems[k].as_ref())
+                    .map(|v| if float { bits(v.sym.clone()) } else { v.sym.clone() });
+                match word {
+                    Some(w) => {
+                        if let Some(ws) = words.as_mut() {
+                            ws.push(w);
+                        }
+                    }
+                    None => words = None,
+                }
+            }
+        }
+        let id = self.proto.mmas.len();
+        let pos = self.c.wpc.clone();
+        let guards = self.path.clone();
+        // Is it one whose words the kernel states of every lane? Outside every loop, and
+        // where the warp is at one place of its schedule under conditions it agrees on.
+        let stated = self.value_mode
+            && self.capture
+            && self.active.is_empty()
+            && self.in_while == 0
+            && self.maybe.is_empty()
+            && pos.vars().is_empty()
+            && guards.iter().all(|g| named(g) && uniform(g, Level::Warp) && g.vars().is_empty());
+        let words = words.filter(|ws| stated && ws.iter().all(mma::expressible));
+        self.event(Ev::Mma, span);
+        let result = match &words {
+            Some(ws) => {
+                let sig = mma::Sig::of(self.kernel, id, ws);
+                let elems = (0..4).map(|k| Some(Val { sym: sig.result(k), ty: Ty::F32 })).collect();
+                Reg { float: true, elems }
+            }
+            None => unknown,
+        };
+        self.proto.mmas.push(Mma { id, span, pos, guards, words });
+
+        let th = Ident::new(TH, span);
+        let Expr::Call(c) = e else { return result };
+        let args: Vec<Expr> = c.args.iter().cloned().collect();
+        // what the kernel says of the lanes, from the walk for values
+        let (said, any) = match &self.plan {
+            Some(plan) => (
+                plan.mmas.get(id).and_then(|m| m.words.clone()),
+                plan.mmas.iter().any(|m| m.words.is_some()),
+            ),
+            None => (None, false),
+        };
+        if !any {
+            *e = parse_quote_spanned! {span=> #th.mma_bf16(#(#args),*) };
+            return result;
+        }
+        let n = self.fresh;
+        self.fresh += 1;
+        let name = |what: &str| Ident::new(&format!("mma_{}__{}", what, n), span);
+        let (mc, ma, mb, md, l, t) =
+            (name("c"), name("a"), name("b"), name("d"), name("l"), name("t"));
+        let (c_arg, a_arg, b_arg) = (&args[0], &args[1], &args[2]);
+        let (hints, kept) = match &said {
+            Some(ws) => {
+                let lemma = Ident::new(&format!("mma_{}_kept", id), span);
+                // what the lane received: the device's function of what the 32 lanes supplied
+                let calls: Vec<proc_macro2::TokenStream> = (0..4usize)
+                    .map(|k| {
+                        let k = proc_macro2::Literal::usize_unsuffixed(k);
+                        quote::quote_spanned! {span=>
+                            self.#lemma(#l, #t / 32, mma_row(#t % 32, #k), mma_col(#t % 32, #k));
+                        }
+                    })
+                    .collect();
+                (self.product_hints(ws, span), quote::quote_spanned! {span=> proof { #(#calls)* } })
+            }
+            None => (proc_macro2::TokenStream::new(), proc_macro2::TokenStream::new()),
+        };
+        *e = parse_quote_spanned! {span=> ({
+            let #mc = #c_arg;
+            let #ma = #a_arg;
+            let #mb = #b_arg;
+            let ghost #l = #th@.launch;
+            let ghost #t = #th@.tid;
+            proof {
+                assert(#t == (#t / 32) * 32 + #t % 32);
+                #hints
+                assert forall|s__: nat| s__ < 10 implies #th@.mma_ok(#th@.lane(), s__, #[trigger] mma_word(#mc, #ma, #mb, s__)) by {}
+            }
+            let #md = #th.mma_bf16(#mc, #ma, #mb);
+            #kept
+            #md
+        })};
+        result
+    }
+
     // ---- floats (gpu/rfcs/0011) -----------------------------------------------------------
 
     /// Is `e`, as the author wrote it, a float? Asked of an expression before it is lowered:
@@ -2791,9 +3158,10 @@ impl<'k> Walker<'k> {
                 },
                 None => false,
             },
-            Expr::Index(ix) => {
-                self.buffer_of(&ix.expr).is_some_and(|b| self.kernel.is_float_buf(&b))
-            }
+            Expr::Index(ix) => match self.reg_of(&ix.expr) {
+                Some((_, reg)) => reg.float,
+                None => self.buffer_of(&ix.expr).is_some_and(|b| self.kernel.is_float_buf(&b)),
+            },
             Expr::Unary(u) => matches!(u.op, UnOp::Neg(_)) && self.float_in(&u.expr, inner),
             Expr::Binary(b) => {
                 matches!(
@@ -2993,6 +3361,35 @@ impl<'k> Walker<'k> {
             Expr::Binary(b) => {
                 if !(self.is_float(&b.left) || self.is_float(&b.right)) {
                     return None;
+                }
+                // a compound assignment to an element of a register of floats, as to a local
+                if let (true, Expr::Index(ix)) = (is_assign_op(&b.op), &*b.left) {
+                    if let Some((name, reg)) = self.reg_of(&ix.expr).filter(|(_, r)| r.float) {
+                        let op = match &b.op {
+                            BinOp::AddAssign(_) => Some(FOp::Add),
+                            BinOp::SubAssign(_) => Some(FOp::Sub),
+                            BinOp::MulAssign(_) => Some(FOp::Mul),
+                            BinOp::DivAssign(_) => Some(FOp::Div),
+                            _ => None,
+                        };
+                        let k = reg.index(&ix.index);
+                        let right = self.expr(&mut b.right);
+                        let (Some(op), Some(k)) = (op, k) else {
+                            self.set_reg(&name, None);
+                            self.unsupported(
+                                span,
+                                Missing::FloatOperation,
+                                "this compound assignment to an element of a register of floats (the model names `+`, `-`, `*` and `/`, and the element is one at a literal index; otherwise write `r[i] = r[i] + v`)",
+                            );
+                            return Some(None);
+                        };
+                        let new = Self::float_op(op, vec![reg.elems[k].clone(), right]);
+                        self.set_reg_elem(&name, Some(k), new);
+                        let f = Ident::new(op.exec(), span);
+                        let (left, right) = (&b.left, &b.right);
+                        *e = parse_quote_spanned! {span=> #left = #f(#left, #right) };
+                        return Some(None);
+                    }
                 }
                 // (a compound assignment to a cell is refused where every such store is)
                 if is_assign_op(&b.op) && local_name(&b.left).is_none() {
@@ -3195,11 +3592,28 @@ impl<'k> Walker<'k> {
                         return None;
                     }
                 }
+                // an element of a register: what it holds then is not followed
+                if let Expr::Index(ix) = &mut *b.left {
+                    if let Some((name, reg)) = self.reg_of(&ix.expr) {
+                        let k = reg.index(&ix.index);
+                        if k.is_none() {
+                            self.expr(&mut ix.index);
+                        }
+                        self.expr(&mut b.right);
+                        self.set_reg_elem(&name, k, None);
+                        return None;
+                    }
+                }
                 let Some(name) = local_name(&b.left) else {
                     self.expr(&mut b.left);
                     self.expr(&mut b.right);
                     return None;
                 };
+                if self.reg_of(&b.left).is_some() {
+                    self.expr(&mut b.right);
+                    self.set_reg(&name, None);
+                    return None;
+                }
                 let old = match self.lookup(&name) {
                     Some(Slot::Val(v)) => v.clone(),
                     _ => None,
@@ -3266,6 +3680,8 @@ impl<'k> Walker<'k> {
                     Ev::Sync | Ev::WarpSync => 0,
                     Ev::Reduce => 1,
                     Ev::Shfl | Ev::ShflXor => 2,
+                    // (not one of the names of this arm: `Walker::mma`)
+                    Ev::Mma => 3,
                 };
                 if !arity(n, c, &mut self.errors) {
                     return None;
@@ -3321,6 +3737,11 @@ impl<'k> Walker<'k> {
                         #call
                     }}
                 };
+                None
+            }
+            Some(mma::CALL) => {
+                // (its result, a register, is of use where one is expected: `register`)
+                self.mma(e, span);
                 None
             }
             Some(q @ ("cp_async" | "cp_async_commit" | "cp_async_wait")) => {
@@ -3408,6 +3829,29 @@ impl<'k> Walker<'k> {
                                 None => Slot::Float(None),
                             },
                             (Slot::Float(_), _) => Slot::Float(None),
+                            (Slot::Reg(x), Some(Slot::Reg(y)))
+                                if x.float == y.float && x.elems.len() == y.elems.len() =>
+                            {
+                                let elems =
+                                    x.elems
+                                        .into_iter()
+                                        .zip(&y.elems)
+                                        .map(|(a, b)| match (a, b, cond) {
+                                            (Some(a), Some(b), _) if a == *b => Some(a),
+                                            (Some(a), Some(b), Some(c)) => Ty::unify(a.ty, b.ty)
+                                                .map(|ty| Val {
+                                                    sym: ite(c.clone(), a.sym, b.sym.clone()),
+                                                    ty,
+                                                }),
+                                            _ => None,
+                                        })
+                                        .collect();
+                                Slot::Reg(Reg { float: x.float, elems })
+                            }
+                            (Slot::Reg(mut x), _) => {
+                                x.forget();
+                                Slot::Reg(x)
+                            }
                             (other, _) => other,
                         };
                         (k, merged)

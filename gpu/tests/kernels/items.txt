@@ -119,6 +119,8 @@ KV22     rejected values/tiles_wrong_invariant.rs
 KV23     verifies values/fold.rs
 KV24     verifies values/relay.rs
 KV25     rejected values/old_of_shared.rs
+KV26     verifies values/two_cells.rs
+KV27     rejected values/two_cells_wrong_claim.rs
 # ---- floats: buffers of `f32` cells and the operations on floats (RFC 0011). A host learns which operations of the device were applied to which values, in which order; a comparison of floats is a condition by its name in the model (`flt`), also of a branch with a barrier; a shuffle of a float carries its bits; a condition on a local that an invariant names chooses a value and is no condition of the protocol
 KFP1     verifies floats/saxpy.rs
 KFP2     rejected floats/saxpy_other_order.rs
@@ -153,6 +155,18 @@ KC8      rejected copies/peer_load_no_barrier.rs
 KC9      rejected copies/tiles_reuse_early.rs
 KC10     rejected copies/long_flight.rs
 KC11     rejected copies/conditional_commit.rs
+# ---- tensor: the multiply-accumulate of the tensor cores (`mma_bf16`, RFC 0012) on registers that the kernel fills. Checked: every lane of a complete warp executes it, and every lane supplies what the kernel says every lane supplies; outside loops the host learns an element of the result as the device's function of a row, a column and a cell. No twin: the reference reads `mma_sync` on `wmma` fragments, not registers that a kernel fills itself
+KM1      verifies tensor/tile.rs
+KM2      rejected tensor/tile_other_row.rs
+KM3      rejected tensor/short_warp.rs
+KM4      rejected tensor/lane_guarded.rs
+KM5      verifies tensor/in_place.rs
+KM6      verifies tensor/chained.rs
+KM7      verifies tensor/flagged.rs
+KM8      verifies tensor/elements.rs
+KM9      verifies tensor/looped.rs
+KM10     verifies tensor/two_warps.rs
+KM11     rejected tensor/exit_before.rs
 # ---- unsupported: rejected by name (gpu/x capabilities)
 KU1      rejected unsupported/while_barrier.rs
 KU2      rejected unsupported/early_return.rs
