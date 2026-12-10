@@ -1,6 +1,6 @@
 // BN2 rejected. A conversion is named, not computed: the host of bp1_packed_output.rs cannot
 // conclude which pattern the upper half of out[1] is (2.0f * 2.0f + 4.0f is 8.0f, whose BF16
-// pattern is 0x4100, and the proposal does not say so).
+// pattern is 0x4100, and the model does not say so).
 use crate::gpu::*;
 use vstd::prelude::*;
 

@@ -1,11 +1,12 @@
 # RFC 0012: the tensor-core multiply-accumulate in the kernel syntax
 
-Status: proposed (2026-12-10). Nothing of it is in the expansion (`source/gpu_kernel`). It
-has two parts. The first changes nothing in the trusted model: a target written by hand and
-two rejected variants are items of the model (`TS1`, `TSN1`, `TSN2` in
-`gpu/tests/model/tensor_syntax`). The second proposes one addition to the trusted model, the
-conversions between `f32` and BF16, as a copy of the model with one block added and six items
-(`gpu/proto/bf16`). Six choices at the end are the maintainer's.
+Status: accepted by the maintainer (2026-12-10), with all six choices at the end as proposed.
+It has two parts. The first changes nothing in the trusted model, and nothing of it is in
+the expansion (`source/gpu_kernel`) yet: a target written by hand and two rejected variants
+are items of the model (`TS1`, `TSN1`, `TSN2` in `gpu/tests/model/tensor_syntax`). The
+second is one addition to the trusted model, the conversions between `f32` and BF16. It is
+in the model (`gpu/lib/gpu.rs`, `gpu/ASSUMPTIONS.md`) as it was proposed, and its six items
+are items of the model (`gpu/tests/model/bf16`).
 
 ## The question
 
@@ -167,8 +168,7 @@ matrix view once, in an `ensures` of the kernel with its proof (RFC 0007, kind B
 
 The result of one multiply-accumulate is `f32`. An attention kernel feeds it, after the
 softmax, into the next one as a 16-bit multiplicand, and writes its output as 16 bits. Both
-need the device's conversion, which the model does not have. The proposal is the block
-marked in `gpu/proto/bf16/gpu_bf16.rs`, which is otherwise the model:
+need the device's conversion. The block that was proposed, and is in the model now:
 
 ```rust
 /// `cvt.rn.bf16.f32` (CUDA's `__float2bfloat16`): the BF16 value nearest to a float, as its pattern.
@@ -181,7 +181,7 @@ pub fn bf16_to_f(h: u32) -> (r: f32)  requires h <= 0xffff  ensures r == f32_of_
 pub proof fn lemma_bf16_is_16_bits(x: f32)  ensures bf16_of_f32(x) <= 0xffff
 ```
 
-What would be trusted:
+What is trusted:
 
 - that each conversion is a function of its operand, as for every float operation of the
   model;
@@ -223,7 +223,9 @@ kernel of this RFC fills its registers itself. How its twin is to be
 printed, and whether the reference reads it, is to be found out in stage 1; until then such
 a case has no twin.
 
-## For the maintainer to decide
+## What the maintainer decided
+
+Every choice as proposed (2026-12-10).
 
 1. **How a register is written.** Proposed: a fixed-size array, an array literal, a literal
    index. The alternative, four scalars and a call with ten arguments, needs nothing new in
@@ -237,7 +239,7 @@ a case has no twin.
    changing what a host may conclude.
 4. **Several stores of one thread to one buffer.** Proposed: followed when Verus shows the
    cells to differ, and one name `NAME::BUF_cell(b, t)` for all of them.
-5. **The conversions.** Proposed: accept the block of `gpu/proto/bf16/gpu_bf16.rs` as it is,
+5. **The conversions.** Proposed: accept the block as it is,
    without a law. The alternatives: with the law above, or not before a kernel needs them.
 6. **Which 16-bit format.** Proposed: BF16 only, which is what the model has. Half precision
    would be a further addition of the same shape, proposed when it is wanted.

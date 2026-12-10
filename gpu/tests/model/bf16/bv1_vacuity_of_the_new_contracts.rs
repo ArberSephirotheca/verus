@@ -1,4 +1,4 @@
-// BV1  PROBES: is a contract of the proposal contradictory, or does it prove too much?
+// BV1  PROBES: is a contract of the conversions contradictory, or does it prove too much?
 //      -> rejected
 //
 // Each function uses the new operations under their preconditions. Every assertion marked

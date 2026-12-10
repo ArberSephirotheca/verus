@@ -1527,6 +1527,79 @@ pub fn f_lt(a: f32, b: f32) -> (r: bool)
     a < b
 }
 
+// ---- 16-bit floats: the conversions between f32 and BF16 (RFC 0012) -------------------------
+//
+// A BF16 value is a pattern of 16 bits (PTX ISA, "bf16 data format": "a 16-bit floating point
+// format with 8 bits for exponent and 7 bits for mantissa"). It is kept in a u32, two to a
+// register, the first in the lower half: that is how the tensor-core primitive reads its
+// multiplicands (`half`). The two conversions of the device are functions of their operand:
+// the result is named, not computed, like the operations above. No law relates them: nothing
+// says that a float survives the way to 16 bits and back, nor which pattern a number has.
+
+/// `cvt.rn.bf16.f32` (CUDA's `__float2bfloat16`): the BF16 value nearest to a float, as its
+/// pattern.
+pub uninterp spec fn bf16_of_f32(x: f32) -> u32;
+
+/// `cvt.f32.bf16` (CUDA's `__bfloat162float`): the float that a BF16 pattern stands for.
+pub uninterp spec fn f32_of_bf16(h: u32) -> f32;
+
+/// ASSUMED: the result of the conversion has 16 bits.
+#[verifier::external_body]
+pub proof fn lemma_bf16_is_16_bits(x: f32)
+    ensures
+        bf16_of_f32(x) <= 0xffff,
+{
+}
+
+#[verifier::external_body]
+pub fn f_to_bf16(x: f32) -> (r: u32)
+    ensures
+        r == bf16_of_f32(x),
+        r <= 0xffff,
+    opens_invariants none
+{
+    unimplemented!()
+}
+
+#[verifier::external_body]
+pub fn bf16_to_f(h: u32) -> (r: f32)
+    requires
+        h <= 0xffff,  // OBL[bf16-pattern: a BF16 value is a pattern of 16 bits: take one half of the register]
+    ensures
+        r == f32_of_bf16(h),
+    opens_invariants none
+{
+    unimplemented!()
+}
+
+/// Two 16-bit elements in one register, the first in the lower half.
+pub open spec fn pack16(lo: u32, hi: u32) -> u32 {
+    (lo & 0xffff) | ((hi & 0xffff) << 16)
+}
+
+/// Proved, not assumed: `half` reads back what `pack16` put there.
+pub proof fn lemma_half_of_pack16(lo: u32, hi: u32)
+    ensures
+        half(pack16(lo, hi), 0) == lo & 0xffff,
+        half(pack16(lo, hi), 1) == hi & 0xffff,
+        lo <= 0xffff ==> half(pack16(lo, hi), 0) == lo,
+        hi <= 0xffff ==> half(pack16(lo, hi), 1) == hi,
+{
+    assert(((lo & 0xffff) | ((hi & 0xffff) << 16)) & 0xffff == lo & 0xffff) by (bit_vector);
+    assert(((lo & 0xffff) | ((hi & 0xffff) << 16)) >> 16 == hi & 0xffff) by (bit_vector);
+    assert(lo <= 0xffff ==> lo & 0xffff == lo) by (bit_vector);
+    assert(hi <= 0xffff ==> hi & 0xffff == hi) by (bit_vector);
+}
+
+/// Proved, not assumed: a half of a register is a pattern of 16 bits.
+pub proof fn lemma_half_is_16_bits(w: u32, e: nat)
+    ensures
+        half(w, e) <= 0xffff,
+{
+    assert(w & 0xffff <= 0xffff) by (bit_vector);
+    assert(w >> 16 <= 0xffff) by (bit_vector);
+}
+
 /// `__float_as_uint(x)`: the bits of a float32, to keep it in a `Buf` (whose cells are u32).
 #[verifier::external_body]
 pub fn float_as_uint(x: f32) -> (r: u32)

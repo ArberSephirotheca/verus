@@ -240,5 +240,15 @@ FN3      rejected typed_cells/fn3_barrier_under_a_loaded_float.rs
 TS1      verifies tensor_syntax/ts1_expansion_target_tile.rs
 TSN1     rejected tensor_syntax/tsn1_registers_exchanged.rs
 TSN2     rejected tensor_syntax/tsn2_host_claims_another_row.rs
+# ---- 16-bit floats (RFC 0012): the conversions between f32 and BF16 (`f_to_bf16`, `bf16_to_f`), named and not computed, with no law between them
+# ---- accepted: 16-bit output (two conversions packed into a cell, and a host that learns which float went into which half); 16-bit input (one half of a cell read as a float)
+BP1      verifies bf16/bp1_packed_output.rs
+BP2      verifies bf16/bp2_bf16_input.rs
+# ---- rejected: no law relates the two conversions; a conversion is named, not computed; the conversion from 16 bits takes one half of a register
+BN1      rejected bf16/bn1_no_round_trip.rs
+BN2      rejected bf16/bn2_not_a_pattern.rs
+BN3      rejected bf16/bn3_whole_register.rs
+# ---- probes: the new contracts are not contradictory and do not prove too much
+BV1      rejected bf16/bv1_vacuity_of_the_new_contracts.rs
 # ---- the template for a new kernel written against the model: commented step by step, and checked like every item so that it stays true
 TPL      verifies template/kernel_template.rs

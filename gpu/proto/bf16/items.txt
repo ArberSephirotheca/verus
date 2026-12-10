@@ -1,9 +1,0 @@
-# ---- accepted: 16-bit output (two conversions packed into a cell, and a host that learns which float went into which half); 16-bit input (one half of a cell read as a float)
-BP1      verifies bp1_packed_output.rs
-BP2      verifies bp2_bf16_input.rs
-# ---- rejected: no law relates the two conversions; a conversion is named, not computed; the conversion from 16 bits takes one half of a register
-BN1      rejected bn1_no_round_trip.rs
-BN2      rejected bn2_not_a_pattern.rs
-BN3      rejected bn3_whole_register.rs
-# ---- probes: the new contracts are not contradictory and do not prove too much
-BV1      rejected bv1_vacuity_of_the_new_contracts.rs
