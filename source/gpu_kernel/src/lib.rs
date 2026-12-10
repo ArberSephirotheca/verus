@@ -1266,6 +1266,46 @@ mod tests {
         assert_eq!(errors, ["`entry(..)[..]` names a cell of a buffer of the kernel"]);
     }
 
+    #[test]
+    fn what_an_invariant_says_a_local_holds_is_a_value_and_not_a_place() {
+        let partial = "acc == partial(|i: int| old(x)[i], (thread_idx() + 1) % 64, t as nat)";
+        let kernel = |tail: &str| {
+            TILES.replace("INVARIANT", partial).replace("out[thread_idx()] = STORED;", tail)
+        };
+        let kept = |s: &sym::Sym| s.mentions(&|x| matches!(x, sym::Sym::Spec(..)));
+        // A load under a condition on such a local: the protocol has the load without the
+        // condition (it may happen), the condition chooses the value, and the invariant
+        // still says what the local holds.
+        let a = analysed(&kernel(
+            "let mut r = acc; if acc > 5 { r = x[thread_idx()]; } out[thread_idx()] = r;",
+        ));
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let out = plan.stores.iter().find(|s| s.buf == "out").expect("the store to out");
+        let sym::Sym::Ite(c, then, other) = &out.value else { panic!("{:?}", out.value) };
+        assert!(kept(c), "{:?}", c);
+        assert!(matches!(&**then, sym::Sym::Load(b, _) if b == "x"), "{:?}", then);
+        assert!(matches!(&**other, sym::Sym::Spec(..)), "{:?}", other);
+        let (text, errors) = expansion(&kernel(
+            "let mut r = acc; if acc > 5 { r = x[thread_idx()]; } out[thread_idx()] = r;",
+        ));
+        assert!(errors.is_empty(), "{:?}", errors);
+        assert!(text.contains("th__ . left_phase ("), "{}", text);
+        // so with `&&`, and with the local as an index: the value of the load has no name
+        let a = analysed(&kernel(
+            "let b = acc > 5 && x[thread_idx()] > 1; let mut r = acc; if b { r = 0; } out[thread_idx()] = r;",
+        ));
+        assert!(a.inferred.values.is_ok(), "{:?}", a.inferred.values.as_ref().err());
+        let a = analysed(&kernel("let r = x[acc % 64]; out[thread_idx()] = acc;"));
+        assert!(a.inferred.values.is_ok(), "{:?}", a.inferred.values.as_ref().err());
+        // A store under such a condition is under one the inference does not know.
+        let a = analysed(&kernel("if acc > 5 { out[thread_idx()] = acc; }"));
+        assert_eq!(a.inferred.values.as_ref().unwrap_err().code(), "unknown-access");
+        // And a loop of that many iterations has no known bound: the walk without the
+        // invariant (the local is then not known at all).
+        let a = analysed(&kernel("for j in 0..acc { out[thread_idx()] = j; }"));
+        assert!(a.inferred.values.is_err());
+    }
+
     /// A value as the kernel type's specification functions print it.
     fn text_of(a: &Analysed, s: &sym::Sym) -> String {
         let binders = &a.inferred.protocol.binders;
@@ -1660,18 +1700,87 @@ __global__ void k(unsigned int n, unsigned int *a) {
     }
 
     #[test]
-    fn a_comparison_of_floats_is_a_condition_the_inference_does_not_know() {
+    fn a_comparison_of_floats_is_a_condition_by_its_name_in_the_model() {
+        let chosen = |cond: &str| {
+            stored(&format!(
+                "kernel fn k(a: f32, x: &Buf<f32>, y: &Buf<f32>) {{
+                    let mut v = x[thread_idx()];
+                    if {} {{ v = a; }}
+                    y[thread_idx()] = v;
+                }}",
+                cond
+            ))
+        };
+        let cell = "f32_of_bits(l.run.grid().stable(x.id(), (tid as int)))";
+        let value =
+            |cond: &str| format!("(f32_to_bits((if {} {{ a }} else {{ {} }})) as int)", cond, cell);
+        assert_eq!(chosen("v < a"), value(&format!("flt({}, a)", cell)));
+        // `a > b` is the device's `b < a`
+        assert_eq!(chosen("v > a"), value(&format!("flt(a, {})", cell)));
+        // the model's own name
+        assert_eq!(chosen("f_lt(v, a)"), chosen("v < a"));
+        assert_eq!(chosen("a > v"), chosen("v < a"));
+        // no law: the two are different conditions, and a comparison of literals is not decided
+        assert_ne!(chosen("v < a"), chosen("a < v"));
+        assert_eq!(chosen("1.0 < 2.0"), value("flt(1.0f32, 2.0f32)"));
+        assert_eq!(chosen("!(v < a)"), value(&format!("(!flt({}, a))", cell)));
+
+        // the condition of a store: of parameters, the values are followed
+        let a = analysed(
+            "kernel fn k(a: f32, b: f32, y: &Buf<f32>) { if a < b { y[thread_idx()] = a; } }",
+        );
+        let store = a.inferred.protocol.sites.iter().find(|s| s.mode == infer::Mode::Write);
+        let store = store.expect("the store");
+        assert_eq!(store.guards.iter().map(|g| text(&a, g)).collect::<Vec<_>>(), ["flt(a, b)"]);
+        assert!(a.inferred.values.is_ok());
+        // of a float that was loaded, they are not, as under any condition on memory
         let a = analysed(
             "kernel fn k(a: f32, x: &Buf<f32>, y: &Buf<f32>) {
                 if x[thread_idx()] < a { y[thread_idx()] = a; }
             }",
         );
-        assert_eq!(a.inferred.values.as_ref().unwrap_err().code(), "unknown-access");
+        let store = a.inferred.protocol.sites.iter().find(|s| s.mode == infer::Mode::Write);
+        assert_eq!(text(&a, &store.expect("the store").guards[0]), format!("flt({}, a)", cell));
+        assert_eq!(a.inferred.values.as_ref().unwrap_err().code(), "memory-dependent-access");
+        // the exported protocol has the comparison with its operands
+        let json = export::kernel(&a.kernel, &a.inferred.protocol);
+        assert!(
+            json.contains(
+                "{\"kind\": \"float-rel\", \"op\": \"lt\", \"lhs\": {\"kind\": \"float\", \"form\": \"of-bits\", \"args\": [{\"kind\": \"load\", \"array\": \"x\", "
+            ) && json.contains(
+                "\"rhs\": {\"kind\": \"float\", \"form\": \"parameter\", \"name\": \"a\", \"args\": []}}"
+            ),
+            "{}",
+            json
+        );
     }
 
     #[test]
-    fn the_bits_of_a_computed_float_stay_out_of_the_protocol() {
-        // stored, they are a value
+    fn a_barrier_under_a_comparison_of_floats_needs_the_same_floats_in_every_thread() {
+        let a = analysed(
+            "kernel fn k(a: f32, y: &Buf<f32>) {
+                if a > 1.0 { y[thread_idx()] = a; sync_threads(); }
+            }",
+        );
+        match a.inferred.protocol.block.as_slice() {
+            [infer::Sched::If { cond, guarded: true, .. }] => {
+                assert_eq!(text(&a, cond), "flt(1.0f32, a)")
+            }
+            other => panic!("{:?}", other),
+        }
+        let r = rejection(
+            "kernel fn k(x: &Buf<f32>, y: &Buf<f32>) {
+                if x[thread_idx()] > 1.0 { sync_threads(); }
+            }",
+        );
+        assert!(r.contains("its condition depends on the thread index"), "{}", r);
+        // one cell for the whole block, which the kernel never stores to
+        analysed("kernel fn k(x: &Buf<f32>, y: &Buf<f32>) { if x[0] > 1.0 { sync_threads(); } }");
+    }
+
+    #[test]
+    fn the_bits_of_a_float_are_an_integer_value() {
+        // stored
         assert_eq!(
             stored(
                 "kernel fn k(x: &Buf<f32>, y: &Buf) {
@@ -1680,17 +1789,37 @@ __global__ void k(unsigned int n, unsigned int *a) {
             ),
             "(f32_to_bits(fmul(f32_of_bits(l.run.grid().stable(x.id(), 0int)), 2.0f32)) as int)"
         );
-        // where an access depends on them, they are not one: the condition is unknown
+        // and in the condition of an access
         let a = analysed(
-            "kernel fn k(x: &Buf<f32>, y: &Buf) {
-                if float_as_uint(x[0] * 2.0) == 0 { y[thread_idx()] = 1; }
+            "kernel fn k(a: f32, y: &Buf) {
+                if float_as_uint(a * 2.0) == 0 { y[thread_idx()] = 1; }
             }",
         );
-        assert_eq!(a.inferred.values.as_ref().unwrap_err().code(), "unknown-access");
-        let float = |s: &sym::Sym| s.mentions(&|x| matches!(x, sym::Sym::F(..)));
-        for s in &a.inferred.protocol.sites {
-            assert!(!s.guards.iter().any(float) && !s.index.as_ref().is_some_and(float));
-        }
+        let store = &a.inferred.protocol.sites[0];
+        assert_eq!(text(&a, &store.guards[0]), "((f32_to_bits(fmul(a, 2.0f32)) as int) == 0int)");
+        assert!(a.inferred.values.is_ok());
+        let json = export::kernel(&a.kernel, &a.inferred.protocol);
+        assert!(json.contains("{\"kind\": \"float-bits\", \"arg\": {\"kind\": \"float\", \"form\": \"op\", \"op\": \"fmul\", "), "{}", json);
+    }
+
+    #[test]
+    fn a_shuffle_of_a_float_carries_its_bits() {
+        let (text, errors) = expansion(
+            "kernel fn k(x: &Buf<f32>, y: &Buf<f32>) {
+                let v = x[thread_idx()];
+                let w = shfl_xor(v, 1);
+                y[thread_idx()] = w + shfl(v, 0);
+            }",
+        );
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            text.contains("letw=uint_as_float(th__.shfl_xor(float_as_uint(v),1));"),
+            "{}",
+            text
+        );
+        // the result is a float: `+` on it is the model's
+        assert!(text.contains("f_add(w,uint_as_float(th__.shfl(float_as_uint(v),0)))"), "{}", text);
     }
 
     #[test]
@@ -1706,8 +1835,8 @@ __global__ void k(unsigned int n, unsigned int *a) {
             "y[0] = x[0] % x[1];",
             "let n = x[0] as u32;",
             "y[0] = thread_idx() as f32;",
-            "y[0] = shfl(x[0], 1);",
-            "y[0] = shfl_xor(x[0], 1);",
+            "y[0] = uint_as_float(reduce_sum(x[0]));",
+            "let l = shfl(1, x[0]);",
             "let d: f64 = 1.0;",
             "y[0] = 1.0f64;",
         ] {
@@ -1739,6 +1868,8 @@ __global__ void k(unsigned int n, unsigned int *a) {
                 let v = x[thread_idx()] * a - 1.5;
                 if v > m { m = v.max(-2.0).exp2(); }
                 m += f_log2(v);
+                let w = shfl_xor(m, 1);
+                if f_lt(w, m) { m = w; }
                 s[thread_idx()] = m;
                 sync_threads();
                 y[thread_idx()] = s[0];
@@ -1762,6 +1893,10 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
     m = exp2f(fmaxf(v, -2.0f));
   }
   m += log2f(v);
+  float w = __shfl_xor_sync(0xffffffffu, m, 1);
+  if ((w < m)) {
+    m = w;
+  }
   s[threadIdx.x] = m;
   __syncthreads();
   y[threadIdx.x] = s[0];

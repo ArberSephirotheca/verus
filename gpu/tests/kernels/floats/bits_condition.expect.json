@@ -1,5 +1,5 @@
 {
- "case": "unsupported/float_shuffle.rs",
+ "case": "floats/bits_condition.rs",
  "reference": {
   "commit": "3b41f9c13b88cb878ef7d1a1b76820eb87797494",
   "flags": [
@@ -9,7 +9,7 @@
   "class": "drf",
   "kernels": [
    {
-    "name": "k",
+    "name": "mask_nan",
     "status": "drf"
    }
   ],
@@ -20,7 +20,9 @@
    "launch": {
     "block_dim": 4,
     "grid_dim": 2,
-    "params": {}
+    "params": {
+     "a": 5
+    }
    },
    "events": [
     [
@@ -157,7 +159,9 @@
    "launch": {
     "block_dim": 3,
     "grid_dim": 1,
-    "params": {}
+    "params": {
+     "a": 2
+    }
    },
    "events": [
     [
@@ -214,7 +218,9 @@
    "launch": {
     "block_dim": 34,
     "grid_dim": 1,
-    "params": {}
+    "params": {
+     "a": 3
+    }
    },
    "events": [
     [

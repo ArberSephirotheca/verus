@@ -306,7 +306,11 @@ translation of `at`, `entry` and `old`.
   found it" to an invariant in terms of the memory before the launch.
 - Not taken, and then an invariant like any other (the local is not known after the loop):
   an expression that mentions a local the inference does not know, a buffer by itself, a
-  macro, a `match`; a local whose value then decides where or whether an access happens.
+  macro, a `match`; a local whose value then is a bound of a loop with accesses. (Until
+  RFC 0011, stage 2, also a local whose value decides where or whether an access happens.
+  Now the invariant stays taken, and a condition or an index that depends on the local is
+  one the protocol does not know: a load under it may happen, a store under it is not
+  followed.)
   A local named by `entry(..)` is followed into the stores, but the launch says nothing of
   it by itself: what a cell holds at the entry of a phase is for an `ensures`.
 - Cases KV21 to KV25: a sum kept in a local across the barriers of a loop over tiles, and

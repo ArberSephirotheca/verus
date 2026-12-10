@@ -85,7 +85,7 @@ missing! {
     TypedBuffers "typed-buffers"
         "a reference parameter other than `&Buf`, `&Buf<u32>` or `&Buf<f32>`, a shared array of other cells than `u32` or `f32`, and a copy between a buffer of `f32` cells and one of `u32` cells"
     FloatOperation "float-operation"
-        "an operation on floats that the model has no name for (`<=`, `>=`, `==`, `!=`, `%`, the negation of a value, a method other than `max`, `exp2`, `log2`, a cast, `f64`), and a float across lanes (`shfl`, `shfl_xor`, `reduce_sum`)"
+        "an operation on floats that the model has no name for (`<=`, `>=`, `==`, `!=`, `%`, the negation of a value, a method other than `max`, `exp2`, `log2`, a cast, `f64`), and the sum of floats across lanes (`reduce_sum`)"
     GenericKernel "generic-kernel"
         "a kernel with generic parameters"
     NestedItem "nested-item"

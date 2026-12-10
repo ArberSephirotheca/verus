@@ -46,9 +46,10 @@ interpreted once per (block, thread), sequentially, with C semantics where the e
       takes contradicts it.
     - a `read` (the value a load yields) of an array to which the kernel has no write or atomic
       access anywhere is the cell's value in the MEMORY IMAGE of the launch (below); its `version`
-      is not looked at. A `read` of any other array is an unknown value.
+      is not looked at. A `read` of any other array is an unknown value, and so is a `read` of
+      type float: this tool does not compute with floats.
     - unknown values: a variable bound by `decl`, any other variable that is neither a kernel
-      parameter nor a launch variable, a `read` of an array the kernel writes, a `call`, an
+      parameter nor a launch variable, a `read` of an array the kernel writes or of type float, a `call`, an
       `atomic_result`, `thread_unif`,
       `pred`, a conversion to float, a division by zero, an out-of-range shift. An index that
       depends on one is "?". A condition that depends on one may hold: both branches of an `if` are
@@ -89,6 +90,13 @@ nothing to compare it with, so a document with such a site is an error here.
       depend on one gives the site once with the binder unknown; and when `block_phase` chooses
       between values by a condition that depends on one, the site is listed once per value. A
       `block_phase` that depends on an unknown value in any other way is an error.
+    - floats. {"kind": "float-rel", "op": "lt", "lhs": f, "rhs": f} is the device's comparison of
+      two float values and {"kind": "float-bits", "arg": f} is the bits of one, an integer. A float
+      value f is {"kind": "float", "form": F, "args": [..]} with F "literal" (and `text`),
+      "parameter" (and `name`), "of-bits" (one argument, an integer: the float with these bits) or
+      "op" (and `op`, the operation's name in the model; its arguments are floats), or an `if`
+      between two of them. This tool does not compute with floats, as for the other format: a
+      comparison is a condition that may hold and the bits are an unknown value, by the rules above.
 
 The memory image. Both formats can name a value loaded from an array the kernel never writes
 (`read`, `load`), and their indices, conditions and loop bounds may depend on it. To compare them
@@ -566,6 +574,8 @@ class _Faial(object):
             array = _field(e, "array", "read")
             if array in self.written:
                 return (UNKNOWN, ctype)
+            if isinstance(e.get("type"), dict) and e["type"].get("kind") == "float":
+                return (UNKNOWN, None)          # no integer reading, as for a conversion to float
             index = [self._num(a, env)[0] for a in _field(e, "args", "read")]
             if any(i is UNKNOWN for i in index):
                 return (UNKNOWN, ctype)
@@ -731,7 +741,8 @@ def faial_events(doc, config):
 
 
 # ---------------------------------------------------------------------------------------------
-# verus-gpu-protocol: mathematical integers; the only unknown value is a load with a `scope`
+# verus-gpu-protocol: mathematical integers; the unknown values are a load with a `scope` and
+# whatever is made of floats
 
 def _euclid(a, b):
     """(q, r) with a = q * b + r and 0 <= r < |b|."""
@@ -925,7 +936,32 @@ class _Port(object):
                 return max(a, b)
             value = a + b if name == "wrapping_add" else (a - b if name == "wrapping_sub" else a * b)
             return value % (1 << bits)
+        if kind == "float-bits":
+            self._float(_field(e, "arg", "float-bits"), env)
+            return UNKNOWN
         raise EventsError("%s: expression kind '%s' is not part of %s" % (self.where, kind, PORT_FORMAT))
+
+    def _float(self, e, env):
+        """A float value: checked for its shape (and its integer parts evaluated), not computed."""
+        kind = _kind(e, self.where)
+        if kind == "if":
+            self._bool(_field(e, "cond", "if"), env)
+            self._float(_field(e, "then", "if"), env)
+            self._float(_field(e, "else", "if"), env)
+            return
+        if kind != "float":
+            raise EventsError("%s: '%s' where a float value is expected" % (self.where, kind))
+        form, args = _field(e, "form", "float"), _field(e, "args", "float")
+        arity = {"literal": 0, "parameter": 0, "of-bits": 1}.get(form)
+        if form not in ("literal", "parameter", "of-bits", "op") or not isinstance(args, list) \
+                or (arity is not None and len(args) != arity):
+            raise EventsError("%s: float of form %r with %s" % (self.where, form, json.dumps(args)[:60]))
+        _field(e, {"literal": "text", "parameter": "name", "op": "op"}.get(form, "form"), "float")
+        for a in args:
+            if form == "of-bits":
+                self._num(a, env)
+            else:
+                self._float(a, env)
 
     def _bool(self, e, env):
         kind = _kind(e, self.where)
@@ -949,6 +985,12 @@ class _Port(object):
         if kind == "not":
             value = self._bool(_field(e, "arg", kind), env)
             return UNKNOWN if value is UNKNOWN else (not value)
+        if kind == "float-rel":
+            if _field(e, "op", "float-rel") != "lt":
+                raise EventsError("%s: comparison of floats '%s' (the device's is `lt`)" % (self.where, e["op"]))
+            self._float(_field(e, "lhs", "float-rel"), env)
+            self._float(_field(e, "rhs", "float-rel"), env)
+            return UNKNOWN
         raise EventsError("%s: condition kind '%s' is not part of %s" % (self.where, kind, PORT_FORMAT))
 
 
@@ -1497,6 +1539,13 @@ def _test_c_semantics(t):
     t.equal("(long)(unsigned int)-1", _tvalue(_tc("long", _tc("unsigned int", _tn(-1)))), [4294967295])
     t.equal("(bool)7", _tvalue(_tc("bool", _tn(7))), [1])
     t.equal("(float)3 is not an index", _tvalue(_tc("float", _tn(3))), ["?"])
+    t.equal("a read of an int array nobody writes is a value of the memory image",
+            _tvalue(_tread("B")), [memory_image("B", [0], 1, 1)])
+    t.equal("a read of a float array is not: floats are not computed with",
+            _tvalue(_tc("int", _tread("B", "float"))), ["?"])
+    t.equal("a comparison of a float read may hold, whatever the image holds",
+            _tthread0([_tif(_tr("lt", _tread("B", "float"), _tn(-1), True), [_ta("A", _tn(1))], [_ta("A", _tn(2))])]),
+            [(0, "A", 1), (0, "A", 2)])
     t.equal("a char computes as int: (char)100 + (char)100",
             _tvalue(_tb("add", _tc("char", _tn(100)), _tc("char", _tn(100)), True)), [200])
     t.equal("-8 >> 1, signed", _tvalue(_tb("shr", _tn(-8), _tn(1), True)), [-4])
@@ -1792,6 +1841,30 @@ def _test_port(t):
     t.equal("a choice between equal values is that value", _pvalue(same), [4])
     t.error("a phase that is such a value itself", "phases have no bound",
             lambda: port_events(_pport([_psite("write", "A", _tn(1), phase=scoped)]), Config(1)))
+    # floats: a comparison may hold, the bits are an unknown value
+    def pfloat(form, *args, **fields):
+        return dict({"kind": "float", "form": form, "args": list(args)}, **fields)
+    cell = pfloat("of-bits", {"kind": "load", "array": "x", "index": _tn(0)})
+    scaled = pfloat("op", cell, pfloat("parameter", name="a"), op="fmul")
+    below = {"kind": "float-rel", "op": "lt", "lhs": scaled, "rhs": pfloat("literal", text="0.0f32")}
+    t.equal("a comparison of floats may hold: the site is listed",
+            port_events(_pport([_psite("write", "A", _tn(3), [below])]), Config(1)), [(0, 0, 0, "A", 3, "write")])
+    t.equal("its negation may hold too",
+            port_events(_pport([_psite("write", "A", _tn(3), [{"kind": "not", "arg": below}])]), Config(1)),
+            [(0, 0, 0, "A", 3, "write")])
+    t.equal("a guard that fails beside it: the site is not listed",
+            port_events(_pport([_psite("write", "A", _tn(3), [below, _tr("lt", _tn(2), _tn(1))])]), Config(1)), [])
+    t.equal("the bits of a float are an unknown index", _pvalue({"kind": "float-bits", "arg": scaled}), ["?"])
+    chosen = {"kind": "if", "cond": below, "then": cell, "else": pfloat("literal", text="0.0f32")}
+    t.equal("also of a float that a comparison chooses", _pvalue({"kind": "float-bits", "arg": chosen}), ["?"])
+    t.error("a comparison of floats other than the device's", "'le'", lambda: port_events(
+        _pport([_psite("write", "A", _tn(3), [dict(below, op="le")])]), Config(1)))
+    t.error("an integer where a float is expected", "where a float value is expected", lambda: port_events(
+        _pport([_psite("write", "A", _tn(3), [dict(below, rhs=_tn(0))])]), Config(1)))
+    t.error("a float of a form nobody documented", "'sqrt'", lambda: _pvalue(
+        {"kind": "float-bits", "arg": pfloat("sqrt", cell)}))
+    t.error("the integer inside a float is evaluated: a parameter without a value", "has no value", lambda: _pvalue(
+        {"kind": "float-bits", "arg": pfloat("of-bits", _tv("n"))}))
     bounded = _psite("write", "A", _tv("i", "loop-variable"), binders=[("i", _tn(0), scoped)])
     t.equal("a binder bounded by it: the site once, its variable unknown",
             port_events(_pport([bounded, _psite("read", "B", _tn(7))]), Config(1)),

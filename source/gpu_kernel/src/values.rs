@@ -412,6 +412,7 @@ impl Resolver<'_> {
             Sym::Mod(a, b) => Sym::Mod(r(a, self)?, r(b, self)?),
             Sym::Wrap(op, ty, a, b) => Sym::Wrap(*op, *ty, r(a, self)?, r(b, self)?),
             Sym::Cmp(op, a, b) => Sym::Cmp(*op, r(a, self)?, r(b, self)?),
+            Sym::Flt(a, b) => Sym::Flt(r(a, self)?, r(b, self)?),
             Sym::And(a, b) => Sym::And(r(a, self)?, r(b, self)?),
             Sym::Or(a, b) => Sym::Or(r(a, self)?, r(b, self)?),
             Sym::Not(a) => Sym::Not(r(a, self)?),
