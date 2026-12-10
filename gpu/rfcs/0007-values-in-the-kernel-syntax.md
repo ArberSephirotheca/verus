@@ -151,8 +151,9 @@ addition that a cell of a buffer it stores to which no thread stores to holds wh
 ## Kinds B and C: what the author writes (decided 2026-12-05)
 
 The first two stages need nothing from the author. Kinds B and C do. How it is written was
-a choice for the maintainer, who accepted the three points below on 2026-12-05; none of it
-is in the expansion yet. On the two examples that the model's suite has by hand (`gpu/tests/model/phase_memory/p2_reduction.rs`, a tree reduction;
+a choice for the maintainer, who accepted the three points below on 2026-12-05. Points 1
+and 2 (kind B) are in the expansion since 2026-12-09 (see State); point 3 (kind C) is not.
+On the two examples that the model's suite has by hand (`gpu/tests/model/phase_memory/p2_reduction.rs`, a tree reduction;
 `gpu/tests/model/grid_memory/gp4_rounds_per_block.rs`, a number of rounds loaded from
 memory):
 
@@ -245,3 +246,47 @@ translation of `at`, `entry` and `old`.
   experiment (`value-not-what-is-stored`): an expansion that says, consistently, that the
   kernel copies without rotating, and leaves out the proof in the body, is rejected by the
   model.
+
+2026-12-09: kind B is in the expansion.
+
+- A kernel with loops with barriers is followed if its barriers are outside every branch
+  and in loops that are in no other loop, and if no block phase reaches across the head or
+  the end of an iteration (there, the thread has no store in the phase it is in). The block
+  phase of a store in such a loop is an expression of the loop variable, in the promise and
+  in the proofs before the barriers; the loop keeps "the thread has no store in its phase"
+  as an invariant. What such a kernel leaves in a buffer argument is not derived:
+  `gpu-kernel followed` prints `NAME followed; underived BUF CODE: REASON`, and the
+  documentation of `launch` says so.
+- `ensures CLAUSE by { PROOF }` (`source/gpu_kernel/src/ensures.rs`). In a clause, `buf[i]`
+  is a cell of a buffer argument after the launch, `old(buf)[i]` the cell before it, and
+  `block_idx()`, `block_dim()`, `grid_dim()` are those of the block; in the proof,
+  `at(buf, p)[i]` is the cell when the block enters block phase `p`. The clauses are the
+  postcondition of a lemma about one block (`ensures__`), checked from the model's
+  `block_ran`. Before the author's proof the lemma states, for every buffer and for all
+  `p` and `i`, what `at(buf, p)[i]` is in terms of phase `p - 1` (the value of the store of
+  that phase to the cell, with its thread and iteration solved for, or else what the cell
+  held), and that the device ends with what the block left in a cell it stores to. Each
+  `at(..)` the author writes unfolds one phase; an induction is the author's lemma over
+  `|p: int| at(buf, p)[i]`. The postcondition of `launch` is the lemma for every block;
+  a host asks about block `b` with `assert(NAME::block(b))`.
+- Rejected with a reason: an `ensures` on a kernel that is not followed; `at(..)` in a
+  clause; `thread_idx()` in an `ensures`; a shared array before or after the launch; a
+  clause or a proof that names a buffer about which nothing is stated (a store in a loop
+  without barriers, an asynchronous copy, a store whose thread is not found from an index
+  `e + thread_idx()` or a condition `thread_idx() == e`). A clause that does not follow is
+  reported at the clause.
+- Cases KV15 to KV20: the tree reduction with its `ensures` and a host that learns the sum;
+  the same without the proof and with a wrong clause (rejected); a number of rounds loaded
+  from memory, with an induction lemma, and a host that learns what two blocks with two
+  and three rounds leave; a loop with barriers without `ensures`; an `ensures` on a kernel
+  that is not followed (rejected). Tamper experiment `round-adds-two`: an expansion that
+  says, consistently, that a round adds 2 where the kernel adds 1 is rejected by the model.
+
+Where it differs from the example above, and what is the maintainer's to confirm:
+
+- The stride of the reduction is written `let mut stride: u32 = 4; while stride > 0 { ..;
+  stride = stride / 2; }`. A shift by a loop variable (`4 >> r`) is not a value the
+  inference knows.
+- The name `NAME::block(b)`, by which a host asks the postcondition about one block, is
+  the expansion's choice, by analogy with `NAME::BUF_cell(b, t)`.
+- The capability `kernel-postcondition` is gone: `ensures` is accepted.

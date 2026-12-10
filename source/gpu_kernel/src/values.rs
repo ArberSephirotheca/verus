@@ -12,6 +12,13 @@
 //! store of an earlier phase that it reads, and substitutes that store's value for the
 //! thread that made it.
 //!
+//! A loop with barriers has a block phase per iteration: the phase of a store in it depends
+//! on the loop variable, and so does the name of what it loads. The promise of such a phase
+//! is stated like any other. What the rounds add up to is not derived: it is an induction,
+//! which the author states in an `ensures` and proves. For that proof this module says, for
+//! every buffer, how a cell gets its value in a block phase (`Transition`): which store
+//! stores to it, in which iteration and from which thread.
+//!
 //! Nothing here is trusted. What it finds is emitted as specification functions, lemmas and
 //! proofs (`crate::emit`), and Verus checks them against the model.
 
@@ -27,17 +34,22 @@ pub struct Store {
     /// Its write site in the protocol.
     pub site: usize,
     pub buf: String,
-    /// The block phase of the store. An asynchronous copy is the thread's store in the block
-    /// phase of the wait that ends it.
-    pub bp: i128,
+    /// The block phase of the store: a constant, or in a loop with barriers a value that
+    /// depends on the variable of the loop. An asynchronous copy is the thread's store in the
+    /// block phase of the wait that ends it.
+    pub bp: Sym,
     /// The first block phase in which the cell is the storing thread's: `bp`, and for an
     /// asynchronous copy the block phase of its issue.
-    pub from: i128,
+    pub from: Sym,
     pub index: Sym,
     pub guards: Vec<Sym>,
     /// The variables of the counted loops around the store (indices into the protocol's
-    /// binders): none, or the one variable of a plain `for` loop.
+    /// binders): none, the one variable of a plain `for` loop without barriers, or the
+    /// variable of a loop with barriers.
     pub binders: Vec<usize>,
+    /// The one of `binders` that is the variable of a loop with barriers: the block phase of
+    /// the store depends on it.
+    pub round: Option<usize>,
     /// What the storing thread stores, every load named by the memory it reads.
     pub value: Sym,
     /// The buffer is an argument of the kernel (a global buffer), not a shared array.
@@ -68,6 +80,33 @@ pub struct Output {
     pub steps: Vec<Step>,
 }
 
+/// In a `Transition`: the block phase that the block enters (`Sym::Var(PHASE)`) and the
+/// index of the cell (`Sym::Var(CELL)`). They are not loop variables of the protocol.
+pub const PHASE: usize = usize::MAX - 1;
+pub const CELL: usize = usize::MAX;
+
+/// One store to a buffer, as the proof of an `ensures` needs it: cell `Sym::Var(CELL)` holds
+/// the value of this store when the block enters block phase `Sym::Var(PHASE)` if thread
+/// `thread` executes the store, in iteration `round` of its loop with barriers, in the block
+/// phase before, at that cell.
+#[derive(Clone, Debug)]
+pub struct Case {
+    /// Index into `Plan::stores`.
+    pub store: usize,
+    pub thread: Sym,
+    pub round: Option<Sym>,
+}
+
+/// How the cells of one buffer get their values, block phase by block phase: the stores to
+/// it, each solved for the thread and the iteration that store to a given cell in a given
+/// phase. `Err`: a store for which they are not found, with the reason.
+#[derive(Clone, Debug)]
+pub struct Transition {
+    pub buf: String,
+    pub param: bool,
+    pub cases: Result<Vec<Case>, String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Plan {
     pub stores: Vec<Store>,
@@ -75,8 +114,14 @@ pub struct Plan {
     /// at each of them that it is that value.
     pub loads: BTreeSet<Sym>,
     /// The number of block barriers: the last block phase.
-    pub last: i128,
+    pub last: Sym,
+    /// The stores to buffer arguments for which the cell after the launch is derived.
     pub outputs: Vec<Output>,
+    /// The other stores to buffer arguments (indices into `stores`), with the reason: the
+    /// launch says of their cells what an `ensures` of the kernel says, and nothing else.
+    pub underived: Vec<(usize, NotFollowed)>,
+    /// For the proof of an `ensures`: one per buffer the kernel stores to.
+    pub transitions: Vec<Transition>,
 }
 
 /// The kinds of reason why the values of a kernel are not followed. The code of a kind is
@@ -109,6 +154,10 @@ pub enum Kind {
     /// A stored value mentions a load, and the one store of an earlier block phase that
     /// the cell has its value from is not found.
     LoadOrigin,
+    /// A store in a block phase that does not lie inside one iteration of a loop with
+    /// barriers, or outside the loop: it begins before the loop, or an iteration leaves it
+    /// to the next.
+    PhaseAcrossLoop,
 }
 
 impl Kind {
@@ -124,6 +173,7 @@ impl Kind {
             Kind::StoreValue => "store-value",
             Kind::SeveralStores => "several-stores",
             Kind::LoadOrigin => "load-origin",
+            Kind::PhaseAcrossLoop => "phase-across-loop",
         }
     }
 }
@@ -138,7 +188,7 @@ pub struct NotFollowed {
 }
 
 impl NotFollowed {
-    fn new(kind: Kind, sentence: impl Into<String>) -> NotFollowed {
+    pub(crate) fn new(kind: Kind, sentence: impl Into<String>) -> NotFollowed {
         NotFollowed { kind, sentence: sentence.into() }
     }
 
@@ -213,16 +263,29 @@ impl Resolver<'_> {
         let out = match v {
             Sym::Load(buf, i) => Sym::Mem(buf.clone(), r(i, self)?),
             Sym::At(buf, i, bp) => {
-                let Some(p) = bp.as_int() else {
-                    return Err(NotFollowed::new(
-                        Kind::Internal,
-                        "internal: a block phase that is not a constant",
-                    ));
+                // The phases of the load and of the stores to the buffer are constants, or
+                // the cell is not followed back: through a loop with barriers that is an
+                // induction.
+                let rounds = || {
+                    NotFollowed::new(
+                        Kind::LoadOrigin,
+                        format!(
+                            "a load from `{}`, which the kernel stores to, in or after a loop with barriers (what a cell holds across the rounds is for an `ensures` to say)",
+                            buf
+                        ),
+                    )
                 };
+                let Some(p) = bp.as_int() else { return Err(rounds()) };
                 let i = (**i).clone();
-                let stores = self.stores;
+                let mut to_buf: Vec<(&Store, i128, i128)> = Vec::new();
+                for s in self.stores.iter().filter(|s| s.buf == *buf) {
+                    match (s.from.as_int(), s.bp.as_int()) {
+                        (Some(from), Some(at)) => to_buf.push((s, from, at)),
+                        _ => return Err(rounds()),
+                    }
+                }
                 // what the cell of a copy in flight holds is not followed
-                if stores.iter().any(|s| s.buf == *buf && s.from < p && p <= s.bp) {
+                if to_buf.iter().any(|(_, from, at)| *from < p && p <= *at) {
                     return Err(NotFollowed::new(
                         Kind::LoadOrigin,
                         format!(
@@ -231,8 +294,11 @@ impl Resolver<'_> {
                         ),
                     ));
                 }
-                let source =
-                    stores.iter().filter(|s| s.buf == *buf && s.bp < p).max_by_key(|s| s.bp);
+                let source = to_buf
+                    .iter()
+                    .filter(|(_, _, at)| *at < p)
+                    .max_by_key(|(_, _, at)| *at)
+                    .map(|(s, _, at)| (*s, *at));
                 match source {
                     None => {
                         if !(self.is_param)(buf) {
@@ -249,7 +315,7 @@ impl Resolver<'_> {
                         }
                         Sym::Mem(buf.clone(), Box::new(i))
                     }
-                    Some(s) => {
+                    Some((s, at)) => {
                         if !s.binders.is_empty() {
                             return Err(NotFollowed::new(
                                 Kind::LoadOrigin,
@@ -276,12 +342,12 @@ impl Resolver<'_> {
                         self.step(Step::Stored {
                             site: s.site,
                             buf: buf.clone(),
-                            bp: s.bp,
+                            bp: at,
                             thread: w.clone(),
                             index: i.clone(),
                             vars: Vec::new(),
                         });
-                        for q in (s.bp + 1)..p {
+                        for q in (at + 1)..p {
                             self.step(Step::Kept { buf: buf.clone(), bp: q, index: i.clone() });
                         }
                         return self.value(&s.value, &w);
@@ -312,7 +378,7 @@ impl Resolver<'_> {
 /// `proto`: the protocol. `last_bp`: the block phase at the end of the body. `shadow`: the
 /// protocol of the walk for values, in which a load from a buffer the kernel stores to has
 /// a name; `log`: what that walk found for the value of every store, by write site;
-/// `clean`: it reported no error.
+/// `clean`: it reported no error; `refused`: what that walk met that is not followed.
 pub fn plan(
     kernel: &Kernel,
     proto: &Protocol,
@@ -320,6 +386,7 @@ pub fn plan(
     shadow: &Protocol,
     log: &[(usize, Option<(Sym, Ty)>)],
     clean: bool,
+    refused: Option<NotFollowed>,
 ) -> Result<Plan, NotFollowed> {
     if !clean {
         return Err(NotFollowed::new(
@@ -327,17 +394,35 @@ pub fn plan(
             "the inference could not follow the body with loaded values named",
         ));
     }
-    let Some(last) = last_bp.as_int() else {
-        return Err(NotFollowed::new(
-            Kind::BarrierCount,
-            "the number of block barriers is not a constant",
-        ));
-    };
-    if !proto.block.iter().all(|s| matches!(s, Sched::Ev(_))) {
-        return Err(NotFollowed::new(
-            Kind::BarrierCount,
-            "a barrier or a declared-uniform condition inside a branch or a loop",
-        ));
+    if let Some(why) = refused {
+        return Err(why);
+    }
+    let last = last_bp.clone();
+    // The barriers are outside every branch, and in loops that are in no other loop. Then
+    // the block phase of a store is a constant or `c * v + d` for the variable `v` of its
+    // loop, and (with what the walk checked: no store in a phase that reaches across the
+    // head or the end of an iteration) two stores are in one block phase exactly if their
+    // phases are the same expression.
+    let mut rounds_loop = false;
+    for item in &proto.block {
+        match item {
+            Sched::Ev(_) => {}
+            Sched::Loop { body, .. } if body.iter().all(|s| matches!(s, Sched::Ev(_))) => {
+                rounds_loop = true;
+            }
+            Sched::Loop { .. } => {
+                return Err(NotFollowed::new(
+                    Kind::BarrierCount,
+                    "a branch or a loop with barriers inside a loop with barriers",
+                ));
+            }
+            Sched::If { .. } => {
+                return Err(NotFollowed::new(
+                    Kind::BarrierCount,
+                    "a barrier or a declared-uniform condition inside a branch",
+                ));
+            }
+        }
     }
     if has_warp_sync(&proto.warp) {
         return Err(NotFollowed::new(
@@ -377,8 +462,45 @@ pub fn plan(
     let is_param = |b: &str| kernel.params.iter().any(|p| p.kind == ParamKind::Buf && p.name == b);
     let mut stores: Vec<Store> = Vec::new();
     for s in proto.sites.iter().filter(|s| s.mode == Mode::Write) {
-        // a store in a loop: one plain `for` loop, and two iterations store to two cells
-        match s.binders.as_slice() {
+        // The loops around the store: one with barriers (the block phase of the store
+        // depends on its variable), or one plain `for` loop without barriers, of which two
+        // iterations store to two cells.
+        let in_phase = |b: &usize| s.bp.mentions(&|x| matches!(x, Sym::Var(v) if v == b));
+        let rounds: Vec<usize> = s.binders.iter().copied().filter(|b| in_phase(b)).collect();
+        let flat: Vec<usize> = s.binders.iter().copied().filter(|b| !in_phase(b)).collect();
+        let round = match rounds.as_slice() {
+            [] => None,
+            [r] if flat.is_empty() => {
+                let binder = &proto.binders[*r];
+                let steps = matches!(sym::var_coeff(&s.bp, *r), Some(c) if c > 0);
+                if binder.lo.is_none() || binder.hi.is_none() || !steps {
+                    return Err(NotFollowed::new(
+                        Kind::StoreInLoop,
+                        format!(
+                            "a store to `{}` inside a loop with barriers whose bounds the inference does not know",
+                            s.buf
+                        ),
+                    ));
+                }
+                Some(*r)
+            }
+            [_] => {
+                return Err(NotFollowed::new(
+                    Kind::StoreInLoop,
+                    format!(
+                        "a store to `{}` inside a loop that is inside a loop with barriers",
+                        s.buf
+                    ),
+                ));
+            }
+            _ => {
+                return Err(NotFollowed::new(
+                    Kind::StoreInLoop,
+                    format!("a store to `{}` inside nested loops", s.buf),
+                ));
+            }
+        };
+        match flat.as_slice() {
             [] => {}
             [b] => {
                 let binder = &proto.binders[*b];
@@ -439,18 +561,23 @@ pub fn plan(
             ));
         };
         let phases = match &s.until {
-            None => match (s.bp.as_int(), s.wp.as_int()) {
-                (Some(bp), Some(0)) => Some((bp, bp)),
-                _ => None,
+            None => match s.wp.as_int() {
+                Some(0) => Ok((s.bp.clone(), s.bp.clone())),
+                _ => Err(format!("a store to `{}` in a warp phase that is not the first", s.buf)),
             },
-            // an asynchronous copy: from the phase of its issue to the phase of its wait
-            Some(until) => s.bp.as_int().zip(until.as_int()),
+            // an asynchronous copy: from the phase of its issue to the phase of its wait,
+            // both constants
+            Some(until) => match (s.bp.as_int(), until.as_int()) {
+                (Some(_), Some(_)) => Ok((s.bp.clone(), until.clone())),
+                _ => Err(format!(
+                    "an asynchronous copy to `{}` in or after a loop with barriers",
+                    s.buf
+                )),
+            },
         };
-        let Some((from, bp)) = phases else {
-            return Err(NotFollowed::new(
-                Kind::BarrierCount,
-                format!("a store to `{}` in a phase that is not a constant", s.buf),
-            ));
+        let (from, bp) = match phases {
+            Ok(p) => p,
+            Err(why) => return Err(NotFollowed::new(Kind::BarrierCount, why)),
         };
         if s.guards
             .iter()
@@ -500,9 +627,7 @@ pub fn plan(
                 bad = Some("a loaded value that a barrier or a collective depends on".into())
             }
             Sym::Load(_, i) if loaded(i) => bad = Some("a load at a loaded index".into()),
-            Sym::At(_, i, bp) if loaded(i) || bp.as_int().is_none() => {
-                bad = Some("a load at a loaded index".into())
-            }
+            Sym::At(_, i, _) if loaded(i) => bad = Some("a load at a loaded index".into()),
             _ => {}
         });
         if let Some(what) = bad {
@@ -511,11 +636,19 @@ pub fn plan(
                 format!("a store to `{}` whose value mentions {}", s.buf, what),
             ));
         }
-        // one store to a buffer in a block phase; one store in all to a buffer argument
-        if stores
-            .iter()
-            .any(|o| o.buf == s.buf && ((o.from <= bp && from <= o.bp) || is_param(&s.buf)))
-        {
+        // one store to a buffer in a block phase
+        let same_phase = |o: &Store| -> bool {
+            if o.buf != s.buf {
+                return false;
+            }
+            match (o.from.as_int(), o.bp.as_int(), from.as_int(), bp.as_int()) {
+                (Some(o_from), Some(o_bp), Some(from), Some(bp)) => o_from <= bp && from <= o_bp,
+                // in a loop with barriers: the same phase is the same expression (above); a
+                // copy, in flight over several phases, is not compared with such a phase
+                _ => o.from != o.bp || from != bp || o.bp == bp,
+            }
+        };
+        if stores.iter().any(same_phase) {
             return Err(NotFollowed::new(
                 Kind::SeveralStores,
                 format!(
@@ -533,6 +666,7 @@ pub fn plan(
             index,
             guards: s.guards.clone(),
             binders: s.binders.clone(),
+            round,
             value,
             param: is_param(&s.buf),
         });
@@ -545,11 +679,26 @@ pub fn plan(
             }
         });
     }
-    let mut outputs = Vec::new();
-    for (k, s) in stores.iter().enumerate() {
-        if !s.param {
-            continue;
+    // What the device holds after the launch in the cell of a store to a buffer argument.
+    // A kernel without a loop with barriers is followed only if that is derived for every
+    // such store. With such a loop the kernel is followed for the promises of its phases,
+    // and what is not derived is left to an `ensures`.
+    let derive = |k: usize, s: &Store| -> Result<Output, NotFollowed> {
+        if stores.iter().filter(|o| o.buf == s.buf).count() > 1 {
+            return Err(NotFollowed::new(
+                Kind::SeveralStores,
+                format!("two stores to `{}`", s.buf),
+            ));
         }
+        let (Some(bp), Some(last)) = (s.bp.as_int(), last.as_int()) else {
+            return Err(NotFollowed::new(
+                Kind::BarrierCount,
+                format!(
+                    "a store to `{}` in or after a loop with barriers (the number of block barriers is not a constant)",
+                    s.buf
+                ),
+            ));
+        };
         let mut r =
             Resolver { stores: &stores, is_param: &is_param, steps: Vec::new(), conds: Vec::new() };
         // the iteration is one of the loop's, and the store's conditions hold
@@ -566,18 +715,117 @@ pub fn plan(
         r.step(Step::Stored {
             site: s.site,
             buf: s.buf.clone(),
-            bp: s.bp,
+            bp,
             thread: Sym::Tid,
             index: s.index.clone(),
             vars: s.binders.iter().map(|b| Sym::Var(*b)).collect(),
         });
-        for q in (s.bp + 1)..=last {
+        for q in (bp + 1)..=last {
             r.step(Step::Kept { buf: s.buf.clone(), bp: q, index: s.index.clone() });
         }
         let value = r.value(&s.value, &Sym::Tid)?;
-        outputs.push(Output { store: k, stored: r.conds, value, steps: r.steps });
+        Ok(Output { store: k, stored: r.conds, value, steps: r.steps })
+    };
+    let mut outputs = Vec::new();
+    let mut underived = Vec::new();
+    for (k, s) in stores.iter().enumerate() {
+        if !s.param {
+            continue;
+        }
+        match derive(k, s) {
+            Ok(o) => outputs.push(o),
+            Err(why) if rounds_loop => underived.push((k, why)),
+            Err(why) => return Err(why),
+        }
     }
-    Ok(Plan { stores, loads, last, outputs })
+    let mut transitions: Vec<Transition> = Vec::new();
+    for s in &stores {
+        if !transitions.iter().any(|t| t.buf == s.buf) {
+            transitions.push(transition(&s.buf, s.param, &stores, proto));
+        }
+    }
+    Ok(Plan { stores, loads, last, outputs, underived, transitions })
+}
+
+impl Case {
+    /// `x`, a value of the store's thread in the iteration `round`, for the thread and
+    /// the iteration of this case.
+    pub fn of(&self, x: &Sym, round: Option<usize>) -> Sym {
+        let x = match (round, &self.round) {
+            (Some(b), Some(r)) => x.replace(&|y| match y {
+                Sym::Var(v) if *v == b => Some(r.clone()),
+                _ => None,
+            }),
+            _ => x.clone(),
+        };
+        simp(at_thread(&x, &self.thread))
+    }
+}
+
+/// The thread that a condition of the store names: `thread_idx() == e`.
+fn pinned_thread(guards: &[Sym]) -> Option<Sym> {
+    let fixed = |e: &Sym| !e.mentions(&|x| matches!(x, Sym::Tid | Sym::Warp | Sym::WarpLoad(..)));
+    for g in guards {
+        if let Sym::Cmp(CmpOp::Eq, a, b) = g {
+            match (&**a, &**b) {
+                (Sym::Tid, e) | (e, Sym::Tid) if fixed(e) => return Some(e.clone()),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// The stores to `buf`, each solved for who stores to cell `Sym::Var(CELL)` in the block
+/// phase before `Sym::Var(PHASE)`.
+fn transition(buf: &str, param: bool, stores: &[Store], proto: &Protocol) -> Transition {
+    let (phase, cell) = (Sym::Var(PHASE), Sym::Var(CELL));
+    let mut cases = Vec::new();
+    for (k, s) in stores.iter().enumerate().filter(|(_, s)| s.buf == buf) {
+        let line = proto.sites[s.site].span.start().line;
+        if s.from != s.bp {
+            let why = format!(
+                "the asynchronous copy to `{}` at line {} (what its cell holds while the copy is in flight is not said)",
+                buf, line
+            );
+            return Transition { buf: buf.to_string(), param, cases: Err(why) };
+        }
+        if s.binders.iter().any(|b| Some(*b) != s.round) {
+            let why = format!(
+                "the store to `{}` at line {} (in a loop without barriers: which iteration stores to a given cell is not found)",
+                buf, line
+            );
+            return Transition { buf: buf.to_string(), param, cases: Err(why) };
+        }
+        // the iteration: the phase of the store is `c * v + d`
+        let round = s.round.map(|b| {
+            let c = sym::var_coeff(&s.bp, b).unwrap_or(1);
+            let d = simp(s.bp.replace(&|x| match x {
+                Sym::Var(v) if *v == b => Some(int(0)),
+                _ => None,
+            }));
+            let rest = sym::sub(sym::sub(phase.clone(), int(1)), d);
+            (b, if c == 1 { rest } else { simp(Sym::Div(Box::new(rest), Box::new(int(c)))) })
+        });
+        let at_round = |x: &Sym| match &round {
+            Some((b, r)) => simp(x.replace(&|y| match y {
+                Sym::Var(v) if v == b => Some(r.clone()),
+                _ => None,
+            })),
+            None => x.clone(),
+        };
+        let index = at_round(&s.index);
+        let guards: Vec<Sym> = s.guards.iter().map(&at_round).collect();
+        let Some(thread) = sym::thread_of(&index, &cell).or_else(|| pinned_thread(&guards)) else {
+            let why = format!(
+                "the store to `{}` at line {} (which thread stores to a given cell is not found: its index is not `e + thread_idx()`, and no condition of it is `thread_idx() == e`)",
+                buf, line
+            );
+            return Transition { buf: buf.to_string(), param, cases: Err(why) };
+        };
+        cases.push(Case { store: k, thread, round: round.map(|(_, r)| r) });
+    }
+    Transition { buf: buf.to_string(), param, cases: Ok(cases) }
 }
 
 #[cfg(test)]
@@ -605,6 +853,7 @@ mod tests {
             (Kind::StoreValue, "store-value"),
             (Kind::SeveralStores, "several-stores"),
             (Kind::LoadOrigin, "load-origin"),
+            (Kind::PhaseAcrossLoop, "phase-across-loop"),
         ];
         for (kind, code) in codes {
             assert_eq!(kind.code(), code);
@@ -629,18 +878,38 @@ mod tests {
         let cases = [
             (
                 "barrier-count",
-                "the number of block barriers is not a constant",
-                "kernel fn k(n: u32, y: &Buf) {
-                    for r in 0..n { sync_threads(); }
+                "a barrier or a declared-uniform condition inside a branch",
+                "kernel fn k(y: &Buf) {
+                    if block_idx() == 0 { sync_threads(); }
                     y[thread_idx()] = 1;
                 }",
             ),
             (
                 "barrier-count",
-                "a barrier or a declared-uniform condition inside a branch or a loop",
-                "kernel fn k(y: &Buf) {
-                    for r in 0..2 { sync_threads(); }
+                "a branch or a loop with barriers inside a loop with barriers",
+                "kernel fn k(n: u32, y: &Buf) {
+                    for r in 0..n { for q in 0..2 { sync_threads(); } }
                     y[thread_idx()] = 1;
+                }",
+            ),
+            (
+                "phase-across-loop",
+                "a store to `s` in a block phase that goes on across the head or the end of an iteration of the loop with barriers at line 3",
+                "kernel fn k(n: u32, y: &Buf) {
+                    let s = shared_buf(64);
+                    for r in 0..n { sync_threads(); s[thread_idx()] = r; }
+                    y[thread_idx()] = 1;
+                }",
+            ),
+            (
+                "store-in-loop",
+                "a store to `s` inside a loop that is inside a loop with barriers",
+                "kernel fn k(n: u32, y: &Buf) {
+                    let s = shared_buf(64);
+                    for r in 0..n {
+                        for j in 0..4 { s[4 * thread_idx() + j] = j; }
+                        sync_threads();
+                    }
                 }",
             ),
             (
@@ -818,7 +1087,7 @@ mod tests {
         }
         // every kind but `internal` (the next test)
         let reached: BTreeSet<&str> = cases.iter().map(|c| c.0).collect();
-        assert_eq!(reached.len(), 8, "{:?}", reached);
+        assert_eq!(reached.len(), 9, "{:?}", reached);
     }
 
     #[test]
@@ -829,9 +1098,10 @@ mod tests {
         let a = analysed("kernel fn k(y: &Buf) { y[thread_idx()] = 1; }");
         let (kernel, proto, last) = (&a.kernel, &a.inferred.protocol, &a.inferred.last_bp);
         let log = [(proto.sites[0].id, Some((int(1), Ty::U32)))];
-        assert!(plan(kernel, proto, last, proto, &log, true).is_ok());
+        assert!(plan(kernel, proto, last, proto, &log, true, None).is_ok());
         let why = |proto: &Protocol, shadow: &Protocol, clean: bool| {
-            let w = plan(kernel, proto, last, shadow, &log, clean).err().expect("not followed");
+            let w =
+                plan(kernel, proto, last, shadow, &log, clean, None).err().expect("not followed");
             (w.code(), w.to_string())
         };
         let is = |code: &'static str, sentence: &str| (code, sentence.to_string());
@@ -852,7 +1122,7 @@ mod tests {
         p.sites[0].wp = int(1);
         assert_eq!(
             why(&p, &p, true),
-            is("barrier-count", "a store to `y` in a phase that is not a constant")
+            is("barrier-count", "a store to `y` in a warp phase that is not the first")
         );
         // a store under a condition on the variable of a loop that is not around it
         let mut p = proto.clone();
@@ -861,13 +1131,20 @@ mod tests {
             why(&p, &p, true),
             is("store-in-loop", "a store to `y` under a condition on the variable of another loop")
         );
+        // what the walk for values refused comes first
+        let refused = NotFollowed::new(Kind::PhaseAcrossLoop, "a phase across a loop");
+        let w = plan(kernel, proto, last, proto, &log, true, Some(refused.clone())).unwrap_err();
+        assert_eq!(w, refused);
         // a load in a block phase that is not a constant, when a value is followed back
         let mut r =
             Resolver { stores: &[], is_param: &|_| true, steps: Vec::new(), conds: Vec::new() };
         let w = r.host(&Sym::At("y".into(), Box::new(int(0)), Box::new(Sym::Bdim))).unwrap_err();
         assert_eq!(
             (w.code(), w.to_string()),
-            is("internal", "internal: a block phase that is not a constant")
+            is(
+                "load-origin",
+                "a load from `y`, which the kernel stores to, in or after a loop with barriers (what a cell holds across the rounds is for an `ensures` to say)"
+            )
         );
     }
 }

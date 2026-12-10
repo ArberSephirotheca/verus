@@ -10,6 +10,7 @@
 pub mod check;
 pub mod cuda;
 pub mod emit;
+pub mod ensures;
 pub mod export;
 pub mod fmt;
 pub mod infer;
@@ -26,11 +27,17 @@ use verus_syn::{Item, ItemFn};
 /// `kernel` is not a keyword of the parser: `kernel fn NAME` is recognised here, on the
 /// token stream of a `verus!` block, and becomes `fn <MANGLE>NAME`, which `expand_items`
 /// picks up after parsing. This keeps the parser fork (`dependencies/syn`) unchanged.
+///
+/// So is the proof of an `ensures` clause of a kernel: `CLAUSE by { PROOF }` becomes the two
+/// clauses `CLAUSE, ensures_by__({ PROOF })` (`kernel::BY`), which `kernel::parse` puts
+/// together again. This is done from the name of a kernel to the next `fn`: there, `by`
+/// before braces and outside every bracket is nothing else.
 pub fn preprocess(stream: TokenStream) -> TokenStream {
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
     let mut out: Vec<TokenTree> = Vec::with_capacity(tokens.len());
     let is_ident =
         |t: Option<&TokenTree>, name: &str| matches!(t, Some(TokenTree::Ident(i)) if i == name);
+    let mut in_kernel = false;
     let mut i = 0;
     while i < tokens.len() {
         if is_ident(tokens.get(i), "kernel") && is_ident(tokens.get(i + 1), "fn") {
@@ -40,8 +47,31 @@ pub fn preprocess(stream: TokenStream) -> TokenStream {
                     &format!("{}{}", kernel::MANGLE, name),
                     name.span(),
                 )));
+                in_kernel = true;
                 i += 3;
                 continue;
+            }
+        }
+        if is_ident(tokens.get(i), "fn") {
+            in_kernel = false;
+        }
+        if in_kernel && is_ident(tokens.get(i), "by") {
+            if let Some(TokenTree::Group(g)) = tokens.get(i + 1) {
+                if g.delimiter() == Delimiter::Brace {
+                    let span = tokens[i].span();
+                    let mut comma = proc_macro2::Punct::new(',', proc_macro2::Spacing::Alone);
+                    comma.set_span(span);
+                    out.push(TokenTree::Punct(comma));
+                    out.push(TokenTree::Ident(Ident::new(kernel::BY, span)));
+                    let mut arg = Group::new(
+                        Delimiter::Parenthesis,
+                        std::iter::once(tokens[i + 1].clone()).collect(),
+                    );
+                    arg.set_span(g.span());
+                    out.push(TokenTree::Group(arg));
+                    i += 2;
+                    continue;
+                }
             }
         }
         // the body of an inline module: `mod NAME { .. }`
@@ -210,13 +240,29 @@ pub struct Followed {
     pub name: String,
     /// Why the inference does not follow the kernel's values; `None` when it does.
     pub why_not: Option<values::NotFollowed>,
+    /// A followed kernel with a loop with barriers: the buffer arguments for which the
+    /// launch does not derive what the kernel leaves in them (an `ensures` of the kernel
+    /// can say it), each with the reason.
+    pub underived: Vec<(String, values::NotFollowed)>,
+    /// The kernel has an `ensures`.
+    pub ensures: bool,
 }
 
-/// `NAME followed`, or `NAME not-followed CODE: SENTENCE`.
+/// `NAME followed`, `NAME followed ensures`, or `NAME not-followed CODE: SENTENCE`; after a
+/// followed kernel, `; underived BUF CODE: SENTENCE` for each such buffer.
 impl std::fmt::Display for Followed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.why_not {
-            None => write!(f, "{} followed", self.name),
+            None => {
+                write!(f, "{} followed", self.name)?;
+                if self.ensures {
+                    write!(f, " ensures")?;
+                }
+                for (buf, why) in &self.underived {
+                    write!(f, "; underived {} {}: {}", buf, why.code(), why)?;
+                }
+                Ok(())
+            }
             Some(why) => write!(f, "{} not-followed {}: {}", self.name, why.code(), why),
         }
     }
@@ -233,7 +279,21 @@ pub fn followed_items(items: &[Item]) -> Vec<Result<Followed, Vec<Error>>> {
                 // it is the launch that says so: a kernel without one has only errors (the
                 // inference may accept a kernel whose launch contract is then rejected)
                 expand_analysed(&a)?;
-                Ok(Followed { name: a.kernel.name.to_string(), why_not: a.inferred.values.err() })
+                let mut underived: Vec<(String, values::NotFollowed)> = Vec::new();
+                if let Ok(plan) = &a.inferred.values {
+                    for (k, why) in &plan.underived {
+                        let buf = &plan.stores[*k].buf;
+                        if !underived.iter().any(|(b, _)| b == buf) {
+                            underived.push((buf.clone(), why.clone()));
+                        }
+                    }
+                }
+                Ok(Followed {
+                    name: a.kernel.name.to_string(),
+                    why_not: a.inferred.values.err(),
+                    underived,
+                    ensures: !a.kernel.ensures.is_empty(),
+                })
             })),
             Item::Mod(m) => {
                 if let Some((_, content)) = &m.content {
@@ -300,9 +360,6 @@ mod tests {
             Missing::CompoundStore => "kernel fn k(y: &Buf) { y[thread_idx()] += 1; }",
             Missing::TypedBuffers => "kernel fn k(x: &u32, y: &Buf) { y[thread_idx()] = 1; }",
             Missing::GenericKernel => "kernel fn k<T>(y: &Buf) { y[thread_idx()] = 1; }",
-            Missing::KernelPostcondition => {
-                "kernel fn k(y: &Buf) ensures true { y[thread_idx()] = 1; }"
-            }
             Missing::NestedItem => "kernel fn k(y: &Buf) { fn f() {} y[thread_idx()] = 1; }",
             Missing::Closure => "kernel fn k(y: &Buf) { let f = |a: u32| a; y[thread_idx()] = 1; }",
             Missing::Match => "kernel fn k(y: &Buf) { match thread_idx() { _ => { y[0] = 1; } } }",
@@ -466,7 +523,7 @@ mod tests {
         // the value is the one the source has before the launch, a store in the wait's phase
         let plan = a.inferred.values.as_ref().expect("the values are followed");
         let copy = plan.stores.iter().find(|s| s.buf == "s").expect("the copy is a store");
-        assert_eq!((copy.from, copy.bp), (0, 1));
+        assert_eq!((copy.from.as_int(), copy.bp.as_int()), (Some(0), Some(1)));
         // the exported protocol marks the two sites
         let json = export::kernel(&a.kernel, p);
         assert_eq!(json.matches("\"until\": ").count(), 2, "{}", json);
@@ -863,7 +920,7 @@ mod tests {
             }",
         );
         let plan = a.inferred.values.as_ref().expect("the values are followed");
-        assert_eq!(plan.last, 1);
+        assert_eq!(plan.last.as_int(), Some(1));
         assert_eq!(plan.stores.len(), 2);
         assert_eq!(plan.outputs.len(), 1);
         // out after the launch: x before it, at the rotated index, loaded through `s`
@@ -966,6 +1023,229 @@ mod tests {
             );
             assert!(text.contains(&doc), "{}", doc);
         }
+    }
+
+    /// A kernel with rounds; `ENSURES` is where its `ensures` goes.
+    const ROUNDS: &str = "kernel fn rounds(n: u32, x: &Buf, out: &Buf)
+        requires block_dim() <= 64
+        ENSURES
+    {
+        let s = shared_buf(64);
+        s[thread_idx()] = x[thread_idx()];
+        sync_threads();
+        for r in 0..n {
+            s[thread_idx()] = s[thread_idx()].wrapping_add(1);
+            sync_threads();
+        }
+        out[thread_idx()] = s[thread_idx()];
+    }";
+
+    /// The text of the expansion of the kernels in `src`, and its errors.
+    fn expansion(src: &str) -> (String, Vec<String>) {
+        let tokens = preprocess(src.parse().expect("the source lexes"));
+        let items = verus_syn::parse2::<Items>(tokens).expect("the source parses").0;
+        let (out, errors) = expand_stream(items);
+        (out.to_string(), errors.into_iter().map(|e| e.msg).collect())
+    }
+
+    #[test]
+    fn a_loop_with_barriers_is_followed_round_by_round() {
+        let a = analysed(&ROUNDS.replace("ENSURES", ""));
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        // the store of a round is in the block phase of its round, the last store after them
+        let phases: Vec<(String, String, bool)> = plan
+            .stores
+            .iter()
+            .map(|s| (s.buf.clone(), text(&a, &s.bp), s.round.is_some()))
+            .collect();
+        assert_eq!(
+            phases,
+            [
+                ("s".to_string(), "0int".to_string(), false),
+                ("s".to_string(), "((r as int) + 1int)".to_string(), true),
+                ("out".to_string(), "((n as int) + 1int)".to_string(), false),
+            ]
+        );
+        assert_eq!(text(&a, &plan.last), "((n as int) + 1int)");
+        // what the rounds leave in `out` is not derived: it is for an `ensures` to say
+        assert!(plan.outputs.is_empty());
+        let underived: Vec<(&str, &str)> = plan
+            .underived
+            .iter()
+            .map(|(k, why)| (plan.stores[*k].buf.as_str(), why.code()))
+            .collect();
+        assert_eq!(underived, [("out", "barrier-count")]);
+        // who stores to cell `i__` of `s` in the phase before `p__`: thread `i__`, in the
+        // first phase or in round `p__ - 2`
+        let names = |v: usize| match v {
+            values::PHASE => "p__".to_string(),
+            values::CELL => "i__".to_string(),
+            _ => a.inferred.protocol.binders[v].name.clone(),
+        };
+        let show = |s: &sym::Sym| {
+            sym::verus(
+                s,
+                &Names { launch: "l", tid: "tid", warp: None, var: &names, param_prefix: "" },
+            )
+        };
+        let t = plan.transitions.iter().find(|t| t.buf == "s").expect("`s` is stored to");
+        assert!(!t.param);
+        let cases: Vec<(String, Option<String>)> = t
+            .cases
+            .as_ref()
+            .expect("the stores are solved")
+            .iter()
+            .map(|c| (show(&c.thread), c.round.as_ref().map(&show)))
+            .collect();
+        assert_eq!(
+            cases,
+            [
+                ("(i__ as int)".to_string(), None),
+                ("(i__ as int)".to_string(), Some("((p__ as int) - 2int)".to_string())),
+            ]
+        );
+        assert!(plan.transitions.iter().any(|t| t.buf == "out" && t.param));
+
+        // the line of `gpu-kernel followed`
+        let line = |src: &str| {
+            let tokens = preprocess(src.parse().unwrap());
+            let items = verus_syn::parse2::<Items>(tokens).unwrap().0;
+            match followed_items(&items).remove(0) {
+                Ok(f) => f.to_string(),
+                Err(e) => panic!("{}", e[0].msg),
+            }
+        };
+        let why = "; underived out barrier-count: a store to `out` in or after a loop with barriers (the number of block barriers is not a constant)";
+        assert_eq!(line(&ROUNDS.replace("ENSURES", "")), format!("rounds followed{}", why));
+        assert_eq!(
+            line(&ROUNDS.replace("ENSURES", "ensures out[0] == old(x)[0]")),
+            format!("rounds followed ensures{}", why)
+        );
+        // the documentation of the launch says so too
+        let (out, errors) = expansion(&ROUNDS.replace("ENSURES", ""));
+        assert!(errors.is_empty(), "{:?}", errors);
+        assert!(
+            out.contains("what its rounds leave in `out` is not derived (the kernel has a store to `out` in or after a loop with barriers (the number of block barriers is not a constant))"),
+            "{}",
+            out
+        );
+        // in every round the thread keeps the promise of the phase of that round
+        assert!(
+            out.contains("self . mine (l__ , t2__ , ((((r as int) + 1int)) as nat)"),
+            "{}",
+            out
+        );
+        assert!(
+            out.contains("th__ . stores () == Map :: < (nat , int) , u32 > :: empty ()"),
+            "{}",
+            out
+        );
+    }
+
+    #[test]
+    fn the_proof_of_an_ensures_clause_is_handed_over_and_put_back() {
+        let a = analysed(&ROUNDS.replace(
+            "ENSURES",
+            "ensures
+                out[0] == old(x)[0] by { assert(at(s, 1)[0] == old(x)[0]); },
+                forall|i: int| 0 <= i < 4 ==> out[i] == out[i],
+                true by { }",
+        ));
+        let has_proof: Vec<bool> = a.kernel.ensures.iter().map(|e| e.proof.is_some()).collect();
+        assert_eq!(has_proof, [true, false, true]);
+        let stmts: Vec<usize> = a
+            .kernel
+            .ensures
+            .iter()
+            .map(|e| e.proof.as_ref().map_or(0, |p| p.stmts.len()))
+            .collect();
+        assert_eq!(stmts, [1, 0, 0]);
+        // without a comma after the last proof, and a body that starts at once
+        let a = analysed(
+            "kernel fn k(y: &Buf) ensures true by { assert(true); } { y[thread_idx()] = 1; }",
+        );
+        assert_eq!(a.kernel.ensures.len(), 1);
+        assert!(a.kernel.ensures[0].proof.is_some());
+        // a proof belongs to the clause before it
+        assert_eq!(
+            rejection("kernel fn k(y: &Buf) ensures true by { } by { } { y[thread_idx()] = 1; }"),
+            "`by { .. }` follows the clause it proves: `ensures CLAUSE by { PROOF }`"
+        );
+        // `by` in the body of a kernel, and after it, is left alone
+        let a = analysed(
+            "kernel fn k(y: &Buf) { proof { assert(1 + 1 == 2) by { } } y[thread_idx()] = 1; }
+             proof fn after() { assert(true) by { } }",
+        );
+        assert!(a.kernel.ensures.is_empty());
+    }
+
+    #[test]
+    fn what_an_ensures_says_and_where() {
+        // a clause about the device before and after the launch, proved from the phases
+        let (out, errors) = expansion(&ROUNDS.replace(
+            "ENSURES",
+            "ensures
+                block_idx() < grid_dim() && block_dim() <= 64 && out[0] == old(x)[0] && x[1] == old(x)[1]
+                by { assert(at(s, 1)[0] == old(x)[0]); }",
+        ));
+        assert!(errors.is_empty(), "{:?}", errors);
+        for part in [
+            // one lemma about one block, with a name for every buffer at the entry of a phase
+            "pub proof fn ensures__ (& self , l__ : Launch , mem0__ : Device , after__ : Device)",
+            "pub open spec fn s_at (& self , l : Launch , p : int , i : int) -> u32",
+            "pub open spec fn block (b__ : nat) -> bool",
+            // inside the lemma: the block is `l__`, the device after it `after__`; a buffer
+            // the kernel has no store to holds what it held
+            "(l__ . bidx) < (l__ . gdim) && (l__ . bdim) <= 64 && after__ . mem (out . id () , (0) as int) == mem0__ . mem (x . id () , (0) as int) && mem0__ . mem (x . id () , (1) as int) == mem0__ . mem (x . id () , (1) as int)",
+            "assert (self . s_at (l__ , (1) as int , (0) as int) == mem0__ . mem (x . id () , (0) as int))",
+            // the launch: for every block, by plain names
+            "forall | b__ : nat | # ! [trigger Self :: block (b__)] ! (Self :: block (b__) && b__ < grid_dim) || (b__ < (grid_dim as nat) && (block_dim as nat) <= 64 && final (dev) . mem (out . id () , (0) as int) == old (dev) . mem (x . id () , (0) as int)",
+            "k . ensures__ (l__ , mem0__ , * dev)",
+        ] {
+            assert!(out.contains(part), "{}\n\n{}", part, out);
+        }
+        // the facts of the stores to `s`, before the author's proof: the first phase, a round
+        assert!(out.contains("self . val_1 (l__ , ((i__ as int)) as nat)"), "{}", out);
+        assert!(
+            out.contains("self . alone_3 (l__ , ((i__ as int)) as nat , (p__ - 1) as nat , i__)"),
+            "{}",
+            out
+        );
+
+        // what a clause cannot say
+        let rejected = |ensures: &str| {
+            let (_, errors) = expansion(&ROUNDS.replace("ENSURES", ensures));
+            errors.join("; ")
+        };
+        assert_eq!(
+            rejected("ensures out[0] == at(s, 1)[0]"),
+            "`at(buf, p)[i]` is a cell while the block runs: it can be written in the proof of a clause (`by { .. }`), not in the clause"
+        );
+        assert_eq!(
+            rejected("ensures out[thread_idx() as int] == 0"),
+            "an `ensures` is about a whole block: it cannot mention `thread_idx()`"
+        );
+        assert_eq!(
+            rejected("ensures s[0] == 0"),
+            "`s` is a shared array: it has no cells before or after the launch (in the proof of a clause, `at(s, p)[i]` is a cell of it when the block enters block phase `p`)"
+        );
+        // a kernel that is not followed has no `ensures`: nothing is known to check it with
+        let (_, errors) = expansion(
+            "kernel fn k(y: &Buf) ensures y[0] == 1 { y[thread_idx()] = 1; sync_warp(); }",
+        );
+        assert_eq!(
+            errors,
+            [
+                "`ensures` on a kernel whose stores the inference does not follow: the kernel has a warp barrier (what a cell holds across one is not derived yet)"
+            ]
+        );
+        // a store whose thread is not found: nothing is stated about its buffer
+        let (_, errors) = expansion(
+            "kernel fn k(y: &Buf) ensures y[0] == 1 by { assert(at(y, 1)[0] == 1); } { y[2 * thread_idx()] = 1; }",
+        );
+        assert_eq!(errors.len(), 2, "{:?}", errors);
+        assert!(errors[0].starts_with("nothing is stated about what the launch leaves in `y`: the kernel has the store to `y` at line 1 (which thread stores to a given cell is not found"), "{:?}", errors);
+        assert!(errors[1].starts_with("nothing is stated about `y` during the launch: the kernel has the store to `y` at line 1"), "{:?}", errors);
     }
 
     #[test]
