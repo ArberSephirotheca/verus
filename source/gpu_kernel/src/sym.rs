@@ -1,4 +1,5 @@
-//! Symbolic values: what the inference knows about an integer or a condition of the kernel.
+//! Symbolic values: what the inference knows about an integer, a condition or a float of the
+//! kernel.
 //!
 //! A value is an expression over the kernel's parameters, the launch (`blockDim.x` ...), the
 //! thread (`threadIdx.x`) and the variables of the enclosing counted loops. Everything else
@@ -8,11 +9,16 @@
 //! Integers are mathematical: Verus proves that executable arithmetic does not overflow, so
 //! the executable expression and the same expression read over `int` have the same value.
 //! The operations that do wrap (`wrapping_add` ...) are explicit nodes.
+//!
+//! Floats (gpu/rfcs/0011) are not computed with: a float value is a literal, a parameter, the
+//! bits of a cell read as a float, or an operation of the device applied to float values, by
+//! its name in the model (`Sym::F`). Two float values are the same when they are the same
+//! operations on the same values.
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-/// The integer types the inference tracks. `Lit` is an integer literal without a suffix.
+/// The types the inference tracks. `Lit` is an integer literal without a suffix.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 pub enum Ty {
     U8,
@@ -22,6 +28,7 @@ pub enum Ty {
     Usize,
     Bool,
     Lit,
+    F32,
 }
 
 impl Ty {
@@ -33,8 +40,14 @@ impl Ty {
             "u64" => Ty::U64,
             "usize" => Ty::Usize,
             "bool" => Ty::Bool,
+            "f32" => Ty::F32,
             _ => return None,
         })
+    }
+
+    /// An integer type (or a literal of one).
+    pub fn is_int(self) -> bool {
+        !matches!(self, Ty::Bool | Ty::F32)
     }
 
     pub fn name(self) -> &'static str {
@@ -46,6 +59,7 @@ impl Ty {
             Ty::Usize => "usize",
             Ty::Bool => "bool",
             Ty::Lit => "u32",
+            Ty::F32 => "f32",
         }
     }
 
@@ -53,7 +67,7 @@ impl Ty {
         match self {
             Ty::U8 => 8,
             Ty::U16 => 16,
-            Ty::U32 | Ty::Lit => 32,
+            Ty::U32 | Ty::Lit | Ty::F32 => 32,
             Ty::U64 | Ty::Usize => 64,
             Ty::Bool => 1,
         }
@@ -131,6 +145,77 @@ impl WrapOp {
     }
 }
 
+/// The operations of the device on floats that the model names (gpu/rfcs/0011).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
+pub enum FOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Max,
+    Exp2,
+    Log2,
+}
+
+impl FOp {
+    pub const ALL: [FOp; 7] =
+        [FOp::Add, FOp::Sub, FOp::Mul, FOp::Div, FOp::Max, FOp::Exp2, FOp::Log2];
+
+    /// The model's specification function: the name of the result.
+    pub fn spec(self) -> &'static str {
+        match self {
+            FOp::Add => "fadd",
+            FOp::Sub => "fsub",
+            FOp::Mul => "fmul",
+            FOp::Div => "fdiv",
+            FOp::Max => "fmax",
+            FOp::Exp2 => "fexp2",
+            FOp::Log2 => "flog2",
+        }
+    }
+
+    /// The model's executable function: the operation in a kernel body.
+    pub fn exec(self) -> &'static str {
+        match self {
+            FOp::Add => "f_add",
+            FOp::Sub => "f_sub",
+            FOp::Mul => "f_mul",
+            FOp::Div => "f_div",
+            FOp::Max => "f_max",
+            FOp::Exp2 => "f_exp2",
+            FOp::Log2 => "f_log2",
+        }
+    }
+
+    pub fn arity(self) -> usize {
+        match self {
+            FOp::Exp2 | FOp::Log2 => 1,
+            _ => 2,
+        }
+    }
+
+    pub fn from_exec(name: &str) -> Option<FOp> {
+        FOp::ALL.into_iter().find(|op| op.exec() == name)
+    }
+}
+
+/// The forms of a float value (`Sym::F`).
+#[derive(Clone, PartialEq, Eq, Debug, PartialOrd, Ord)]
+pub enum F {
+    /// A literal, as Verus reads it in a specification (`2.0f32`, `-1.0f32`). No argument.
+    Lit(String),
+    /// An `f32` parameter of the kernel. No argument.
+    Param(String),
+    /// The float with the bits of the one argument, an integer (the model's `f32_of_bits`):
+    /// a cell of a float buffer as it is loaded, `uint_as_float(u)`.
+    OfBits,
+    /// An operation of the device on its arguments, which are floats.
+    Op(FOp),
+    /// VALUES ONLY. What a loop invariant says a float local holds: the one argument is a
+    /// `Sym::Spec` whose template is a float.
+    Kept,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, PartialOrd, Ord)]
 pub enum Sym {
     Int(i128),
@@ -184,6 +269,13 @@ pub enum Sym {
     /// `at__BUF(i, cp, bp)` for a cell in the block's view of memory at the entry of a
     /// phase. The value is the template's, as an integer.
     Spec(String, Vec<Sym>),
+    /// A float value (gpu/rfcs/0011), of the form and with the arguments that `F` says. It
+    /// is printed as an `f32`, not as an `int`. It never occurs in a protocol: where and
+    /// whether a thread accesses memory does not depend on a float.
+    F(F, Vec<Sym>),
+    /// The bits of a float value, an integer (the model's `f32_to_bits`): what a store to a
+    /// float buffer stores, `float_as_uint(x)`.
+    Bits(Box<Sym>),
     Add(Box<Sym>, Box<Sym>),
     Sub(Box<Sym>, Box<Sym>),
     Mul(Box<Sym>, Box<Sym>),
@@ -227,6 +319,16 @@ pub fn not(a: Sym) -> Sym {
     simp(Sym::Not(Box::new(a)))
 }
 
+/// The float with the bits `u`.
+pub fn of_bits(u: Sym) -> Sym {
+    simp(Sym::F(F::OfBits, vec![u]))
+}
+
+/// The bits of the float `f`.
+pub fn bits(f: Sym) -> Sym {
+    simp(Sym::Bits(Box::new(f)))
+}
+
 impl Sym {
     pub fn is_bool(&self) -> bool {
         match self {
@@ -245,6 +347,15 @@ impl Sym {
         match self {
             Sym::Int(k) => Some(*k),
             _ => None,
+        }
+    }
+
+    /// Is the value a float (printed as an `f32`)?
+    pub fn is_float(&self) -> bool {
+        match self {
+            Sym::F(..) => true,
+            Sym::Ite(_, a, _) => a.is_float(),
+            _ => false,
         }
     }
 
@@ -269,7 +380,7 @@ impl Sym {
                 a.walk(f);
                 b.walk(f);
             }
-            Sym::Not(a) | Sym::Load(_, a) | Sym::Mem(_, a) => a.walk(f),
+            Sym::Not(a) | Sym::Load(_, a) | Sym::Mem(_, a) | Sym::Bits(a) => a.walk(f),
             Sym::BlockLoad(_, a, bp) | Sym::At(_, a, bp) => {
                 a.walk(f);
                 bp.walk(f);
@@ -281,7 +392,7 @@ impl Sym {
                 bp.walk(f);
                 wp.walk(f);
             }
-            Sym::Spec(_, args) => {
+            Sym::Spec(_, args) | Sym::F(_, args) => {
                 for a in args {
                     a.walk(f);
                 }
@@ -341,6 +452,8 @@ impl Sym {
             Sym::Spec(t, args) => {
                 Sym::Spec(t.clone(), args.iter().map(|a| a.subst(v, by)).collect())
             }
+            Sym::F(k, args) => Sym::F(k.clone(), args.iter().map(|a| a.subst(v, by)).collect()),
+            Sym::Bits(a) => Sym::Bits(r(a)),
             Sym::Ite(c, a, b) => Sym::Ite(r(c), r(a), r(b)),
             other => other.clone(),
         };
@@ -371,6 +484,8 @@ impl Sym {
             Sym::At(buf, a, bp) => Sym::At(buf.clone(), r(a), r(bp)),
             Sym::Mem(buf, a) => Sym::Mem(buf.clone(), r(a)),
             Sym::Spec(t, args) => Sym::Spec(t.clone(), args.iter().map(|a| a.replace(f)).collect()),
+            Sym::F(k, args) => Sym::F(k.clone(), args.iter().map(|a| a.replace(f)).collect()),
+            Sym::Bits(a) => Sym::Bits(r(a)),
             Sym::Ite(c, a, b) => Sym::Ite(r(c), r(a), r(b)),
             other => other.clone(),
         };
@@ -508,6 +623,8 @@ pub fn nonneg(s: &Sym, lower_of: &dyn Fn(usize) -> Option<Sym>) -> bool {
         }
         Sym::Mod(a, _) => nonneg(a, lower_of),
         Sym::Wrap(..) => true,
+        // the bits of a float are a `u32`
+        Sym::Bits(_) => true,
         Sym::Ite(_, a, b) => nonneg(a, lower_of) && nonneg(b, lower_of),
         _ => false,
     }
@@ -543,6 +660,21 @@ pub fn simp(s: Sym) -> Sym {
         Sym::Load(buf, a) => Sym::Load(buf, Box::new(simp(*a))),
         Sym::Mem(buf, a) => Sym::Mem(buf, Box::new(simp(*a))),
         Sym::Spec(t, args) => Sym::Spec(t, args.into_iter().map(simp).collect()),
+        // The two conversions are inverse to each other (the model's two lemmas; in a body,
+        // the contracts of `uint_as_float` and `float_as_uint`).
+        Sym::F(kind, args) => {
+            let mut args: Vec<Sym> = args.into_iter().map(simp).collect();
+            if kind == F::OfBits && matches!(args.as_slice(), [Sym::Bits(_)]) {
+                if let Some(Sym::Bits(f)) = args.pop() {
+                    return *f;
+                }
+            }
+            Sym::F(kind, args)
+        }
+        Sym::Bits(a) => match simp(*a) {
+            Sym::F(F::OfBits, mut args) if args.len() == 1 => args.remove(0),
+            a => Sym::Bits(Box::new(a)),
+        },
         Sym::At(buf, a, bp) => Sym::At(buf, Box::new(simp(*a)), Box::new(simp(*bp))),
         Sym::BlockLoad(buf, a, bp) => Sym::BlockLoad(buf, Box::new(simp(*a)), Box::new(simp(*bp))),
         Sym::WarpLoad(buf, a, bp, wp) => {
@@ -818,11 +950,66 @@ pub struct Names<'a> {
     pub param_prefix: &'a str,
 }
 
-/// The value as a Verus specification expression of type `int` (or `bool`).
+/// The value as a Verus specification expression of type `int` (or `bool`; a float value:
+/// `f32`).
 pub fn verus(s: &Sym, n: &Names) -> String {
     let mut out = String::new();
     put(s, n, &mut out);
     out
+}
+
+/// The value as a Verus specification expression of type `u32`: what a cell holds. The bits
+/// of a float are printed as they are (`f32_to_bits(f)`), not by way of `int`: Verus has no
+/// bound for them from which it could undo the two casts.
+pub fn verus_u32(s: &Sym, n: &Names) -> String {
+    match s {
+        Sym::Bits(f) => format!("f32_to_bits({})", verus(f, n)),
+        _ => format!("({}) as u32", verus(s, n)),
+    }
+}
+
+/// A cell of memory as the `u32` that the model has for it. `false`: `s` is not a cell.
+fn put_cell(s: &Sym, n: &Names, out: &mut String) -> bool {
+    match s {
+        Sym::Load(buf, a) => {
+            let _ = write!(out, "{}.run.grid().stable({}{}.id(), ", n.launch, n.param_prefix, buf);
+            put(a, n, out);
+            out.push(')');
+        }
+        // (the kernel syntax has no cluster barrier: the cluster phase is 0)
+        Sym::BlockLoad(buf, a, bp) => {
+            let _ = write!(out, "{}.run.block_stable({}{}.id(), ", n.launch, n.param_prefix, buf);
+            put(a, n, out);
+            out.push_str(", 0nat, (");
+            put(bp, n, out);
+            out.push_str(") as nat)");
+        }
+        Sym::WarpLoad(buf, a, bp, wp) => {
+            let _ = write!(out, "{}.run.stable({}{}.id(), ", n.launch, n.param_prefix, buf);
+            put(a, n, out);
+            out.push_str(", 0nat, (");
+            put(bp, n, out);
+            out.push_str(") as nat, (");
+            put(&Sym::Warp, n, out);
+            out.push_str(") as nat, (");
+            put(wp, n, out);
+            out.push_str(") as nat)");
+        }
+        Sym::At(buf, a, bp) => {
+            let _ = write!(out, "{}.run.at({}{}.id(), ", n.launch, n.param_prefix, buf);
+            put(a, n, out);
+            out.push_str(", 0nat, (");
+            put(bp, n, out);
+            out.push_str(") as nat)");
+        }
+        Sym::Mem(buf, a) => {
+            let _ = write!(out, "{}.mem({}{}.id(), ", MEM0, n.param_prefix, buf);
+            put(a, n, out);
+            out.push(')');
+        }
+        _ => return false,
+    }
+    true
 }
 
 fn put(s: &Sym, n: &Names, out: &mut String) {
@@ -872,45 +1059,58 @@ fn put(s: &Sym, n: &Names, out: &mut String) {
         Sym::Var(v) => {
             let _ = write!(out, "({} as int)", (n.var)(*v));
         }
-        Sym::Load(buf, a) => {
-            let _ = write!(out, "({}.run.grid().stable({}{}.id(), ", n.launch, n.param_prefix, buf);
-            put(a, n, out);
-            out.push_str(") as int)");
-        }
-        // (the kernel syntax has no cluster barrier: the cluster phase is 0)
-        Sym::BlockLoad(buf, a, bp) => {
-            let _ = write!(out, "({}.run.block_stable({}{}.id(), ", n.launch, n.param_prefix, buf);
-            put(a, n, out);
-            out.push_str(", 0nat, (");
-            put(bp, n, out);
-            out.push_str(") as nat) as int)");
-        }
-        Sym::WarpLoad(buf, a, bp, wp) => {
-            let _ = write!(out, "({}.run.stable({}{}.id(), ", n.launch, n.param_prefix, buf);
-            put(a, n, out);
-            out.push_str(", 0nat, (");
-            put(bp, n, out);
-            out.push_str(") as nat, (");
-            put(&Sym::Warp, n, out);
-            out.push_str(") as nat, (");
-            put(wp, n, out);
-            out.push_str(") as nat) as int)");
-        }
-        Sym::At(buf, a, bp) => {
-            let _ = write!(out, "({}.run.at({}{}.id(), ", n.launch, n.param_prefix, buf);
-            put(a, n, out);
-            out.push_str(", 0nat, (");
-            put(bp, n, out);
-            out.push_str(") as nat) as int)");
-        }
-        Sym::Mem(buf, a) => {
-            let _ = write!(out, "({}.mem({}{}.id(), ", MEM0, n.param_prefix, buf);
-            put(a, n, out);
-            out.push_str(") as int)");
+        Sym::Load(..) | Sym::BlockLoad(..) | Sym::WarpLoad(..) | Sym::At(..) | Sym::Mem(..) => {
+            out.push('(');
+            put_cell(s, n, out);
+            out.push_str(" as int)");
         }
         Sym::Spec(template, args) => {
             out.push_str("((");
             out.push_str(&expand(template, args, n));
+            out.push_str(") as int)");
+        }
+        Sym::F(kind, args) => match (kind, args.as_slice()) {
+            (F::Lit(text), _) if text.starts_with('-') => {
+                let _ = write!(out, "({})", text);
+            }
+            (F::Lit(text), _) => out.push_str(text),
+            (F::Param(p), _) => {
+                let _ = write!(out, "{}{}", n.param_prefix, p);
+            }
+            (F::OfBits, [Sym::Int(k)]) if (0..=u32::MAX as i128).contains(k) => {
+                let _ = write!(out, "f32_of_bits({}u32)", k);
+            }
+            (F::OfBits, [u]) => {
+                out.push_str("f32_of_bits(");
+                if !put_cell(u, n, out) {
+                    out.push('(');
+                    put(u, n, out);
+                    out.push_str(") as u32");
+                }
+                out.push(')');
+            }
+            (F::Kept, [Sym::Spec(template, inner)]) => {
+                out.push('(');
+                out.push_str(&expand(template, inner, n));
+                out.push(')');
+            }
+            (F::Op(op), _) => {
+                out.push_str(op.spec());
+                out.push('(');
+                for (k, a) in args.iter().enumerate() {
+                    if k > 0 {
+                        out.push_str(", ");
+                    }
+                    put(a, n, out);
+                }
+                out.push(')');
+            }
+            // (not built: `OfBits` and `Kept` have one argument)
+            _ => out.push_str("arbitrary::<f32>()"),
+        },
+        Sym::Bits(f) => {
+            out.push_str("(f32_to_bits(");
+            put(f, n, out);
             out.push_str(") as int)");
         }
         Sym::Add(a, b) => bin("+", a, b, out),
@@ -1019,7 +1219,9 @@ fn put_json(s: &Sym, vn: &dyn Fn(usize) -> String, out: &mut String) {
             out.push('}');
         }
         // (a value of `crate::values`; no protocol contains one)
-        Sym::At(..) | Sym::Mem(..) | Sym::Spec(..) => out.push_str("{\"kind\": \"values-only\"}"),
+        Sym::At(..) | Sym::Mem(..) | Sym::Spec(..) | Sym::F(..) | Sym::Bits(..) => {
+            out.push_str("{\"kind\": \"values-only\"}")
+        }
         Sym::Add(a, b) => bin("binary", Some("add"), a, b, out),
         Sym::Sub(a, b) => bin("binary", Some("sub"), a, b, out),
         Sym::Mul(a, b) => bin("binary", Some("mul"), a, b, out),

@@ -41,6 +41,16 @@
 //! that no access of the thread touches a cell of a copy in flight and that the thread ends
 //! with none.
 //!
+//! Floats (gpu/rfcs/0011; `Walker::float`). A cell of a buffer of `f32` cells is loaded
+//! through `uint_as_float` and stored through `float_as_uint`; an operation on floats is
+//! rewritten to the model's function of its name (`a + b` to `f_add(a, b)`), whose result
+//! the model names (`fadd(a, b)`). A float value is that name applied to the values of its
+//! operands (`Sym::F`). Whether an expression is a float is read off its text before it is
+//! lowered (`Walker::is_float`), because the walk keeps no type for a value it does not
+//! know. A float never reaches the protocol: a comparison of floats is a condition the
+//! inference does not know, and the bits of an operation's result (`float_as_uint`) are a
+//! value only in the walk for values, and there only while no access depends on them.
+//!
 //! Correspondence with faial-subgroup:
 //!   protocol extraction        -> `Walker::site`, the environment and the path
 //!   wellformed.ml              -> `Walker::if_expr`, `Walker::for_loop`: code around a
@@ -49,7 +59,10 @@
 //!                                 inside a barrier loop `entry + (v - lo) * per_iteration`
 
 use crate::kernel::{Error, Kernel, Missing, ParamKind};
-use crate::sym::{self, CmpOp, Names, Sym, Ty, WrapOp, add, cmp, int, ite, mul, not, simp, sub};
+use crate::sym::{
+    self, CmpOp, F, FOp, Names, Sym, Ty, WrapOp, add, bits, cmp, int, ite, mul, not, of_bits, simp,
+    sub,
+};
 use crate::values::{self, NotFollowed, Plan};
 use proc_macro2::Span;
 use quote::format_ident;
@@ -410,6 +423,11 @@ fn is_assign_op(op: &BinOp) -> bool {
     )
 }
 
+/// Is the type `f32` (or `f64`, which is refused where it is used)?
+fn float_type(ty: &Type) -> bool {
+    matches!(ty, Type::Path(p) if p.path.is_ident("f32") || p.path.is_ident("f64"))
+}
+
 fn local_name(e: &Expr) -> Option<String> {
     match e {
         Expr::Path(p) if p.qself.is_none() => p.path.get_ident().map(|i| i.to_string()),
@@ -610,10 +628,12 @@ fn cell_query(ix: &verus_syn::ExprIndex) -> Option<(String, &Expr)> {
 /// assertion): `old(buf)[i]`, cell `i` of a buffer argument that the kernel never stores to,
 /// as it was before the launch (every thread of the launch loads that value); `entry(buf)[i]`,
 /// cell `i` of a buffer or a shared array in the block's view of memory at the entry of the
-/// block phase the thread is in.
+/// block phase the thread is in. A cell of a buffer of `f32` cells is the float with the bits
+/// that the model has for it.
 struct BodyCells<'a> {
     buffer_of: &'a dyn Fn(&Expr) -> Option<String>,
     read_only: &'a dyn Fn(&str) -> bool,
+    is_float: &'a dyn Fn(&str) -> bool,
     errors: Vec<Error>,
 }
 
@@ -649,6 +669,10 @@ impl VisitMut for BodyCells<'_> {
             *e = parse_quote_spanned! {span=>
                 (#th@.launch.run.at(self.#b.id(), (#idx) as int, #th@.cphase, #th@.bphase))
             };
+        }
+        if (self.is_float)(&buf) {
+            let cell = e.clone();
+            *e = parse_quote_spanned! {span=> f32_of_bits(#cell) };
         }
     }
 }
@@ -689,6 +713,7 @@ struct Kept {
 struct Capture<'a> {
     slot: &'a dyn Fn(&str) -> Option<Slot>,
     read_only: &'a dyn Fn(&str) -> bool,
+    is_float: &'a dyn Fn(&str) -> bool,
     /// The block phase at the head of the iteration.
     head_bp: &'a Sym,
     bound: Vec<Vec<String>>,
@@ -718,7 +743,7 @@ impl Capture<'_> {
 
     fn typed(&mut self, v: &Val) -> Option<Expr> {
         match v.ty {
-            Ty::Bool | Ty::Lit => self.hole(v.sym.clone(), None),
+            Ty::Bool | Ty::Lit | Ty::F32 => self.hole(v.sym.clone(), None),
             ty => self.hole(v.sym.clone(), Some(ty.name())),
         }
     }
@@ -809,6 +834,9 @@ impl VisitMut for Capture<'_> {
                         phase
                     )
                 };
+                // a cell of a buffer of floats: the float with those bits
+                let text =
+                    if (self.is_float)(&buf) { format!("f32_of_bits{}", text) } else { text };
                 let new = verus_syn::parse_str::<Expr>(&text).ok();
                 self.put(e, new);
             }
@@ -853,7 +881,9 @@ impl VisitMut for Capture<'_> {
                     // not a name of the body
                     None => return,
                     Some(Slot::LoopVar(b, ty)) => self.typed(&Val { sym: Sym::Var(b), ty }),
-                    Some(Slot::Val(Some(v))) | Some(Slot::Fixed(Some(v))) => self.typed(&v),
+                    Some(Slot::Val(Some(v)))
+                    | Some(Slot::Fixed(Some(v)))
+                    | Some(Slot::Float(Some(v))) => self.typed(&v),
                     Some(_) => None,
                 };
                 self.put(e, new);
@@ -891,6 +921,9 @@ enum Slot {
     /// The variable of a loop with a step: it cannot be assigned, and its value, if the
     /// inference knows it, is `lo + k * step` for the iteration count `k`.
     Fixed(Option<Val>),
+    /// A local or a parameter of type `f32`; `None` when its value is not known. (Its type
+    /// is known all the same: an operation on it is one on floats.)
+    Float(Option<Val>),
 }
 
 type Env = Vec<HashMap<String, Slot>>;
@@ -1069,6 +1102,10 @@ struct Walker<'k> {
     /// attempt of the walk for values, after a first in which such a value reached the
     /// place or the condition of an access: the protocol does not know it there.)
     capture: bool,
+    /// Are the bits of a float that an operation computed (`float_as_uint(a + b)`) a value?
+    /// Only in the walk for values, and there not in a second attempt after a first in which
+    /// such a value reached the place or the condition of an access.
+    float_bits: bool,
     /// From `counted` to the caller that writes the loop: the invariants taken (which of
     /// the loop's, the local, what it holds at the head of an iteration).
     kept_out: Vec<(usize, String, Val)>,
@@ -1201,7 +1238,7 @@ impl<'k> Walker<'k> {
         for scope in self.env.iter_mut() {
             for (k, slot) in scope.iter_mut() {
                 if names.contains(k) {
-                    if let Slot::Val(v) = slot {
+                    if let Slot::Val(v) | Slot::Float(v) = slot {
                         *v = None;
                     }
                 }
@@ -1214,7 +1251,8 @@ impl<'k> Walker<'k> {
         for scope in self.env.iter_mut().rev() {
             if let Some(slot) = scope.get_mut(name) {
                 match slot {
-                    Slot::Val(x) => *x = v,
+                    Slot::Val(x) => *x = v.filter(|v| v.ty != Ty::F32),
+                    Slot::Float(x) => *x = v.filter(|v| v.ty == Ty::F32),
                     Slot::LoopVar(..) | Slot::Fixed(_) => {
                         problem = Some("the variable of a counted loop cannot be assigned")
                     }
@@ -1296,6 +1334,10 @@ impl<'k> Walker<'k> {
 
     /// The expression of a `Sym::Spec`, as the author wrote it, over the names of the body.
     fn body_template(&self, s: &Sym) -> Option<String> {
+        let s = match s {
+            Sym::F(F::Kept, inner) => inner.first()?,
+            other => other,
+        };
         let Sym::Spec(template, args) = s else { return None };
         for a in args {
             a.walk(&mut |x| {
@@ -1331,9 +1373,11 @@ impl<'k> Walker<'k> {
             let (template, args) = {
                 let slot = |n: &str| self.lookup(n).cloned();
                 let read_only = |b: &str| self.read_only(b);
+                let is_float = |b: &str| self.kernel.is_float_buf(b);
                 let mut c = Capture {
                     slot: &slot,
                     read_only: &read_only,
+                    is_float: &is_float,
                     head_bp,
                     bound: Vec::new(),
                     args: Vec::new(),
@@ -1345,7 +1389,9 @@ impl<'k> Walker<'k> {
                 }
                 (quote::ToTokens::to_token_stream(&e).to_string(), c.args)
             };
-            let v = Val { sym: Sym::Spec(template, args), ty: k.ty };
+            let sym = Sym::Spec(template, args);
+            let sym = if k.ty == Ty::F32 { Sym::F(F::Kept, vec![sym]) } else { sym };
+            let v = Val { sym, ty: k.ty };
             if self.value_mode {
                 self.set_local(&k.name, Some(v.clone()));
             }
@@ -1846,6 +1892,14 @@ impl<'k> Walker<'k> {
             );
             return None;
         }
+        if self.kernel.is_float_buf(&dst) != self.kernel.is_float_buf(&src) {
+            self.unsupported(
+                span,
+                Missing::TypedBuffers,
+                "a copy between a buffer of `f32` cells and a buffer of `u32` cells",
+            );
+            return None;
+        }
         if Levels::of_expr(dst_index).any() || Levels::of_expr(src_index).any() {
             self.unsupported(
                 span,
@@ -2177,10 +2231,12 @@ impl<'k> Walker<'k> {
                     return;
                 }
                 let mut value = None;
+                let mut float = false;
                 if let Some(init) = &mut local.init {
                     if let Some((_, div)) = &init.diverge {
                         self.unsupported(div.span(), Missing::EarlyExit, "`let ... else`");
                     }
+                    float = self.is_float(&init.expr);
                     value = self.expr(&mut init.expr);
                 }
                 for n in &bound.0 {
@@ -2204,6 +2260,27 @@ impl<'k> Walker<'k> {
                     _ => (false, None),
                 };
                 if simple && bound.0.len() == 1 {
+                    let type_name = declared.and_then(|ty| match ty {
+                        Type::Path(p) => p.path.get_ident().map(|i| i.to_string()),
+                        _ => None,
+                    });
+                    if type_name.as_deref() == Some("f64") {
+                        self.unsupported(
+                            local.pat.span(),
+                            Missing::FloatOperation,
+                            "a local of type `f64` (the model has the operations on `f32`)",
+                        );
+                    }
+                    // a float local: its type is kept with or without a value
+                    let float = match type_name.as_deref() {
+                        Some(t) => t == "f32",
+                        None => float || value.as_ref().is_some_and(|v| v.ty == Ty::F32),
+                    };
+                    if float {
+                        let value = value.filter(|v| v.ty == Ty::F32);
+                        self.bind(bound.0[0].clone(), Slot::Float(value));
+                        return;
+                    }
                     if let Some(ty) = declared {
                         let declared = match ty {
                             Type::Path(p) => {
@@ -2240,8 +2317,13 @@ impl<'k> Walker<'k> {
         let mut errors = {
             let buffer_of = |x: &Expr| self.buffer_of(x);
             let read_only = |b: &str| self.read_only(b);
-            let mut cells =
-                BodyCells { buffer_of: &buffer_of, read_only: &read_only, errors: Vec::new() };
+            let is_float = |b: &str| self.kernel.is_float_buf(b);
+            let mut cells = BodyCells {
+                buffer_of: &buffer_of,
+                read_only: &read_only,
+                is_float: &is_float,
+                errors: Vec::new(),
+            };
             cells.visit_expr_mut(e);
             cells.errors
         };
@@ -2259,6 +2341,9 @@ impl<'k> Walker<'k> {
     /// value if the inference knows it.
     fn expr(&mut self, e: &mut Expr) -> Option<Val> {
         let span = e.span();
+        if let Some(done) = self.float(e, span) {
+            return done;
+        }
         match e {
             Expr::Lit(l) => match &l.lit {
                 Lit::Int(i) => {
@@ -2274,7 +2359,7 @@ impl<'k> Walker<'k> {
             Expr::Path(_) => {
                 let name = local_name(e)?;
                 match self.lookup(&name)? {
-                    Slot::Val(v) | Slot::Fixed(v) => v.clone(),
+                    Slot::Val(v) | Slot::Fixed(v) | Slot::Float(v) => v.clone(),
                     Slot::LoopVar(b, ty) => Some(Val { sym: Sym::Var(*b), ty: *ty }),
                     Slot::Buf => None,
                 }
@@ -2303,7 +2388,7 @@ impl<'k> Walker<'k> {
                 let r = self.expr(&mut b.right);
                 let (l, r) = (l?, r?);
                 let ty = Ty::unify(l.ty, r.ty)?;
-                if ty == Ty::Bool {
+                if !ty.is_int() {
                     return None;
                 }
                 // `x & (2^k - 1)` is `x % 2^k`: the tracked integer types are unsigned
@@ -2348,10 +2433,7 @@ impl<'k> Walker<'k> {
                     _ => return None,
                 };
                 // a cast that cannot lose bits keeps the value
-                if to != Ty::Bool
-                    && v.ty != Ty::Bool
-                    && (v.ty == Ty::Lit || to.bits() >= v.ty.bits())
-                {
+                if to.is_int() && v.ty.is_int() && (v.ty == Ty::Lit || to.bits() >= v.ty.bits()) {
                     Some(Val { sym: v.sym, ty: to })
                 } else {
                     None
@@ -2459,6 +2541,12 @@ impl<'k> Walker<'k> {
                         #b.read(#idx, #th)
                     })};
                 }
+                if self.kernel.is_float_buf(&buf) {
+                    // a cell of a buffer of floats: its bits, read as a float
+                    let lowered = e.clone();
+                    *e = parse_quote_spanned! {span=> uint_as_float(#lowered) };
+                    return loaded.map(|sym| Val { sym: of_bits(sym), ty: Ty::F32 });
+                }
                 loaded.map(|sym| Val { sym, ty: Ty::U32 })
             }
             Expr::Assign(a) => {
@@ -2475,6 +2563,15 @@ impl<'k> Walker<'k> {
                             );
                         }
                         let stored_value = self.expr(&mut a.right);
+                        // what a cell holds is an integer: of a float, its bits
+                        let float_cell = self.kernel.is_float_buf(&buf);
+                        let stored_value = match (float_cell, stored_value) {
+                            (true, Some(v)) if v.ty == Ty::F32 => {
+                                Some(Val { sym: bits(v.sym), ty: Ty::U32 })
+                            }
+                            (false, Some(v)) if v.ty != Ty::F32 => Some(v),
+                            _ => None,
+                        };
                         let index = self.expr(&mut ix.index);
                         let (site, witness) = self.site(Mode::Write, buf.clone(), index, span);
                         if self.value_mode {
@@ -2533,6 +2630,11 @@ impl<'k> Walker<'k> {
                             }
                         }
                         let (index_expr, value_expr) = (&ix.index, &a.right);
+                        let value_expr = if float_cell {
+                            quote::quote_spanned! {span=> float_as_uint(#value_expr) }
+                        } else {
+                            quote::quote! { #value_expr }
+                        };
                         *e = parse_quote_spanned! {span=> {
                             let #val = #value_expr;
                             let #idx = #index_expr;
@@ -2668,6 +2770,301 @@ impl<'k> Walker<'k> {
         }
     }
 
+    // ---- floats (gpu/rfcs/0011) -----------------------------------------------------------
+
+    /// Is `e`, as the author wrote it, a float? Asked of an expression before it is lowered:
+    /// the walk keeps no type for a value that it does not know. `inner`: the names that the
+    /// blocks inside the expression have bound so far, each with whether it is a float.
+    fn float_in(&self, e: &Expr, inner: &mut Vec<(String, bool)>) -> bool {
+        match e {
+            Expr::Lit(l) => matches!(l.lit, Lit::Float(_)),
+            Expr::Paren(p) => self.float_in(&p.expr, inner),
+            Expr::Group(g) => self.float_in(&g.expr, inner),
+            Expr::Path(_) => match local_name(e) {
+                Some(name) => match inner.iter().rev().find(|(n, _)| *n == name) {
+                    Some((_, float)) => *float,
+                    None => matches!(self.lookup(&name), Some(Slot::Float(_))),
+                },
+                None => false,
+            },
+            Expr::Index(ix) => {
+                self.buffer_of(&ix.expr).is_some_and(|b| self.kernel.is_float_buf(&b))
+            }
+            Expr::Unary(u) => matches!(u.op, UnOp::Neg(_)) && self.float_in(&u.expr, inner),
+            Expr::Binary(b) => {
+                matches!(
+                    b.op,
+                    BinOp::Add(_) | BinOp::Sub(_) | BinOp::Mul(_) | BinOp::Div(_) | BinOp::Rem(_)
+                ) && (self.float_in(&b.left, inner) || self.float_in(&b.right, inner))
+            }
+            Expr::Cast(c) => float_type(&c.ty),
+            Expr::MethodCall(m) => {
+                matches!(m.method.to_string().as_str(), "max" | "exp2" | "log2")
+                    && self.float_in(&m.receiver, inner)
+            }
+            Expr::Call(c) => match call_name(&c.func) {
+                Some(name) if self.lookup(&name).is_none() => {
+                    name == "uint_as_float" || FOp::from_exec(&name).is_some()
+                }
+                _ => false,
+            },
+            Expr::If(i) => {
+                self.float_block(&i.then_branch, inner)
+                    || i.else_branch.as_ref().is_some_and(|(_, els)| self.float_in(els, inner))
+            }
+            Expr::Block(b) => self.float_block(&b.block, inner),
+            _ => false,
+        }
+    }
+
+    /// The same of the value of a block: of its last expression, with the locals of the
+    /// block in scope.
+    fn float_block(&self, b: &Block, inner: &mut Vec<(String, bool)>) -> bool {
+        let depth = inner.len();
+        let mut result = false;
+        let n = b.stmts.len();
+        for (i, stmt) in b.stmts.iter().enumerate() {
+            match stmt {
+                Stmt::Local(l) => {
+                    let (name, declared) = match &l.pat {
+                        Pat::Ident(p) => (Some(p.ident.to_string()), None),
+                        Pat::Type(pt) => match &*pt.pat {
+                            Pat::Ident(p) => (Some(p.ident.to_string()), Some(&*pt.ty)),
+                            _ => (None, None),
+                        },
+                        _ => (None, None),
+                    };
+                    if let Some(name) = name {
+                        let float = match declared {
+                            Some(ty) => float_type(ty),
+                            None => {
+                                l.init.as_ref().is_some_and(|init| self.float_in(&init.expr, inner))
+                            }
+                        };
+                        inner.push((name, float));
+                    }
+                }
+                Stmt::Expr(e, None) if i + 1 == n => result = self.float_in(e, inner),
+                _ => {}
+            }
+        }
+        inner.truncate(depth);
+        result
+    }
+
+    fn is_float(&self, e: &Expr) -> bool {
+        self.float_in(e, &mut Vec::new())
+    }
+
+    /// A float literal, as Verus reads it in a specification: `2.0f32`, `-1.5f32`.
+    fn float_literal(
+        &mut self,
+        f: &verus_syn::LitFloat,
+        negative: bool,
+        span: Span,
+    ) -> Option<Val> {
+        if f.suffix() == "f64" {
+            self.unsupported(
+                span,
+                Missing::FloatOperation,
+                "an `f64` literal (the model has the operations on `f32`)",
+            );
+            return None;
+        }
+        let mut digits = f.base10_digits().to_string();
+        if digits.ends_with('.') {
+            digits.push('0');
+        }
+        let text = format!("{}{}f32", if negative { "-" } else { "" }, digits);
+        Some(Val { sym: Sym::F(F::Lit(text), Vec::new()), ty: Ty::F32 })
+    }
+
+    /// The float value of an operation of the model on these operands, if all are known.
+    fn float_op(op: FOp, operands: Vec<Option<Val>>) -> Option<Val> {
+        let mut syms = Vec::new();
+        for v in operands {
+            let v = v.filter(|v| v.ty == Ty::F32)?;
+            syms.push(v.sym);
+        }
+        Some(Val { sym: Sym::F(F::Op(op), syms), ty: Ty::F32 })
+    }
+
+    /// The forms of an expression that are about floats: a literal, an operation of Rust on
+    /// floats. `e` is lowered in place (an operation becomes the model's function of its
+    /// name, which evaluates the operands in the same order) and the result is its value, if
+    /// the inference knows it. `None`: `e` is not one of these forms. An operation that the
+    /// model has no name for is refused.
+    fn float(&mut self, e: &mut Expr, span: Span) -> Option<Option<Val>> {
+        match e {
+            Expr::Lit(l) => {
+                let Lit::Float(f) = &l.lit else { return None };
+                Some(self.float_literal(f, false, span))
+            }
+            Expr::Unary(u) if matches!(u.op, UnOp::Neg(_)) => {
+                let mut operand: &Expr = &u.expr;
+                while let Expr::Paren(p) = operand {
+                    operand = &p.expr;
+                }
+                if let Expr::Lit(l) = operand {
+                    if let Lit::Float(f) = &l.lit {
+                        return Some(self.float_literal(f, true, span));
+                    }
+                }
+                if !self.is_float(&u.expr) {
+                    return None;
+                }
+                self.expr(&mut u.expr);
+                self.unsupported(
+                    span,
+                    Missing::FloatOperation,
+                    "the negation of a float value (a literal may be negative: `-1.0`)",
+                );
+                Some(None)
+            }
+            Expr::Cast(c) => {
+                if !float_type(&c.ty) && !self.is_float(&c.expr) {
+                    return None;
+                }
+                self.expr(&mut c.expr);
+                self.unsupported(
+                    span,
+                    Missing::FloatOperation,
+                    "a cast to or from a float (`uint_as_float(u)` and `float_as_uint(x)` are the same bits as the other type)",
+                );
+                Some(None)
+            }
+            Expr::MethodCall(m) => {
+                if !self.is_float(&m.receiver) {
+                    return None;
+                }
+                let method = m.method.to_string();
+                let op = match method.as_str() {
+                    "max" => Some(FOp::Max),
+                    "exp2" => Some(FOp::Exp2),
+                    "log2" => Some(FOp::Log2),
+                    _ => None,
+                };
+                let mut operands = vec![self.expr(&mut m.receiver)];
+                for a in m.args.iter_mut() {
+                    operands.push(self.expr(a));
+                }
+                let Some(op) = op else {
+                    self.unsupported(
+                        span,
+                        Missing::FloatOperation,
+                        &format!(
+                            "the method `{}` of a float (the model names `max`, `exp2` and `log2`)",
+                            method
+                        ),
+                    );
+                    return Some(None);
+                };
+                if operands.len() != op.arity() {
+                    self.err(
+                        span,
+                        format!(
+                            "`{}` of a float takes {}",
+                            method,
+                            if op.arity() == 1 { "no argument" } else { "one argument" }
+                        ),
+                    );
+                    return Some(None);
+                }
+                let f = Ident::new(op.exec(), span);
+                let (receiver, rest) = (&m.receiver, m.args.iter());
+                *e = parse_quote_spanned! {span=> #f(#receiver #(, #rest)*) };
+                Some(Self::float_op(op, operands))
+            }
+            Expr::Binary(b) => {
+                if !(self.is_float(&b.left) || self.is_float(&b.right)) {
+                    return None;
+                }
+                // (a compound assignment to a cell is refused where every such store is)
+                if is_assign_op(&b.op) && local_name(&b.left).is_none() {
+                    return None;
+                }
+                enum Form {
+                    Op(FOp),
+                    Lt,
+                    Gt,
+                    Assign(FOp),
+                    Unnamed(&'static str),
+                }
+                let form = match &b.op {
+                    BinOp::Add(_) => Form::Op(FOp::Add),
+                    BinOp::Sub(_) => Form::Op(FOp::Sub),
+                    BinOp::Mul(_) => Form::Op(FOp::Mul),
+                    BinOp::Div(_) => Form::Op(FOp::Div),
+                    BinOp::Lt(_) => Form::Lt,
+                    BinOp::Gt(_) => Form::Gt,
+                    BinOp::AddAssign(_) => Form::Assign(FOp::Add),
+                    BinOp::SubAssign(_) => Form::Assign(FOp::Sub),
+                    BinOp::MulAssign(_) => Form::Assign(FOp::Mul),
+                    BinOp::DivAssign(_) => Form::Assign(FOp::Div),
+                    BinOp::Le(_) | BinOp::Ge(_) | BinOp::Eq(_) | BinOp::Ne(_) => Form::Unnamed(
+                        "`<=`, `>=`, `==` and `!=` on floats (the model has `<`; `float_as_uint(a) == float_as_uint(b)` compares the bits)",
+                    ),
+                    _ => Form::Unnamed("this operator on floats"),
+                };
+                match form {
+                    Form::Unnamed(what) => {
+                        self.expr(&mut b.left);
+                        self.expr(&mut b.right);
+                        self.unsupported(span, Missing::FloatOperation, what);
+                        Some(None)
+                    }
+                    Form::Op(op) => {
+                        let operands = vec![self.expr(&mut b.left), self.expr(&mut b.right)];
+                        let f = Ident::new(op.exec(), span);
+                        let (left, right) = (&b.left, &b.right);
+                        *e = parse_quote_spanned! {span=> #f(#left, #right) };
+                        Some(Self::float_op(op, operands))
+                    }
+                    // A comparison of floats is a condition that the inference does not know.
+                    Form::Lt => {
+                        self.expr(&mut b.left);
+                        self.expr(&mut b.right);
+                        let (left, right) = (&b.left, &b.right);
+                        *e = parse_quote_spanned! {span=> f_lt(#left, #right) };
+                        Some(None)
+                    }
+                    // `a > b` is `b < a`, with `a` evaluated first as written
+                    Form::Gt => {
+                        self.expr(&mut b.left);
+                        self.expr(&mut b.right);
+                        let n = self.fresh;
+                        self.fresh += 1;
+                        let (x, y) = (
+                            Ident::new(&format!("gt_left__{}", n), span),
+                            Ident::new(&format!("gt_right__{}", n), span),
+                        );
+                        let (left, right) = (&b.left, &b.right);
+                        *e = parse_quote_spanned! {span=> ({
+                            let #x = #left;
+                            let #y = #right;
+                            f_lt(#y, #x)
+                        })};
+                        Some(None)
+                    }
+                    Form::Assign(op) => {
+                        let name = local_name(&b.left)?;
+                        let old = match self.lookup(&name) {
+                            Some(Slot::Float(v)) => v.clone(),
+                            _ => None,
+                        };
+                        let new = Self::float_op(op, vec![old, self.expr(&mut b.right)]);
+                        self.assign(&name, new, span);
+                        let f = Ident::new(op.exec(), span);
+                        let (left, right) = (&b.left, &b.right);
+                        *e = parse_quote_spanned! {span=> #left = #f(#left, #right) };
+                        Some(None)
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn binary(&mut self, b: &mut ExprBinary, span: Span) -> Option<Val> {
         match &b.op {
             BinOp::And(_) | BinOp::Or(_) => {
@@ -2711,7 +3108,7 @@ impl<'k> Walker<'k> {
                 let r = self.expr(&mut b.right);
                 let (l, r) = (l?, r?);
                 let ty = Ty::unify(l.ty, r.ty)?;
-                if ty == Ty::Bool {
+                if !ty.is_int() {
                     return None;
                 }
                 let s = match &b.op {
@@ -2738,7 +3135,9 @@ impl<'k> Walker<'k> {
                 let l = self.expr(&mut b.left);
                 let r = self.expr(&mut b.right);
                 let (l, r) = (l?, r?);
-                Ty::unify(l.ty, r.ty)?;
+                if Ty::unify(l.ty, r.ty)? == Ty::F32 {
+                    return None;
+                }
                 let op = match &b.op {
                     BinOp::Lt(_) => CmpOp::Lt,
                     BinOp::Le(_) => CmpOp::Le,
@@ -2763,7 +3162,7 @@ impl<'k> Walker<'k> {
                 let r = self.expr(&mut b.right);
                 let (l, r) = (l?, r?);
                 let k = r.sym.as_int()?;
-                if l.ty == Ty::Bool || !(0..64).contains(&k) {
+                if !l.ty.is_int() || !(0..64).contains(&k) {
                     return None;
                 }
                 Some(Val {
@@ -2794,13 +3193,13 @@ impl<'k> Walker<'k> {
                 let r = self.expr(&mut b.right);
                 let new = match (old, r, op) {
                     (Some(o), Some(r), BinOp::AddAssign(_)) => Ty::unify(o.ty, r.ty)
-                        .filter(|t| *t != Ty::Bool)
+                        .filter(|t| t.is_int())
                         .map(|ty| Val { sym: add(o.sym, r.sym), ty }),
                     (Some(o), Some(r), BinOp::SubAssign(_)) => Ty::unify(o.ty, r.ty)
-                        .filter(|t| *t != Ty::Bool)
+                        .filter(|t| t.is_int())
                         .map(|ty| Val { sym: sub(o.sym, r.sym), ty }),
                     (Some(o), Some(r), BinOp::MulAssign(_)) => Ty::unify(o.ty, r.ty)
-                        .filter(|t| *t != Ty::Bool)
+                        .filter(|t| t.is_int())
                         .map(|ty| Val { sym: mul(o.sym, r.sym), ty }),
                     _ => None,
                 };
@@ -2857,6 +3256,14 @@ impl<'k> Walker<'k> {
                 if !arity(n, c, &mut self.errors) {
                     return None;
                 }
+                if c.args.iter().any(|a| self.is_float(a)) {
+                    self.unsupported(
+                        span,
+                        Missing::FloatOperation,
+                        "a float across lanes (`shfl`, `shfl_xor` and `reduce_sum` of an `f32`)",
+                    );
+                    return None;
+                }
                 for a in c.args.iter_mut() {
                     self.expr(a);
                 }
@@ -2900,6 +3307,34 @@ impl<'k> Walker<'k> {
                 self.err(span, "a shared array is declared at the top of the kernel body: `let NAME = shared_buf(LEN);`");
                 None
             }
+            // The two conversions of the model: the same bits as the other type.
+            Some("uint_as_float") => {
+                if !arity(1, c, &mut self.errors) {
+                    return None;
+                }
+                let u = self.expr(&mut c.args[0]).filter(|u| u.ty.is_int())?;
+                Some(Val { sym: of_bits(u.sym), ty: Ty::F32 })
+            }
+            Some("float_as_uint") => {
+                if !arity(1, c, &mut self.errors) {
+                    return None;
+                }
+                let x = self.expr(&mut c.args[0]).filter(|x| x.ty == Ty::F32)?;
+                let u = bits(x.sym);
+                if !self.float_bits && u.mentions(&|y| matches!(y, Sym::F(..))) {
+                    return None;
+                }
+                Some(Val { sym: u, ty: Ty::U32 })
+            }
+            // An operation of the model, written by its name.
+            Some(q) if FOp::from_exec(q).is_some() => {
+                let op = FOp::from_exec(q)?;
+                if !arity(op.arity(), c, &mut self.errors) {
+                    return None;
+                }
+                let operands: Vec<Option<Val>> = c.args.iter_mut().map(|a| self.expr(a)).collect();
+                Self::float_op(op, operands)
+            }
             _ => {
                 for a in c.args.iter_mut() {
                     self.expr(a);
@@ -2928,6 +3363,14 @@ impl<'k> Walker<'k> {
                                 }
                             }
                             (Slot::Val(_), _) => Slot::Val(None),
+                            (Slot::Float(Some(x)), Some(Slot::Float(Some(y)))) => match cond {
+                                Some(c) => Slot::Float(Some(Val {
+                                    sym: ite(c.clone(), x.sym, y.sym.clone()),
+                                    ty: Ty::F32,
+                                })),
+                                None => Slot::Float(None),
+                            },
+                            (Slot::Float(_), _) => Slot::Float(None),
                             (other, _) => other,
                         };
                         (k, merged)
@@ -3191,7 +3634,7 @@ impl<'k> Walker<'k> {
     fn set_local(&mut self, name: &str, v: Option<Val>) {
         for scope in self.env.iter_mut().rev() {
             if let Some(slot) = scope.get_mut(name) {
-                if let Slot::Val(x) = slot {
+                if let Slot::Val(x) | Slot::Float(x) = slot {
                     *x = v;
                 }
                 return;
@@ -3576,7 +4019,9 @@ impl<'k> Walker<'k> {
                 {
                     continue;
                 }
-                let Some(Slot::Val(Some(v))) = self.lookup(&name) else { continue };
+                let Some(Slot::Val(Some(v)) | Slot::Float(Some(v))) = self.lookup(&name) else {
+                    continue;
+                };
                 if v.ty == Ty::Bool || v.ty == Ty::Lit {
                     continue;
                 }
@@ -4430,6 +4875,10 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
             ParamKind::Scalar(Some(Ty::Bool)) => {
                 Slot::Val(Some(Val { sym: Sym::Flag(p.name.to_string()), ty: Ty::Bool }))
             }
+            ParamKind::Scalar(Some(Ty::F32)) => Slot::Float(Some(Val {
+                sym: Sym::F(F::Param(p.name.to_string()), Vec::new()),
+                ty: Ty::F32,
+            })),
             ParamKind::Scalar(Some(ty)) => {
                 Slot::Val(Some(Val { sym: Sym::Param(p.name.to_string()), ty: *ty }))
             }
@@ -4481,6 +4930,7 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         flat_loops: 0,
         loop_flights: None,
         capture: true,
+        float_bits: false,
         kept_out: Vec::new(),
         kept_depth: 0,
     };
@@ -4502,27 +4952,41 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     // The walk for values, on a copy: what does every store store, with every load named?
     let mut capture = true;
     let plan = {
-        let values = |capture: bool| {
+        let values = |capture: bool, float_bits: bool| {
             let mut v = walker(Some(scopes.clone()), None);
             v.value_mode = true;
             v.capture = capture;
+            v.float_bits = float_bits;
             v.block(&mut body.clone());
             v.finish_copies();
             v
         };
-        let mut v = values(true);
+        // Does the place of an access, or whether it happens, depend on such a value?
+        let reaches = |v: &Walker, what: &dyn Fn(&Sym) -> bool| {
+            v.proto.sites.iter().any(|s| {
+                s.index.as_ref().is_some_and(what)
+                    || s.guards.iter().any(what)
+                    || what(&s.bp)
+                    || what(&s.wp)
+                    || s.until.as_ref().is_some_and(what)
+            }) || v
+                .proto
+                .binders
+                .iter()
+                .any(|b| b.lo.as_ref().is_some_and(what) || b.hi.as_ref().is_some_and(what))
+        };
+        let mut v = values(true, true);
         // A value that an invariant gives a local is one the protocol does not know. Where
         // an access is, or whether it happens, depends on it: the walk again, without.
         let kept = |s: &Sym| s.mentions(&|x| matches!(x, Sym::Spec(..)));
-        if v.proto.sites.iter().any(|s| {
-            s.index.as_ref().is_some_and(kept)
-                || s.guards.iter().any(kept)
-                || kept(&s.bp)
-                || kept(&s.wp)
-                || s.until.as_ref().is_some_and(kept)
-        }) {
+        if reaches(&v, &kept) {
             capture = false;
-            v = values(false);
+            v = values(false, true);
+        }
+        // The same for the bits of a float that an operation computed.
+        let float = |s: &Sym| s.mentions(&|x| matches!(x, Sym::F(..)));
+        if reaches(&v, &float) {
+            v = values(capture, false);
         }
         let log: Vec<(usize, Option<(Sym, Ty)>)> = std::mem::take(&mut v.value_log)
             .into_iter()

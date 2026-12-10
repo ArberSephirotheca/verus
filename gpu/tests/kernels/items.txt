@@ -119,6 +119,19 @@ KV22     rejected values/tiles_wrong_invariant.rs
 KV23     verifies values/fold.rs
 KV24     verifies values/relay.rs
 KV25     rejected values/old_of_shared.rs
+# ---- floats: buffers of `f32` cells and the operations on floats (RFC 0011). A host learns which operations of the device were applied to which values, in which order
+KFP1     verifies floats/saxpy.rs
+KFP2     rejected floats/saxpy_other_order.rs
+KFP3     verifies floats/tile_max.rs
+KFP4     rejected floats/tile_max_wrong_invariant.rs
+KFP5     verifies floats/tree_max.rs
+KFP6     rejected floats/tree_max_other_pairs.rs
+KFP7     verifies floats/operations.rs
+KFP8     verifies floats/bits.rs
+KFP9     verifies floats/compare.rs
+KFP10    verifies floats/copy_scaled.rs
+KFP11    verifies floats/relay.rs
+KFP12    verifies floats/grid_scale.rs
 # ---- copies: asynchronous copies (`cp_async`, `cp_async_commit`, `cp_async_wait`). No twin: the reference has no rule for cp.async
 KC1      verifies copies/rotate.rs
 KC2      verifies copies/tiles.rs
@@ -135,3 +148,6 @@ KC11     rejected copies/conditional_commit.rs
 KU1      rejected unsupported/while_barrier.rs
 KU2      rejected unsupported/early_return.rs
 KU3      rejected unsupported/nested_barrier_loops.rs
+KU4      rejected unsupported/float_le.rs
+KU5      rejected unsupported/float_shuffle.rs
+KU6      rejected unsupported/buffer_of_other_cells.rs

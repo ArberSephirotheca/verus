@@ -14,7 +14,8 @@
 //! In a clause, `buf[i]` is cell `i` of a buffer argument after the launch and `old(buf)[i]`
 //! the cell before it; `block_idx()`, `block_dim()` and `grid_dim()` are those of the block
 //! the clause is about. In the proof after `by`, `at(buf, p)[i]` is the cell when the block
-//! enters block phase `p`.
+//! enters block phase `p`. A cell of a buffer of `f32` cells is a float in all three
+//! (gpu/rfcs/0011): the float with the bits that the model has for the cell.
 //!
 //! Nothing here is trusted. The clauses are the postcondition of a lemma about one block
 //! (`ensures__`), which Verus checks from what the model says a block did (`block_ran`):
@@ -117,12 +118,27 @@ impl Terms<'_> {
             return None;
         }
         let shared = self.kernel.shared.iter().any(|s| s.name == name);
+        let float = self.kernel.is_float_buf(&name);
+        // (where the cell is refused: something of its type)
+        let nothing = || -> Expr {
+            if float {
+                verus_syn::parse_quote!(f32_of_bits(0u32))
+            } else {
+                verus_syn::parse_quote!(0u32)
+            }
+        };
         self.visit_expr_mut(&mut ix.index);
         // (an attribute of the cell, `#[trigger]`, stays on what the cell becomes)
         let (i, attrs) = (&ix.index, &ix.attrs);
         let device = |me: &mut Self, dev: &str| -> Expr {
             let dev = me.parse(dev, span);
-            verus_syn::parse_quote_spanned! {span=> #(#attrs)* #dev.mem(#buf.id(), (#i) as int) }
+            if float {
+                verus_syn::parse_quote_spanned! {span=>
+                    #(#attrs)* f32_of_bits(#dev.mem(#buf.id(), (#i) as int))
+                }
+            } else {
+                verus_syn::parse_quote_spanned! {span=> #(#attrs)* #dev.mem(#buf.id(), (#i) as int) }
+            }
         };
         Some(match view {
             View::At(mut p) => {
@@ -131,7 +147,7 @@ impl Terms<'_> {
                         span,
                         "`at(buf, p)[i]` is a cell while the block runs: it can be written in the proof of a clause (`by { .. }`), not in the clause",
                     ));
-                    return Some(verus_syn::parse_quote!(0u32));
+                    return Some(nothing());
                 };
                 if let Some(why) = self.unknown.get(&name) {
                     self.errors.push(Error::new(
@@ -141,11 +157,19 @@ impl Terms<'_> {
                             name, why
                         ),
                     ));
-                    return Some(verus_syn::parse_quote!(0u32));
+                    return Some(nothing());
                 }
                 self.visit_expr_mut(&mut p);
                 let (f, l) = (format_ident!("{}_at", name, span = span), Ident::new(l, span));
-                verus_syn::parse_quote_spanned! {span=> #(#attrs)* self.#f(#l, (#p) as int, (#i) as int) }
+                if float {
+                    verus_syn::parse_quote_spanned! {span=>
+                        #(#attrs)* f32_of_bits(self.#f(#l, (#p) as int, (#i) as int))
+                    }
+                } else {
+                    verus_syn::parse_quote_spanned! {span=>
+                        #(#attrs)* self.#f(#l, (#p) as int, (#i) as int)
+                    }
+                }
             }
             _ if shared => {
                 self.errors.push(Error::new(
@@ -155,7 +179,7 @@ impl Terms<'_> {
                         name, name
                     ),
                 ));
-                verus_syn::parse_quote!(0u32)
+                nothing()
             }
             // a buffer argument the kernel has no store to holds what it held
             View::After if self.stored.contains(&name) => {
@@ -269,8 +293,9 @@ pub fn step_cases(t: &Transition, plan: &Plan, names: &dyn Fn(usize) -> String) 
     Some(proof)
 }
 
-/// The facts of the stores to one buffer, as statements of the lemma.
-fn facts(t: &Transition, plan: &Plan, proto: &Protocol, out: &mut String) {
+/// The facts of the stores to one buffer, as statements of the lemma. `float`: a buffer of
+/// `f32` cells.
+fn facts(t: &Transition, plan: &Plan, proto: &Protocol, float: bool, out: &mut String) {
     let Ok(cases) = &t.cases else { return };
     let buf = &t.buf;
     let last = text(proto, &plan.last);
@@ -312,6 +337,22 @@ fn facts(t: &Transition, plan: &Plan, proto: &Protocol, out: &mut String) {
     out.push_str(&format!(
         "assert forall|p__: int, i__: int| 1 <= p__ && p__ <= {last} + 1 implies #[trigger] self.{buf}_at(l__, p__, i__) == ({value}{{ {kept} }}) by {{ assert(step(*self, l__, 0, (p__ - 1) as nat, self.{buf}.id(), i__)); {proof} }}\n"
     ));
+    // A buffer of floats: where a store stored the bits of a float, the cell read as a float
+    // is that float (the model's lemma: a float is the float of its bits).
+    if float {
+        let mut earlier = String::new();
+        for c in cases {
+            let s = &plan.stores[c.store];
+            let (when, _, _) = arm(c, plan, &names);
+            if let Sym::Bits(f) = c.of(&s.value, s.round) {
+                let f = text(proto, &f);
+                out.push_str(&format!(
+                    "assert forall|p__: int, i__: int| 1 <= p__ && p__ <= {last} + 1 && {when}{earlier} implies #[trigger] f32_of_bits(self.{buf}_at(l__, p__, i__)) == {f} by {{ lemma_f32_of_its_bits({f}); }}\n"
+                ));
+            }
+            earlier.push_str(&format!(" && !({})", when));
+        }
+    }
 }
 
 pub fn emit(kernel: &Kernel, proto: &Protocol, plan: &Plan, errors: &mut Vec<Error>) -> Emitted {
@@ -419,7 +460,7 @@ pub fn emit(kernel: &Kernel, proto: &Protocol, plan: &Plan, errors: &mut Vec<Err
     }
     let mut stated = String::from("{\n");
     for t in &transitions {
-        facts(t, plan, proto, &mut stated);
+        facts(t, plan, proto, kernel.is_float_buf(&t.buf), &mut stated);
     }
     stated.push('}');
     let stated: Block = match verus_syn::parse_str::<Block>(&stated) {

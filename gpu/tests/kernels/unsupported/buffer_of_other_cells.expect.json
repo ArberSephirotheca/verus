@@ -1,0 +1,5 @@
+{
+ "case": "unsupported/buffer_of_other_cells.rs",
+ "twin": null,
+ "no_twin": "not supported in a kernel yet (capability `typed-buffers`): a reference parameter other than `&Buf`, `&Buf<u32>` or `&Buf<f32>` (a device buffer whose cells the kernel reads as `u32` or as `f32`)"
+}

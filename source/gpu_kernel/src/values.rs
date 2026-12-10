@@ -24,7 +24,7 @@
 
 use crate::infer::{Ev, Maybe, Mode, Protocol, Sched};
 use crate::kernel::{Kernel, ParamKind};
-use crate::sym::{self, CmpOp, Sym, Ty, cmp, int, simp};
+use crate::sym::{self, CmpOp, F, Sym, Ty, cmp, int, simp};
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -83,6 +83,10 @@ pub struct Output {
     /// they name a cell before the launch; where that is inside a closure, the lemma says
     /// that the two closures are the same function.
     pub same: Vec<(Sym, Sym)>,
+    /// The floats, over the device before the launch, that a store of the kernel stored as
+    /// their bits and a load read back as a float (gpu/rfcs/0011): for each the lemma calls
+    /// the model's lemma that a float is the float of its bits.
+    pub floats: Vec<Sym>,
 }
 
 /// In a `Transition`: the block phase that the block enters (`Sym::Var(PHASE)`) and the
@@ -247,6 +251,7 @@ struct Resolver<'a> {
     steps: Vec<Step>,
     conds: Vec<Sym>,
     same: Vec<(Sym, Sym)>,
+    floats: Vec<Sym>,
 }
 
 impl Resolver<'_> {
@@ -386,6 +391,20 @@ impl Resolver<'_> {
                 }
                 out
             }
+            Sym::F(kind, args) => {
+                let mut on_host = Vec::new();
+                for a in args {
+                    on_host.push(self.host(a)?);
+                }
+                // the cell held the bits of a float: reading them as a float gives it back
+                if let (F::OfBits, [Sym::Bits(f)]) = (kind, on_host.as_slice()) {
+                    if !self.floats.contains(f) {
+                        self.floats.push((**f).clone());
+                    }
+                }
+                Sym::F(kind.clone(), on_host)
+            }
+            Sym::Bits(a) => Sym::Bits(r(a, self)?),
             Sym::Add(a, b) => Sym::Add(r(a, self)?, r(b, self)?),
             Sym::Sub(a, b) => Sym::Sub(r(a, self)?, r(b, self)?),
             Sym::Mul(a, b) => Sym::Mul(r(a, self)?, r(b, self)?),
@@ -744,6 +763,7 @@ pub fn plan(
             steps: Vec::new(),
             conds: Vec::new(),
             same: Vec::new(),
+            floats: Vec::new(),
         };
         // the iteration is one of the loop's, and the store's conditions hold
         for b in &s.binders {
@@ -770,7 +790,14 @@ pub fn plan(
             }
         }
         let value = r.value(&s.value, &Sym::Tid)?;
-        Ok(Output { store: k, stored: r.conds, value, steps: r.steps, same: r.same })
+        Ok(Output {
+            store: k,
+            stored: r.conds,
+            value,
+            steps: r.steps,
+            same: r.same,
+            floats: r.floats,
+        })
     };
     let mut outputs = Vec::new();
     let mut underived = Vec::new();
@@ -1188,6 +1215,7 @@ mod tests {
             steps: Vec::new(),
             conds: Vec::new(),
             same: Vec::new(),
+            floats: Vec::new(),
         };
         let w = r.host(&Sym::At("y".into(), Box::new(int(0)), Box::new(Sym::Bdim))).unwrap_err();
         assert_eq!(

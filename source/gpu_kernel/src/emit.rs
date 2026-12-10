@@ -68,6 +68,16 @@ impl Emit<'_> {
         sym::verus(s, &Names { launch: "l", tid: "tid", warp, var: &var, param_prefix: "self." })
     }
 
+    /// The same of a value that a cell holds, as a `u32`.
+    fn spec_u32(&self, s: &Sym) -> String {
+        let binders = &self.proto.binders;
+        let var = |v: usize| binders[v].name.clone();
+        sym::verus_u32(
+            s,
+            &Names { launch: "l", tid: "tid", warp: None, var: &var, param_prefix: "self." },
+        )
+    }
+
     /// The event at position `k` (an `int` expression, relative to the start of `items`).
     fn sched_text(&self, items: &[Sched], k: &str, level: Level) -> String {
         let warp = if level == Level::Warp { Some("warp") } else { None };
@@ -154,16 +164,19 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
     for p in &kernel.params {
         let (n, ty) = (&p.name, &p.ty);
         match p.kind {
+            // (whatever the type of its cells, a buffer is the model's `Buf`: a cell of
+            // floats is a view that the kernel declares, gpu/rfcs/0011)
             ParamKind::Buf => {
                 fields.push(quote!(pub #n: &'a Buf));
                 launch_params.push(quote!(#n: &'a Buf));
+                contract_params.push(quote!(#n: &Buf));
             }
             ParamKind::Scalar(_) => {
                 fields.push(quote!(pub #n: #ty));
                 launch_params.push(quote!(#n: #ty));
+                contract_params.push(quote!(#n: #ty));
             }
         }
-        contract_params.push(quote!(#n: #ty));
         self_args.push(quote!(self.#n));
         param_names.push(n.clone());
         body_lets.push(quote!(let #n = self.#n;));
@@ -444,25 +457,13 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
         let var_name = |v: usize| binders[v].name.clone();
         // a value in the postcondition of `launch`: the launch is `l__` (replaced by plain
         // names below), the thread `t__`, the parameters by name, a loop variable by its name
-        let host = |s: &Sym| {
-            sym::verus(
-                s,
-                &Names { launch: "l__", tid: "t__", warp: None, var: &var_name, param_prefix: "" },
-            )
-        };
+        let host_names =
+            Names { launch: "l__", tid: "t__", warp: None, var: &var_name, param_prefix: "" };
+        let host = |s: &Sym| sym::verus(s, &host_names);
         // the same inside a lemma of the kernel type: the parameters are fields
-        let inside = |s: &Sym| {
-            sym::verus(
-                s,
-                &Names {
-                    launch: "l__",
-                    tid: "t__",
-                    warp: None,
-                    var: &var_name,
-                    param_prefix: "self.",
-                },
-            )
-        };
+        let inside_names =
+            Names { launch: "l__", tid: "t__", warp: None, var: &var_name, param_prefix: "self." };
+        let inside = |s: &Sym| sym::verus(s, &inside_names);
         let mut mine_clauses: Vec<String> = Vec::new();
         for s in &plan.stores {
             let vars: Vec<String> = s.binders.iter().map(|b| var_name(*b)).collect();
@@ -472,7 +473,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             let alone = format_ident!("alone_{}", s.site);
             let wr_k = format_ident!("wr_{}", s.site);
             let b = format_ident!("{}", s.buf);
-            let value = em.parse(&format!("({}) as u32", em.spec(&s.value, None)));
+            let value = em.parse(&em.spec_u32(&s.value));
             let line = proto.sites[s.site].span.start().line;
             let doc = format!(
                 " What the store to `{}` at line {} of the kernel stores, as a function of the storing thread{}.",
@@ -584,8 +585,24 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             };
             // inside the lemma of the kernel type: about one block `l__`
             let stored_in = em.parse(&conj(&inside));
-            let index_in = em.parse(&inside(&s.index));
-            let value_in = em.parse(&format!("({}) as u32", inside(&o.value)));
+            // A cell of a buffer of floats that holds the bits of a float the kernel computed
+            // is stated as the float with its bits, and its value as a float (gpu/rfcs/0011).
+            // Bits that no operation on floats computed (a copy of another cell, an integer
+            // read as a float) are stated as bits: that says more, and a host that reads
+            // the cell as a float has the float of those bits.
+            let float_cell = kernel.is_float_buf(&s.buf) && matches!(o.value, Sym::Bits(_));
+            let as_float = sym::of_bits(o.value.clone());
+            let (fo, fc) = if float_cell { ("f32_of_bits(", ")") } else { ("", "") };
+            let cell_in = em.parse(&format!(
+                "{fo}after__.mem(self.{}.id(), {}){fc}",
+                s.buf,
+                inside(&s.index)
+            ));
+            let value_in = em.parse(&if float_cell {
+                inside(&as_float)
+            } else {
+                sym::verus_u32(&o.value, &inside_names)
+            });
             // a block phase as an argument of the model's functions
             let phase = |bp: &Sym| match bp.as_int() {
                 Some(k) => k.to_string(),
@@ -622,6 +639,15 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                 s.buf,
                 inside(&s.index)
             ));
+            // A float that was stored as its bits and is read back from them, by a load of
+            // the kernel or by this statement: the model's lemma.
+            let mut round_trips: Vec<&Sym> = o.floats.iter().collect();
+            if let (true, Sym::Bits(f)) = (float_cell, &o.value) {
+                round_trips.push(f);
+            }
+            for f in round_trips {
+                steps.push_str(&format!("lemma_f32_of_its_bits({}); ", inside(f)));
+            }
             // What a loop invariant says of a local, with a cell before the launch inside a
             // closure: the closure over the launch's memory and the one over the device are
             // the same function.
@@ -672,7 +698,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                         #(after__.allocated().contains(self.#param_bufs.id()),)*
                         #stored_in,
                     ensures
-                        after__.mem(self.#p.id(), #index_in) == #value_in,
+                        #cell_in == #value_in,
                 #steps
             });
             // on the host's side
@@ -680,12 +706,19 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                 (
                     plain(conj(&host), mem),
                     plain(host(&s.index), mem),
-                    plain(format!("({}) as u32", host(&o.value)), mem),
+                    plain(
+                        if float_cell {
+                            host(&as_float)
+                        } else {
+                            sym::verus_u32(&o.value, &host_names)
+                        },
+                        mem,
+                    ),
                 )
             };
             let (st, ix, va) = clause("(*old(dev))");
             post_clauses.push(em.parse(&format!(
-                "forall|b__: nat, t__: nat{decl_vars}| #![trigger Self::{cell}(b__, t__{call_vars})] Self::{cell}(b__, t__{call_vars}) && b__ < grid_dim && t__ < block_dim && ({st}) ==> final(dev).mem({p}.id(), {ix}) == {va}"
+                "forall|b__: nat, t__: nat{decl_vars}| #![trigger Self::{cell}(b__, t__{call_vars})] Self::{cell}(b__, t__{call_vars}) && b__ < grid_dim && t__ < block_dim && ({st}) ==> {fo}final(dev).mem({p}.id(), {ix}){fc} == {va}"
             )));
             let (st, ix, va) = clause("mem0__");
             // The lemma is asked about the device as it was when the launch began. With an
@@ -702,7 +735,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                 )
             };
             post_proofs.push(em.parse(&format!(
-                "{{ assert forall|b__: nat, t__: nat{decl_vars}| #[trigger] Self::{cell}(b__, t__{call_vars}) && b__ < grid_dim && t__ < block_dim && ({st}) implies dev.mem({p}.id(), {ix}) == {va} by {{ {call} }} }}"
+                "{{ assert forall|b__: nat, t__: nat{decl_vars}| #[trigger] Self::{cell}(b__, t__{call_vars}) && b__ < grid_dim && t__ < block_dim && ({st}) implies {fo}dev.mem({p}.id(), {ix}){fc} == {va} by {{ {call} }} }}"
             )));
             // A cell of the buffer that no thread stores to holds what it held. (For a store
             // in a loop this is not said yet.)
