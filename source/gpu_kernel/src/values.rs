@@ -27,8 +27,12 @@ pub struct Store {
     /// Its write site in the protocol.
     pub site: usize,
     pub buf: String,
-    /// The block phase of the store.
+    /// The block phase of the store. An asynchronous copy is the thread's store in the block
+    /// phase of the wait that ends it.
     pub bp: i128,
+    /// The first block phase in which the cell is the storing thread's: `bp`, and for an
+    /// asynchronous copy the block phase of its issue.
+    pub from: i128,
     pub index: Sym,
     pub guards: Vec<Sym>,
     /// The variables of the counted loops around the store (indices into the protocol's
@@ -217,6 +221,16 @@ impl Resolver<'_> {
                 };
                 let i = (**i).clone();
                 let stores = self.stores;
+                // what the cell of a copy in flight holds is not followed
+                if stores.iter().any(|s| s.buf == *buf && s.from < p && p <= s.bp) {
+                    return Err(NotFollowed::new(
+                        Kind::LoadOrigin,
+                        format!(
+                            "a load from `{}` in a block phase at whose entry a copy to it is in flight",
+                            buf
+                        ),
+                    ));
+                }
                 let source =
                     stores.iter().filter(|s| s.buf == *buf && s.bp < p).max_by_key(|s| s.bp);
                 match source {
@@ -349,6 +363,7 @@ pub fn plan(
             || a.binders != b.binders
             || a.bp != b.bp
             || a.wp != b.wp
+            || a.until != b.until
         {
             return Err(NotFollowed::new(
                 Kind::MemoryDependentAccess,
@@ -423,7 +438,15 @@ pub fn plan(
                 format!("a store to `{}` at an index the inference does not know", s.buf),
             ));
         };
-        let (Some(bp), Some(0)) = (s.bp.as_int(), s.wp.as_int()) else {
+        let phases = match &s.until {
+            None => match (s.bp.as_int(), s.wp.as_int()) {
+                (Some(bp), Some(0)) => Some((bp, bp)),
+                _ => None,
+            },
+            // an asynchronous copy: from the phase of its issue to the phase of its wait
+            Some(until) => s.bp.as_int().zip(until.as_int()),
+        };
+        let Some((from, bp)) = phases else {
             return Err(NotFollowed::new(
                 Kind::BarrierCount,
                 format!("a store to `{}` in a phase that is not a constant", s.buf),
@@ -449,6 +472,15 @@ pub fn plan(
         }
         let value = match log.iter().find(|(id, _)| *id == s.id) {
             Some((_, Some((v, ty)))) if *ty != Ty::Bool => v.clone(),
+            _ if s.until.is_some() => {
+                return Err(NotFollowed::new(
+                    Kind::StoreValue,
+                    format!(
+                        "a copy to `{}` whose value the inference does not follow (its source is a buffer the kernel stores to, or no `cp_async_wait` ends the copy on every path)",
+                        s.buf
+                    ),
+                ));
+            }
             _ => {
                 return Err(NotFollowed::new(
                     Kind::StoreValue,
@@ -480,7 +512,10 @@ pub fn plan(
             ));
         }
         // one store to a buffer in a block phase; one store in all to a buffer argument
-        if stores.iter().any(|o| o.buf == s.buf && (o.bp == bp || is_param(&s.buf))) {
+        if stores
+            .iter()
+            .any(|o| o.buf == s.buf && ((o.from <= bp && from <= o.bp) || is_param(&s.buf)))
+        {
             return Err(NotFollowed::new(
                 Kind::SeveralStores,
                 format!(
@@ -494,6 +529,7 @@ pub fn plan(
             site: s.id,
             buf: s.buf.clone(),
             bp,
+            from,
             index,
             guards: s.guards.clone(),
             binders: s.binders.clone(),

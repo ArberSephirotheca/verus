@@ -146,6 +146,19 @@ EXPERIMENTS = [
         ],
         "values",
     ),
+    (
+        "copy-declared-late",
+        "copies/tiles_reuse_early.rs",
+        "a copy issued in the loop is declared as in flight only from the block phase after its issue, in "
+        "its footprints and in its race lemmas with the loads; the loads of other threads in the phase of "
+        "the issue are what it races with",
+        [
+            ("(t as int) <= bp && bp <= ((t as int) + 1int)", "((t as int) + 1int) <= bp && bp <= ((t as int) + 1int)", 4),
+            ("(p_t as int) <= ((q_t as int) + 1int) && ((q_t as int) + 1int) <= ((p_t as int) + 1int)",
+             "((p_t as int) + 1int) <= ((q_t as int) + 1int) && ((q_t as int) + 1int) <= ((p_t as int) + 1int)", None),
+        ],
+        "async-footprint",
+    ),
 ]
 
 

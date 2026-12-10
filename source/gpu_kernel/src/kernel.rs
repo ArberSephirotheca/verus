@@ -104,6 +104,18 @@ missing! {
         "a counted loop over anything but `lo..hi` or `(lo..hi).step_by(s)`"
     Expression "expression"
         "a form of expression the inference has no rule for"
+    AsyncWaitForm "async-wait-form"
+        "an argument of `cp_async_wait` that is not a literal"
+    AsyncConditional "async-conditional"
+        "`cp_async_commit` or `cp_async_wait` under a condition or in a loop without barriers"
+    AsyncLongFlight "async-long-flight"
+        "a copy that is in flight at the head of a loop iteration and that the iteration does not end"
+    AsyncLoop "async-loop"
+        "`cp_async` in a loop without barriers (a family of copies)"
+    AsyncKind "async-kind"
+        "a copy whose destination is not a shared array of the kernel, or whose source is not a buffer argument"
+    AsyncLoopForm "async-loop-form"
+        "a copy operation in a loop with barriers that is not a `for v in lo..hi` loop outside every other loop"
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

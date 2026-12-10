@@ -78,7 +78,9 @@ bool, rel, and, or, not; no `signed` field and no `convert`; `div` and `mod` are
 never stores to: the cell's value in the memory image of the launch. A site gives one
 event for every assignment of its `binders` (lower <= name < upper, outermost first) under which
 every `guard` holds: phase `block_phase`, index `index` ("?" when null). `warp_phase`,
-`block_events` and `warp_events` are not read.
+`block_events` and `warp_events` are not read. A site with an `until` is one side of an
+asynchronous copy, in flight over the phases `block_phase` to `until`: the other format has
+nothing to compare it with, so a document with such a site is an error here.
     - a `load` with a `scope` ("block" or "warp", with `block_phase` and, for "warp", `warp_phase`)
       is the value loaded from a cell that the kernel may store to at another time, named for the
       phase in which it is loaded. It is an unknown value here, as a `read` of an array the kernel
@@ -755,6 +757,9 @@ class _Port(object):
             mode = _field(site, "mode", self.where)
             if mode not in ("read", "write"):
                 raise EventsError("%s: mode %r" % (self.where, mode))
+            if "until" in site:
+                raise EventsError("%s: an asynchronous copy (a site with `until`) is not one event "
+                                  "in one phase; this tool does not compare it" % self.where)
             binders = site.get("binders") or []
             for b in binders:
                 for key in ("name", "lower", "upper"):
@@ -1728,6 +1733,8 @@ def _test_port(t):
     t.error("mode atomic", "mode", lambda: port_events(_pport([_psite("atomic", "A", _tn(0))]), Config(1)))
     t.error("a site without block_phase", "block_phase", lambda: port_events(
         _pport([{"id": 0, "mode": "read", "buffer": "A", "index": _tn(0)}]), Config(1)))
+    t.error("a site of an asynchronous copy", "asynchronous copy", lambda: port_events(
+        _pport([dict(_psite("write", "A", _tn(0)), until=_tn(1))]), Config(1)))
 
     i, j = _tv("i", "loop-variable"), _tv("j", "loop-variable")
     pairs = _psite("write", "A", _tb("add", _tb("mul", i, _tn(10)), j),

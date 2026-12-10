@@ -29,6 +29,18 @@
 //! of the number of stores to the array that precede it in the program text.) Everywhere
 //! else such a load is not a known value.
 //!
+//! Asynchronous copies (`cp_async(&s[i], &x[j])`, `cp_async_commit()`, `cp_async_wait(n)`;
+//! the model's rules are in `gpu/lib/gpu.rs`). The walk keeps the list of the thread's copies
+//! that are in flight: for each its two cells, the conditions under which it is in flight
+//! and its group. An issue adds a copy of the open group, a commit closes the group and ages
+//! the others, a wait ends every copy of a group that it waits for. A copy has two sites,
+//! the store to its destination and the load of its source, each declared from the block
+//! phase of the issue to the block phase of the wait that ends it (`Site::until`), in every
+//! warp phase. After each of the three operations the body states which copies are in
+//! flight, and a loop states it in its invariant; the model checks all of it, as it checks
+//! that no access of the thread touches a cell of a copy in flight and that the thread ends
+//! with none.
+//!
 //! Correspondence with faial-subgroup:
 //!   protocol extraction        -> `Walker::site`, the environment and the path
 //!   wellformed.ml              -> `Walker::if_expr`, `Walker::for_loop`: code around a
@@ -201,6 +213,10 @@ pub struct Site {
     pub bp: Sym,
     pub wp: Sym,
     pub span: Span,
+    /// One of the two cells of an asynchronous copy (`cp_async`): the access is declared in
+    /// every block phase from `bp` to this one, the block phase of the wait that ends the
+    /// copy, and in every warp phase of those (`wp` is not used). `None`: a load or a store.
+    pub until: Option<Sym>,
 }
 
 impl Site {
@@ -218,6 +234,8 @@ pub struct Protocol {
     /// The buffers of which the protocol or a proof in the body uses a loaded value. The
     /// kernel stores to none of them (and they are global buffers, as every buffer argument).
     pub quiet: BTreeSet<String>,
+    /// The kernel has an operation on asynchronous copies (`Protocol::async_copies`).
+    pub async_copies: bool,
 }
 
 /// The loaded values that a value mentions.
@@ -266,6 +284,9 @@ fn loads_of(p: &Protocol, out: &mut BTreeSet<Sym>) {
         }
         note(&s.bp, out);
         note(&s.wp, out);
+        if let Some(u) = &s.until {
+            note(u, out);
+        }
     }
     sched(&p.block, out);
     sched(&p.warp, out);
@@ -331,6 +352,43 @@ impl<'ast> Visit<'ast> for Levels {
                 Level::Block => self.block = true,
                 Level::Warp => self.warp = true,
             }
+        }
+        visit::visit_expr_call(self, c);
+    }
+}
+
+/// Whether the body of a kernel contains an operation on asynchronous copies.
+pub fn has_copies(body: &Block) -> bool {
+    CopyOps::of_block(body).any()
+}
+
+/// Which operations on asynchronous copies a piece of code contains.
+#[derive(Default, Clone, Copy)]
+struct CopyOps {
+    issue: bool,
+    commit: bool,
+    wait: bool,
+}
+
+impl CopyOps {
+    fn any(self) -> bool {
+        self.issue || self.commit || self.wait
+    }
+
+    fn of_block(b: &Block) -> CopyOps {
+        let mut c = CopyOps::default();
+        c.visit_block(b);
+        c
+    }
+}
+
+impl<'ast> Visit<'ast> for CopyOps {
+    fn visit_expr_call(&mut self, c: &'ast verus_syn::ExprCall) {
+        match call_name(&c.func).as_deref() {
+            Some("cp_async") => self.issue = true,
+            Some("cp_async_commit") => self.commit = true,
+            Some("cp_async_wait") => self.wait = true,
+            _ => {}
         }
         visit::visit_expr_call(self, c);
     }
@@ -566,6 +624,90 @@ impl Counters {
     }
 }
 
+/// How the place of the walk relates to the iteration that issued a copy in flight.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Via {
+    /// The walk is in that iteration (of every loop around the issue), or after those loops.
+    Same,
+    /// The copy was issued before the loop with this variable, and the walk is in the
+    /// loop's first iteration.
+    First(usize),
+    /// The copy was issued by the iteration before the one the walk is in, of the loop
+    /// with this variable.
+    Next(usize),
+}
+
+/// A copy of the thread that is in flight where the walk is (`cp_async`), as it is seen
+/// from there.
+#[derive(Clone, Debug)]
+struct InFlight {
+    /// Its two sites: the store to the destination, the load of the source.
+    wr: usize,
+    rd: usize,
+    dst: String,
+    dst_ix: Sym,
+    src: String,
+    src_ix: Sym,
+    /// When it is in flight: the conditions of its issue and, at the head of a loop
+    /// iteration or after a loop, which iteration issued it.
+    guards: Vec<Sym>,
+    /// `None`: of the open group. Otherwise the number of groups committed after its own.
+    group: Option<i128>,
+    /// The loop variables of its sites that are not, here, the variables of the iteration
+    /// the walk is in: what each is for the iteration that issued the copy.
+    at: Vec<(usize, Sym)>,
+    via: Via,
+    /// In flight at the head of the loop iteration the walk is in: the iteration is to end it.
+    head: bool,
+}
+
+impl InFlight {
+    /// The copy as seen from where the loop variable `b` of its issue is `by`.
+    fn at_var(&self, b: usize, by: &Sym) -> InFlight {
+        let mut f = self.clone();
+        f.dst_ix = f.dst_ix.subst(b, by);
+        f.src_ix = f.src_ix.subst(b, by);
+        for g in f.guards.iter_mut() {
+            *g = g.subst(b, by);
+        }
+        f.at.retain(|(x, _)| *x != b);
+        f.at.push((b, by.clone()));
+        f
+    }
+
+    /// The copy, in flight only when `g` holds as well. `None`: that is never.
+    fn when(mut self, g: Sym) -> Option<InFlight> {
+        self.guards.push(g);
+        let mut guards: Vec<Sym> = Vec::new();
+        for g in std::mem::take(&mut self.guards) {
+            match simp(g) {
+                Sym::Bool(false) => return None,
+                Sym::Bool(true) => {}
+                g => {
+                    if !guards.contains(&g) {
+                        guards.push(g);
+                    }
+                }
+            }
+        }
+        self.guards = guards;
+        Some(self)
+    }
+}
+
+/// What `Walker::counted` finds for a loop with barriers and copy operations, for the caller
+/// that writes the loop.
+#[derive(Clone)]
+struct LoopFlights {
+    /// The copies in flight at the head of an iteration, as invariants.
+    invariants: Vec<String>,
+    /// Proofs: the copies in flight before the loop; at the end of an iteration, the ones at
+    /// the head of the next; the ones after the loop.
+    before: proc_macro2::TokenStream,
+    at_end: proc_macro2::TokenStream,
+    after: proc_macro2::TokenStream,
+}
+
 #[derive(Clone)]
 struct Walker<'k> {
     kernel: &'k Kernel,
@@ -620,6 +762,21 @@ struct Walker<'k> {
     coverage: Vec<String>,
     /// The buffers the thread has stored to in the current block phase.
     phase_bufs: Vec<String>,
+    /// The kernel has an operation on asynchronous copies somewhere.
+    copies: bool,
+    /// The copies of the thread that are in flight where the walk is.
+    flights: Vec<InFlight>,
+    /// The two sites of every copy: the store, the load.
+    copy_sites: Vec<(usize, usize)>,
+    /// By the store site of a copy: where its flight ends, as cases over the site's own loop
+    /// variables, each a condition and the block phase of the wait. The first that holds
+    /// applies; if none does, no wait ends the copy.
+    ends: HashMap<usize, Vec<(Sym, Sym)>>,
+    /// Depth of enclosing branches, and of enclosing counted loops without block barriers.
+    cond_depth: usize,
+    flat_loops: usize,
+    /// From `counted` to the caller that writes the loop.
+    loop_flights: Option<LoopFlights>,
 }
 
 /// The interval for which the value of a load is named, when the cell is one that the kernel
@@ -1002,6 +1159,7 @@ impl<'k> Walker<'k> {
             bp: self.c.bp.clone(),
             wp: self.c.wp.clone(),
             span,
+            until: None,
         };
         // What the body shows the model before the access: products in either order, and
         // where the access is in the footprint (the values of the loop variables).
@@ -1031,6 +1189,471 @@ impl<'k> Walker<'k> {
         };
         self.proto.sites.push(site);
         (id, witness)
+    }
+
+    // ---- asynchronous copies -----------------------------------------------------------
+
+    /// The copies `flights` as specification text: when a copy is in flight to cell `d__`
+    /// (a disjunction), and what is known of each.
+    fn flights_text(
+        &self,
+        flights: &[InFlight],
+        text: &dyn Fn(&Sym) -> String,
+    ) -> (String, Vec<String>) {
+        let mut cells = Vec::new();
+        let mut facts = Vec::new();
+        for f in flights {
+            let when = if f.guards.is_empty() {
+                "true".to_string()
+            } else {
+                f.guards.iter().map(text).collect::<Vec<_>>().join(" && ")
+            };
+            let cell = format!("(self.{}.id(), {})", f.dst, text(&f.dst_ix));
+            cells.push(format!("({} && d__ == {})", when, cell));
+            let group = match f.group {
+                None => "None::<nat>".to_string(),
+                Some(k) => format!("Some({}nat)", k),
+            };
+            facts.push(format!(
+                "({}) ==> Self::flight_is__({}.flights()[{}], self.{}.id(), {}, {})",
+                when,
+                TH,
+                cell,
+                f.src,
+                text(&f.src_ix),
+                group
+            ));
+        }
+        let domain = if cells.is_empty() { "false".to_string() } else { cells.join(" || ") };
+        (domain, facts)
+    }
+
+    /// A proof that the copies in flight are the ones `flights_text` printed.
+    fn flights_proof(
+        &mut self,
+        domain: &str,
+        facts: &[String],
+        none: bool,
+        span: Span,
+    ) -> proc_macro2::TokenStream {
+        if none {
+            // (`=~=` cannot be written in `quote!`: its tokens would not be rejoined)
+            let empty = parse_expr(
+                &format!("{}.flights() =~= Map::<(nat, int), Flight>::empty()", TH),
+                span,
+                &mut self.errors,
+            );
+            return quote::quote_spanned! {span=>
+                proof {
+                    assert(#empty);
+                }
+            };
+        }
+        // (in a block: on its own the statement does not parse as an expression)
+        let cells = parse_expr(
+            &format!(
+                "{{ assert forall|d__: (nat, int)| #[trigger] {th}.flights().contains_key(d__) <==> ({domain}) by {{}} }}",
+                th = TH
+            ),
+            span,
+            &mut self.errors,
+        );
+        let mut out = quote::quote_spanned! {span=> #cells };
+        for f in facts {
+            let fact = parse_expr(f, span, &mut self.errors);
+            out.extend(quote::quote_spanned! {span=> assert(#fact); });
+        }
+        quote::quote_spanned! {span=> proof { #out } }
+    }
+
+    /// After an operation on copies: which copies of the thread are in flight now. The
+    /// model's rules for the operation prove it from the same statement before.
+    fn flights_fact(&mut self, span: Span) -> proc_macro2::TokenStream {
+        if !self.copies {
+            return proc_macro2::TokenStream::new();
+        }
+        let flights = self.flights.clone();
+        let (domain, facts) = {
+            let text = |s: &Sym| self.body_text(s);
+            self.flights_text(&flights, &text)
+        };
+        self.flights_proof(&domain, &facts, flights.is_empty(), span)
+    }
+
+    /// Before a block barrier: for each copy in flight, where its two cells are in the
+    /// footprints (the iteration that issued it). The model then finds the copy declared in
+    /// the block phase after the barrier.
+    fn flights_declared(&mut self, span: Span) -> proc_macro2::TokenStream {
+        let flights = self.flights.clone();
+        let mut out = proc_macro2::TokenStream::new();
+        for f in &flights {
+            let when = if f.guards.is_empty() {
+                "true".to_string()
+            } else {
+                f.guards.iter().map(|g| self.body_text(g)).collect::<Vec<_>>().join(" && ")
+            };
+            let mut shown = String::new();
+            for id in [f.wr, f.rd] {
+                let site = &self.proto.sites[id];
+                let vars: String = site
+                    .binders
+                    .iter()
+                    .map(|b| {
+                        let v =
+                            f.at.iter()
+                                .find(|(x, _)| x == b)
+                                .map(|(_, s)| s.clone())
+                                .unwrap_or(Sym::Var(*b));
+                        format!(", {}", self.body_text(&v))
+                    })
+                    .collect();
+                shown.push_str(&format!(
+                    "assert(self.{}_at({th}@.launch, {th}@.tid{})); ",
+                    site.fn_name(),
+                    vars,
+                    th = TH
+                ));
+            }
+            let stmt = parse_expr(&format!("if {} {{ {} }}", when, shown), span, &mut self.errors);
+            out.extend(quote::quote_spanned! {span=> #stmt });
+        }
+        if out.is_empty() {
+            out
+        } else {
+            quote::quote_spanned! {span=> proof { #out } }
+        }
+    }
+
+    /// A loop without copy operations, in a kernel with copies: the copies in flight are the
+    /// same throughout. A name for them before the loop, and the invariant that says so.
+    fn flights_kept(&mut self, span: Span) -> (proc_macro2::TokenStream, Option<Expr>) {
+        if !self.copies {
+            return (proc_macro2::TokenStream::new(), None);
+        }
+        let n = self.fresh;
+        self.fresh += 1;
+        let (fl, th) = (Ident::new(&format!("fl__{}", n), span), Ident::new(TH, span));
+        (
+            quote::quote_spanned! {span=> let ghost #fl = #th.flights(); },
+            Some(parse_quote_spanned! {span=> #th.flights() == #fl }),
+        )
+    }
+
+    /// Is the walk under a condition, or in a loop without block barriers?
+    fn conditional(&self) -> bool {
+        self.cond_depth > 0 || self.flat_loops > 0 || self.in_while > 0 || !self.maybe.is_empty()
+    }
+
+    /// `&BUF[INDEX]`, an argument of `cp_async`: the buffer and the index.
+    fn copy_cell<'e>(&self, e: &'e mut Expr) -> Option<(String, &'e mut Expr)> {
+        let mut e = e;
+        while let Expr::Paren(p) = e {
+            e = &mut p.expr;
+        }
+        let Expr::Reference(r) = e else { return None };
+        if r.mutability.is_some() {
+            return None;
+        }
+        let mut cell: &mut Expr = &mut r.expr;
+        while let Expr::Paren(p) = cell {
+            cell = &mut p.expr;
+        }
+        let Expr::Index(ix) = cell else { return None };
+        let buf = self.buffer_of(&ix.expr)?;
+        Some((buf, &mut ix.index))
+    }
+
+    /// `cp_async(&DST[I], &SRC[J])`: start a copy of cell `J` of the buffer `SRC` to cell
+    /// `I` of the shared array `DST`. It is two sites, the store and the load, declared from
+    /// this block phase to the one of the wait that ends the copy, and a copy in flight, of
+    /// the open group. In a kernel whose values are followed the copy is a store, at that
+    /// wait, of what a load of the source returns here.
+    fn cp_async(&mut self, mut args: Vec<Expr>, span: Span) -> Option<Expr> {
+        let form = "the arguments of `cp_async` are the destination cell and the source cell: `cp_async(&s[i], &x[j])`";
+        if args.len() != 2 {
+            self.err(span, form);
+            return None;
+        }
+        let (mut src_arg, mut dst_arg) = (args.pop()?, args.pop()?);
+        let Some((dst, dst_index)) = self.copy_cell(&mut dst_arg) else {
+            self.err(span, form);
+            return None;
+        };
+        let Some((src, src_index)) = self.copy_cell(&mut src_arg) else {
+            self.err(span, form);
+            return None;
+        };
+        let shared = self.kernel.shared.iter().any(|s| s.name == dst);
+        let global = self.kernel.params.iter().any(|p| p.kind == ParamKind::Buf && p.name == src);
+        if !shared || !global {
+            self.unsupported(
+                span,
+                Missing::AsyncKind,
+                "a copy whose destination is not a shared array of the kernel (`shared_buf`), or whose source is not a buffer argument",
+            );
+            return None;
+        }
+        if Levels::of_expr(dst_index).any() || Levels::of_expr(src_index).any() {
+            self.unsupported(
+                span,
+                Missing::ConditionalEvent,
+                "a barrier or warp collective inside an index of a copy",
+            );
+            return None;
+        }
+        if self.flat_loops > 0 || self.in_while > 0 {
+            self.unsupported(
+                span,
+                Missing::AsyncLoop,
+                "`cp_async` in a loop without barriers, which issues a family of copies",
+            );
+            return None;
+        }
+        let dst_val = self.expr(dst_index).filter(|v| v.ty != Ty::Bool);
+        let src_val = self.expr(src_index).filter(|v| v.ty != Ty::Bool);
+        let (Some(dst_val), Some(src_val)) = (dst_val, src_val) else {
+            self.err(
+                span,
+                "the kernel inference must know the two cells of a copy; an index here is a value it does not know (it depends on memory the kernel stores to, on a variable assigned in a loop, or on an operation it does not follow)",
+            );
+            return None;
+        };
+        if !self.maybe.is_empty() {
+            self.err(
+                span,
+                "the kernel inference must know when a copy is issued; this one is under a condition whose value it does not know",
+            );
+            return None;
+        }
+        let (wr, shown_wr) = self.site(Mode::Write, dst.clone(), Some(dst_val.clone()), span);
+        let (rd, shown_rd) = self.site(Mode::Read, src.clone(), Some(src_val.clone()), span);
+        // until the walk has seen the wait that ends the copy (`finish_copies`)
+        self.proto.sites[wr].until = Some(self.c.bp.clone());
+        self.proto.sites[rd].until = Some(self.c.bp.clone());
+        self.copy_sites.push((wr, rd));
+        let carried = Sym::Load(src.clone(), Box::new(src_val.sym.clone()));
+        if self.value_mode {
+            // what a load of the source returns here, if it is a value with a name
+            let value = if self.read_only(&src) {
+                Some(Val { sym: carried.clone(), ty: Ty::U32 })
+            } else {
+                None
+            };
+            self.value_log.push((wr, value));
+            self.stored_now.insert(dst.clone());
+        }
+        let followed = self.plan.as_ref().is_some_and(|p| p.stores.iter().any(|s| s.site == wr));
+        self.flights.push(InFlight {
+            wr,
+            rd,
+            dst: dst.clone(),
+            dst_ix: dst_val.sym.clone(),
+            src: src.clone(),
+            src_ix: src_val.sym.clone(),
+            guards: self.path.clone(),
+            group: None,
+            at: Vec::new(),
+            via: Via::Same,
+            head: false,
+        });
+        let n = self.fresh;
+        self.fresh += 1;
+        let (d, s, c) = (
+            Ident::new(&format!("dst__{}", n), span),
+            Ident::new(&format!("src__{}", n), span),
+            Ident::new(&format!("c__{}", n), span),
+        );
+        let (db, sb, th) = (Ident::new(&dst, span), Ident::new(&src, span), Ident::new(TH, span));
+        let (mut quiet, mut value) =
+            (proc_macro2::TokenStream::new(), proc_macro2::TokenStream::new());
+        if followed {
+            // as for a load whose value the result mentions
+            self.proto.quiet.insert(src.clone());
+            let lemma = Ident::new(&format!("quiet__{}", src), span);
+            let msg = format!(
+                "the kernel inference uses the value that the copy takes from `{}` as one that every thread of the launch gets; that needs that no thread stores to `{}`, which could not be shown",
+                src, src
+            );
+            quiet = quote::quote_spanned! {span=>
+                proof {
+                    self.#lemma();
+                    #[verifier::custom_err(#msg)]
+                    assert(#th@.grid_quiescent(self.#sb.id(), #s as int));
+                }
+            };
+            let loaded = parse_expr(&self.body_text(&carried), span, &mut self.errors);
+            value = quote::quote_spanned! {span=>
+                proof {
+                    assert((#c@ as int) == #loaded);
+                }
+            };
+        }
+        let fact = self.flights_fact(span);
+        Some(parse_quote_spanned! {span=> {
+            let #d = #dst_index;
+            let #s = #src_index;
+            #shown_wr
+            #shown_rd
+            #quiet
+            let #c = #db.cp_async(#d, #sb, #s, #th);
+            #value
+            #fact
+        }})
+    }
+
+    /// `cp_async_commit()`: the copies of the open group are now of the most recent group,
+    /// and every committed group is one group older.
+    fn cp_commit(&mut self, args: Vec<Expr>, span: Span) -> Option<Expr> {
+        if !args.is_empty() {
+            self.err(span, "`cp_async_commit` takes no argument");
+            return None;
+        }
+        if self.conditional() {
+            self.unsupported(
+                span,
+                Missing::AsyncConditional,
+                "`cp_async_commit` under a condition or in a loop without barriers",
+            );
+            return None;
+        }
+        for f in self.flights.iter_mut() {
+            f.group = Some(f.group.map_or(0, |k| k + 1));
+        }
+        let fact = self.flights_fact(span);
+        let th = Ident::new(TH, span);
+        Some(parse_quote_spanned! {span=> {
+            #th.cp_async_commit();
+            #fact
+        }})
+    }
+
+    /// `cp_async_wait(n)`: every copy of a committed group but the most recent `n` is
+    /// complete. Its flight ends here: in this block phase, as seen from the iteration that
+    /// issued it.
+    fn cp_wait(&mut self, args: Vec<Expr>, span: Span) -> Option<Expr> {
+        if args.len() != 1 {
+            self.err(
+                span,
+                "`cp_async_wait` takes the number of groups that may stay in flight: `cp_async_wait(0)`",
+            );
+            return None;
+        }
+        let mut arg: &Expr = &args[0];
+        while let Expr::Paren(p) = arg {
+            arg = &p.expr;
+        }
+        let groups = match arg {
+            Expr::Lit(l) => match &l.lit {
+                Lit::Int(i) if i.suffix().is_empty() || i.suffix() == "u32" => {
+                    i.base10_parse::<i128>().ok()
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(groups) = groups else {
+            self.unsupported(
+                span,
+                Missing::AsyncWaitForm,
+                "an argument of `cp_async_wait` that is not a literal",
+            );
+            return None;
+        };
+        if self.conditional() {
+            self.unsupported(
+                span,
+                Missing::AsyncConditional,
+                "`cp_async_wait` under a condition or in a loop without barriers",
+            );
+            return None;
+        }
+        let phase = self.c.bp.clone();
+        for f in std::mem::take(&mut self.flights) {
+            if !f.group.is_some_and(|g| g >= groups) {
+                self.flights.push(f);
+                continue;
+            }
+            let case = match f.via {
+                Via::Same => Some((Sym::Bool(true), phase.clone())),
+                Via::First(b) | Via::Next(b) => {
+                    let binder = &self.proto.binders[b];
+                    // the iteration the walk is in, as seen from the copy's own
+                    let here = match f.via {
+                        Via::First(_) => binder.lo.clone(),
+                        _ => Some(add(Sym::Var(b), int(1))),
+                    };
+                    match (here, binder.hi.clone()) {
+                        (Some(v), Some(hi)) => {
+                            Some((cmp(CmpOp::Lt, v.clone(), hi), phase.subst(b, &v)))
+                        }
+                        _ => None,
+                    }
+                }
+            };
+            if let Some(case) = case {
+                self.ends.entry(f.wr).or_default().push(case);
+            }
+            if self.value_mode {
+                self.stored_now.insert(f.dst.clone());
+            }
+            // A kernel with values: from here on the copy is a store of the thread.
+            if let Some(plan) = self.plan.clone() {
+                if let Some(s) = plan.stores.iter().find(|s| s.site == f.wr) {
+                    if !self.phase_bufs.contains(&f.dst) {
+                        self.phase_bufs.push(f.dst.clone());
+                    }
+                    if s.binders.is_empty() {
+                        let fact = format!(
+                            "self.wr_{k}_at({th}@.launch, {th}@.tid) ==> {th}.stores().contains_key((self.{buf}.id(), {idx}))",
+                            k = f.wr,
+                            th = TH,
+                            buf = f.dst,
+                            idx = self.body_text(&s.index)
+                        );
+                        self.coverage.push(fact);
+                    }
+                }
+            }
+        }
+        let fact = self.flights_fact(span);
+        let (th, n) = (Ident::new(TH, span), &args[0]);
+        Some(parse_quote_spanned! {span=> {
+            #th.cp_async_wait(#n);
+            #fact
+        }})
+    }
+
+    /// At the end of a walk: the block phase up to which each copy is declared. It is the
+    /// phase of the wait that ends the copy; of a copy that no wait ends, the last phase of
+    /// the kernel (the model then rejects the kernel for the copy it has not waited for,
+    /// and for nothing else).
+    fn finish_copies(&mut self) {
+        let last = self.c.bp.clone();
+        for (wr, rd) in self.copy_sites.clone() {
+            let mut until = last.clone();
+            let mut ended = false;
+            if let Some(cases) = self.ends.get(&wr) {
+                for (when, phase) in cases.iter().rev() {
+                    until = ite(when.clone(), phase.clone(), until);
+                    ended |= *when == Sym::Bool(true);
+                }
+            }
+            // a copy that may stay in flight is not a store whose value is followed
+            if !ended {
+                for (site, value) in self.value_log.iter_mut() {
+                    if *site == wr {
+                        *value = None;
+                    }
+                }
+            }
+            // what the conditions of the site itself decide
+            let guards = self.proto.sites[wr].guards.clone();
+            let until = simp(until.replace(&|x| {
+                if guards.contains(x) { Some(Sym::Bool(true)) } else { None }
+            }));
+            self.proto.sites[wr].until = Some(until.clone());
+            self.proto.sites[rd].until = Some(until);
+        }
     }
 
     fn event(&mut self, ev: Ev, span: Span) {
@@ -1596,7 +2219,9 @@ impl<'k> Walker<'k> {
                     }
                     None => self.maybe.push(Maybe::Condition),
                 }
+                self.cond_depth += 1;
                 let r = self.expr(&mut b.right).filter(|v| v.ty == Ty::Bool);
+                self.cond_depth -= 1;
                 match &l {
                     Some(_) => {
                         self.path.pop();
@@ -1772,15 +2397,35 @@ impl<'k> Walker<'k> {
                 let method = Ident::new(q, span);
                 let args = c.args.iter();
                 let call: Expr = parse_quote_spanned! {span=> #th.#method(#(#args),*)};
-                *e = if ev == Ev::Sync && self.plan.is_some() {
-                    let keeps = self.keeps_promise(&phase, span);
+                // before a block barrier: the promise of the phase, and where the copies in
+                // flight are declared
+                let mut before = proc_macro2::TokenStream::new();
+                if ev == Ev::Sync {
+                    before.extend(self.flights_declared(span));
+                    if self.plan.is_some() {
+                        before.extend(self.keeps_promise(&phase, span));
+                    }
+                }
+                *e = if before.is_empty() {
+                    call
+                } else {
                     parse_quote_spanned! {span=> {
-                        #keeps
+                        #before
                         #call
                     }}
-                } else {
-                    call
                 };
+                None
+            }
+            Some(q @ ("cp_async" | "cp_async_commit" | "cp_async_wait")) => {
+                let args: Vec<Expr> = c.args.iter().cloned().collect();
+                let lowered = match q {
+                    "cp_async" => self.cp_async(args, span),
+                    "cp_async_commit" => self.cp_commit(args, span),
+                    _ => self.cp_wait(args, span),
+                };
+                if let Some(lowered) = lowered {
+                    *e = lowered;
+                }
                 None
             }
             Some("shared_buf") => {
@@ -1854,6 +2499,7 @@ impl<'k> Walker<'k> {
                 Some(c) => self.path.push(c.clone()),
                 None => self.maybe.push(Maybe::Condition),
             }
+            self.cond_depth += 1;
             let v_then = self.block(&mut i.then_branch);
             if cond.is_some() {
                 self.path.pop();
@@ -1866,6 +2512,7 @@ impl<'k> Walker<'k> {
                 Some((_, els)) => self.else_branch(els),
                 None => None,
             };
+            self.cond_depth -= 1;
             match &cond {
                 Some(_) => {
                     self.path.pop();
@@ -1938,6 +2585,7 @@ impl<'k> Walker<'k> {
         let outer_warp = std::mem::take(&mut self.warp_sched);
         let base_c = self.c.clone();
 
+        self.cond_depth += 1;
         self.path.push(c.clone());
         self.block(&mut i.then_branch);
         self.path.pop();
@@ -1951,6 +2599,7 @@ impl<'k> Walker<'k> {
             self.else_branch(els);
         }
         self.path.pop();
+        self.cond_depth -= 1;
         let else_block = std::mem::replace(&mut self.block_sched, outer_block);
         let else_warp = std::mem::replace(&mut self.warp_sched, outer_warp);
         let env_else = std::mem::take(&mut self.env);
@@ -2114,7 +2763,9 @@ impl<'k> Walker<'k> {
             for (name, v) in &c.presets {
                 self.set_local(name, Some(v.clone()));
             }
+            self.flat_loops += 1;
             self.block(body);
+            self.flat_loops -= 1;
             self.env.pop();
             self.active.pop();
             return Some(None);
@@ -2132,8 +2783,26 @@ impl<'k> Walker<'k> {
             );
             return None;
         }
+        // A loop without block barriers is one in which no operation on copies is accepted.
+        // In a loop with block barriers a copy may be in flight from one iteration to the
+        // next: that is worked out for a plain `for` loop that is in no other loop.
+        let flat = !levels.block;
+        let crossing = !flat && CopyOps::of_block(body).any();
+        let bounds = match (&c.binder.lo, &c.binder.hi) {
+            (Some(lo), Some(hi)) => Some((lo.clone(), hi.clone())),
+            _ => None,
+        };
+        if crossing && !(c.binder.plain && self.active.is_empty() && bounds.is_some()) {
+            self.unsupported(
+                span,
+                Missing::AsyncLoopForm,
+                "a copy operation in a loop with barriers that is not a `for v in lo..hi` loop outside every other loop",
+            );
+            return None;
+        }
         // How far does one iteration advance the counters? Measure it on a copy.
         let mut dry = self.clone();
+        dry.flat_loops += flat as usize;
         dry.c = Counters::zero();
         dry.block_sched.clear();
         dry.warp_sched.clear();
@@ -2182,7 +2851,39 @@ impl<'k> Walker<'k> {
         for (name, v) in &c.presets {
             self.set_local(name, Some(v.clone()));
         }
+        // The copies in flight at the head of iteration `v`: in the first iteration the ones
+        // from before the loop, in a later one those that the iteration before issued and
+        // left in flight. What an iteration leaves is found on a copy, as the deltas were:
+        // it depends on the body alone (a wait ends a copy by the number of its group).
+        let mut crossed: Option<(Vec<InFlight>, Vec<InFlight>, Sym, Sym)> = None;
+        if let (true, Some((lo, hi))) = (crossing, bounds) {
+            let mut probe = self.clone();
+            probe.flights.clear();
+            probe.block(&mut body.clone());
+            let before = std::mem::take(&mut self.flights);
+            let v = Sym::Var(b);
+            let mut head: Vec<InFlight> = Vec::new();
+            for f in &before {
+                if let Some(mut h) = f.clone().when(cmp(CmpOp::Eq, v.clone(), lo.clone())) {
+                    h.via = Via::First(b);
+                    h.head = true;
+                    head.push(h);
+                }
+            }
+            for f in &probe.flights {
+                let earlier = f.at_var(b, &sub(v.clone(), int(1)));
+                if let Some(mut h) = earlier.when(cmp(CmpOp::Lt, lo.clone(), v.clone())) {
+                    h.via = Via::Next(b);
+                    h.head = true;
+                    head.push(h);
+                }
+            }
+            self.flights = head.clone();
+            crossed = Some((before, head, lo, hi));
+        }
+        self.flat_loops += flat as usize;
         self.block(body);
+        self.flat_loops -= flat as usize;
         self.env.pop();
         self.active.pop();
         let body_block = std::mem::replace(&mut self.block_sched, outer_block);
@@ -2213,6 +2914,60 @@ impl<'k> Walker<'k> {
             wp: add(entry.wp, mul(trips.clone(), int(d_wp))),
             wpc: add(add(entry.wpc, mul(trips, int(per_w))), int(guard_w)),
         };
+        if let Some((before, head, lo, hi)) = crossed {
+            let left = std::mem::take(&mut self.flights);
+            // every copy that was in flight at the head has to be ended by the iteration
+            let mut long = false;
+            for f in left.iter().filter(|f| f.head) {
+                long = true;
+                let line = self.proto.sites[f.wr].span.start().line;
+                self.unsupported(
+                    span,
+                    Missing::AsyncLongFlight,
+                    &format!(
+                        "a copy that is in flight at the head of an iteration of this loop and that the iteration does not end (the copy issued at line {})",
+                        line
+                    ),
+                );
+            }
+            if long {
+                return None;
+            }
+            // for the invariant: the copies at the head of iteration `v`; at the end of an
+            // iteration, the same of iteration `v + 1`
+            let (domain, facts) = {
+                let text = |s: &Sym| self.body_text(s);
+                self.flights_text(&head, &text)
+            };
+            let next = format!("({} + 1)", self.proto.binders[b].exec);
+            let (domain_next, facts_next) = {
+                let text = |s: &Sym| self.body_text_at(s, b, &next);
+                self.flights_text(&head, &text)
+            };
+            let at_end = self.flights_proof(&domain_next, &facts_next, head.is_empty(), span);
+            // after the loop: the copies from before it if it did not run, and what its last
+            // iteration left
+            let runs = cmp(CmpOp::Lt, lo.clone(), hi.clone());
+            let last = sub(hi, int(1));
+            let mut after: Vec<InFlight> = Vec::new();
+            for f in &before {
+                after.extend(f.clone().when(not(runs.clone())));
+            }
+            for f in &left {
+                after.extend(f.at_var(b, &last).when(runs.clone()));
+            }
+            self.flights = before;
+            let before_fact = self.flights_fact(span);
+            self.flights = after;
+            let after_fact = self.flights_fact(span);
+            let mut invariants = vec![format!(
+                "forall|d__: (nat, int)| #![trigger {th}.flights().contains_key(d__)] {th}.flights().contains_key(d__) <==> ({domain})",
+                th = TH
+            )];
+            invariants.extend(facts);
+            self.loop_flights =
+                Some(LoopFlights { invariants, before: before_fact, at_end, after: after_fact });
+        }
         Some(Some(at_head))
     }
 
@@ -2378,6 +3133,7 @@ impl<'k> Walker<'k> {
             first: lo_sym.clone(),
         };
         let Some(head) = self.counted(&mut f.body, counted, levels, span) else { return };
+        let crossing = self.loop_flights.take();
         self.kill(&assigned.0);
         // After the loop an induction variable has advanced once per iteration.
         let mut induction_invariants: Vec<Expr> = Vec::new();
@@ -2481,6 +3237,28 @@ impl<'k> Walker<'k> {
                 }
             }
         }
+        // Asynchronous copies. A loop with copy operations: which copies are in flight at
+        // the head of an iteration. Any other loop of a kernel with copies: the same ones
+        // throughout.
+        let (mut flights_at_end, mut flights_after) =
+            (proc_macro2::TokenStream::new(), proc_macro2::TokenStream::new());
+        let flights_before = match crossing {
+            Some(lf) => {
+                for t in &lf.invariants {
+                    invariants.push(parse_expr(t, span, &mut self.errors));
+                }
+                flights_at_end = lf.at_end;
+                let after = lf.after;
+                // (a block may not follow the body of a loop with clauses)
+                flights_after = quote::quote_spanned! {span=> ; #after };
+                lf.before
+            }
+            None => {
+                let (name, kept) = self.flights_kept(span);
+                invariants.extend(kept);
+                name
+            }
+        };
         if let Some(inv) = &mut f.invariant {
             for mut user in inv.exprs.exprs.iter().cloned() {
                 self.spec(&mut user);
@@ -2492,6 +3270,7 @@ impl<'k> Walker<'k> {
             let #v_lo = #lo_expr;
             let #v_hi = #hi_init;
             let mut #var = #v_lo;
+            #flights_before
             while #cond
                 invariant
                     #(#invariants,)*
@@ -2499,8 +3278,10 @@ impl<'k> Walker<'k> {
             {
                 #body
                 #induction_hints
+                #flights_at_end
                 #var = #var + 1;
             }
+            #flights_after
         }};
     }
 
@@ -2588,6 +3369,7 @@ impl<'k> Walker<'k> {
         self.kill(&assigned.0);
 
         let v_k = Ident::new(&format!("{}__k", var), var.span());
+        self.flat_loops += 1;
         // (value of the variable, the same one iteration later, the step), for the invariant
         let mut value_texts: Option<(String, String, String)> = None;
         match (&lo, &step) {
@@ -2636,6 +3418,7 @@ impl<'k> Walker<'k> {
                 self.env.pop();
             }
         }
+        self.flat_loops -= 1;
         self.kill(&assigned.0);
 
         let (v_lo, v_hi, v_step) = (
@@ -2660,6 +3443,8 @@ impl<'k> Walker<'k> {
         // body takes the handle mutably.
         let here = self.c.clone();
         invariants.push(self.state_invariant(&here, span));
+        let (flights_name, flights_kept) = self.flights_kept(span);
+        invariants.extend(flights_kept);
         let mut advance = proc_macro2::TokenStream::new();
         if let Some((value, next, step)) = &value_texts {
             invariants.push(parse_expr(
@@ -2692,6 +3477,7 @@ impl<'k> Walker<'k> {
             assert(0 < #v_step);
             let ghost mut #v_k: int = 0;
             let mut #var = #v_lo;
+            #flights_name
             while #var < #v_hi
                 invariant
                     #(#invariants,)*
@@ -2882,6 +3668,8 @@ impl<'k> Walker<'k> {
         // the entry. The invariant is still needed: a store takes the handle mutably.
         let h = head.clone().unwrap_or_else(|| self.c.clone());
         invariants.push(self.state_invariant(&h, span));
+        let (flights_name, flights_kept) = self.flights_kept(span);
+        invariants.extend(flights_kept);
         if let Some(inv) = &mut w.invariant {
             for mut user in inv.exprs.exprs.iter().cloned() {
                 self.spec(&mut user);
@@ -2897,6 +3685,7 @@ impl<'k> Walker<'k> {
         let body = &w.body;
         *e = parse_quote_spanned! {span=> {
             let ghost mut #k: int = 0;
+            #flights_name
             while #guard
                 invariant
                     #(#invariants,)*
@@ -2988,6 +3777,18 @@ impl<'k> Walker<'k> {
                 }
             }
         }
+        // a kernel with copies: the ones in flight are the same throughout the loop
+        let (flights_name, flights_kept) = self.flights_kept(span);
+        if let Some(kept) = flights_kept {
+            if let Some(c) = &mut w.invariant {
+                c.exprs.exprs.push(kept);
+            }
+            let whole = e.clone();
+            *e = parse_quote_spanned! {span=> {
+                #flights_name
+                #whole
+            }};
+        }
     }
 }
 
@@ -3067,6 +3868,7 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     let mut stored = Stored::default();
     stored.visit_block(&body);
     let stored = Rc::new(stored.0);
+    let copies = CopyOps::of_block(&body).any();
     let walker = |scopes: Option<Rc<Vec<(String, Option<Scope>)>>>,
                   used: Option<Rc<BTreeSet<Sym>>>| Walker {
         kernel,
@@ -3093,6 +3895,13 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         plan: None,
         coverage: Vec::new(),
         phase_bufs: Vec::new(),
+        copies,
+        flights: Vec::new(),
+        copy_sites: Vec::new(),
+        ends: HashMap::new(),
+        cond_depth: 0,
+        flat_loops: 0,
+        loop_flights: None,
     };
     // Walk 1, on a copy: of the loads from cells the kernel may store to, which does a
     // barrier or a collective depend on, and for which interval is each of those named?
@@ -3104,6 +3913,7 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     // Walk 2, on a copy: which loaded values does the result mention?
     let mut first = walker(Some(scopes.clone()), None);
     first.block(&mut body.clone());
+    first.finish_copies();
     first.proto.block = std::mem::take(&mut first.block_sched);
     first.proto.warp = std::mem::take(&mut first.warp_sched);
     let mut used = first.printed.borrow().clone();
@@ -3113,6 +3923,7 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         let mut v = walker(Some(scopes.clone()), None);
         v.value_mode = true;
         v.block(&mut body.clone());
+        v.finish_copies();
         let log: Vec<(usize, Option<(Sym, Ty)>)> = std::mem::take(&mut v.value_log)
             .into_iter()
             .map(|(site, value)| (site, value.map(|x| (x.sym, x.ty))))
@@ -3126,6 +3937,25 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     let mut w = walker(Some(scopes), Some(Rc::new(used)));
     w.plan = plan.as_ref().ok().cloned().map(Rc::new);
     w.block(&mut body);
+    w.finish_copies();
+    w.proto.async_copies = copies;
+    if copies {
+        // The model asks that the thread ends with no copy in flight. Where the walk has
+        // one in flight under a condition, this is the step from "no cell has one" to it.
+        let span = kernel.name.span();
+        let none = parse_expr(
+            &format!(
+                "(forall|d__: (nat, int)| #![trigger {th}.flights().contains_key(d__)] !{th}.flights().contains_key(d__)) ==> {th}.flights() =~= Map::<(nat, int), Flight>::empty()",
+                th = TH
+            ),
+            span,
+            &mut w.errors,
+        );
+        if let Some(Stmt::Expr(_, semi @ None)) = body.stmts.last_mut() {
+            *semi = Some(Default::default());
+        }
+        body.stmts.push(parse_quote_spanned! {span=> proof { assert(#none); } });
+    }
     if w.plan.is_some() {
         // the promise of the last phase
         let span = kernel.name.span();

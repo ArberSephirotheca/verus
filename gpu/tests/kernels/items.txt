@@ -108,6 +108,18 @@ KV11     verifies values/copy_rows.rs
 KV12     verifies values/store_after_while.rs
 KV13     verifies values/store_in_while.rs
 KV14     verifies values/store_under_unknown_condition.rs
+# ---- copies: asynchronous copies (`cp_async`, `cp_async_commit`, `cp_async_wait`). No twin: the reference has no rule for cp.async
+KC1      verifies copies/rotate.rs
+KC2      verifies copies/tiles.rs
+KC3      verifies copies/guarded_copy.rs
+KC4      verifies copies/across_barriers.rs
+KC5      verifies copies/two_groups.rs
+KC6      rejected copies/missing_wait.rs
+KC7      rejected copies/load_in_flight.rs
+KC8      rejected copies/peer_load_no_barrier.rs
+KC9      rejected copies/tiles_reuse_early.rs
+KC10     rejected copies/long_flight.rs
+KC11     rejected copies/conditional_commit.rs
 # ---- unsupported: rejected by name (gpu/x capabilities)
 KU1      rejected unsupported/while_barrier.rs
 KU2      rejected unsupported/early_return.rs

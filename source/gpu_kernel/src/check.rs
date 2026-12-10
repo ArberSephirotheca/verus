@@ -37,6 +37,9 @@ struct Side {
     index: Option<String>,
     bp: String,
     wp: String,
+    /// A cell of an asynchronous copy: the last block phase in which it is declared
+    /// (`Site::until`).
+    until: Option<String>,
     nonlinear: bool,
 }
 
@@ -68,6 +71,9 @@ fn side(p: &Protocol, s: &Site, launch: &str, tid: &str, prefix: &str) -> Side {
     }
     note(&s.bp);
     note(&s.wp);
+    if let Some(u) = &s.until {
+        note(u);
+    }
     let call_vars: String = vars.iter().map(|v| format!(", {}", v)).collect();
     Side {
         at_call: format!("self.{}_at({}, {}{})", s.fn_name(), launch, tid, call_vars),
@@ -76,6 +82,7 @@ fn side(p: &Protocol, s: &Site, launch: &str, tid: &str, prefix: &str) -> Side {
         index: s.index.as_ref().map(&text),
         bp: text(&s.bp),
         wp: text(&s.wp),
+        until: s.until.as_ref().map(&text),
         nonlinear,
     }
 }
@@ -94,7 +101,45 @@ fn printer<'a>(
 }
 
 fn access(s: &Site) -> &'static str {
-    if s.mode == Mode::Write { "store" } else { "load" }
+    if s.until.is_some() {
+        "copy"
+    } else if s.mode == Mode::Write {
+        "store"
+    } else {
+        "load"
+    }
+}
+
+/// What a failed lemma of two threads of a block says.
+fn race_message(a: &Site, b: &Site) -> String {
+    let line = |s: &Site| s.span.start().line;
+    match (a.until.is_some(), b.until.is_some()) {
+        (false, false) => format!(
+            "data race: the {} at line {} and the {} at line {} can touch the same cell of `{}` from two threads in the same phase",
+            access(a),
+            line(a),
+            access(b),
+            line(b),
+            a.buf
+        ),
+        (true, true) => format!(
+            "data race: the copy at line {} and the copy at line {} can be in flight on the same cell of `{}` from two threads at the same time",
+            line(a),
+            line(b),
+            a.buf
+        ),
+        _ => {
+            let (copy, other) = if a.until.is_some() { (a, b) } else { (b, a) };
+            format!(
+                "data race: the copy at line {} is in flight {} a cell of `{}` that the {} at line {} can touch from another thread",
+                line(copy),
+                if copy.mode == Mode::Write { "to" } else { "from" },
+                a.buf,
+                access(other),
+                line(other)
+            )
+        }
+    }
 }
 
 /// Does the access depend on a value loaded from memory?
@@ -117,8 +162,23 @@ fn race_meet(a: &Side, b: &Side) -> Vec<String> {
     if let (Some(x), Some(y)) = (&a.index, &b.index) {
         out.push(format!("{} == {}", x, y));
     }
-    out.push(format!("{} == {}", a.bp, b.bp));
-    out.push(format!("(((t1 as int) / 32int) != ((t2 as int) / 32int) || {} == {})", a.wp, b.wp));
+    match (&a.until, &b.until) {
+        (None, None) => {
+            out.push(format!("{} == {}", a.bp, b.bp));
+            out.push(format!(
+                "(((t1 as int) / 32int) != ((t2 as int) / 32int) || {} == {})",
+                a.wp, b.wp
+            ));
+        }
+        // A copy is in its two cells from the block phase of its issue to the block phase
+        // of the wait that ends it, in every warp phase: it meets an access in one of those
+        // block phases, and another copy if the two intervals meet.
+        (Some(end), None) => out.push(format!("{} <= {} && {} <= {}", a.bp, b.bp, b.bp, end)),
+        (None, Some(end)) => out.push(format!("{} <= {} && {} <= {}", b.bp, a.bp, a.bp, end)),
+        (Some(end_a), Some(end_b)) => {
+            out.push(format!("{} <= {} && {} <= {}", a.bp, end_b, b.bp, end_a))
+        }
+    }
     out
 }
 
@@ -168,14 +228,7 @@ fn race_lemma(p: &Protocol, a: &Site, b: &Site) -> String {
     } else {
         String::new()
     };
-    let msg = format!(
-        "data race: the {} at line {} and the {} at line {} can touch the same cell of `{}` from two threads in the same phase",
-        access(a),
-        a.span.start().line,
-        access(b),
-        b.span.start().line,
-        a.buf
-    );
+    let msg = race_message(a, b);
     format!(
         "pub proof fn race_{}_{}(&self, l: Launch, t1: nat, t2: nat{}) requires {}, ensures false, {{ {} #[verifier::custom_err(\"{}\")] assert(false){}; }}",
         a.id,

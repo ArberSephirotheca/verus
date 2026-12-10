@@ -282,13 +282,20 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
         let at_text = if at_conj.is_empty() { "true".to_string() } else { at_conj.join(" && ") };
         let at_body = em.parse(&at_text);
         let call_vars: String = vars.iter().map(|v| format!(", {}", v)).collect();
-        let mut conj = vec![
-            format!("self.{}(l, tid{})", at, call_vars),
-            "cp == 0".to_string(),
-            format!("bp == {}", em.spec(&s.bp, None)),
-            format!("wp == {}", em.spec(&s.wp, None)),
-            format!("buf == self.{}.id()", s.buf),
-        ];
+        let mut conj = vec![format!("self.{}(l, tid{})", at, call_vars), "cp == 0".to_string()];
+        match &s.until {
+            None => {
+                conj.push(format!("bp == {}", em.spec(&s.bp, None)));
+                conj.push(format!("wp == {}", em.spec(&s.wp, None)));
+            }
+            // a cell of an asynchronous copy: from the block phase of the issue to the block
+            // phase of the wait that ends the copy, in every warp phase
+            Some(until) => {
+                conj.push(format!("{} <= bp", em.spec(&s.bp, None)));
+                conj.push(format!("bp <= {}", em.spec(until, None)));
+            }
+        }
+        conj.push(format!("buf == self.{}.id()", s.buf));
         match &s.index {
             Some(ix) => conj.push(format!("i == {}", em.spec(ix, None))),
             None => conj.push(format!("0 <= i && i < self.{}.len()", s.buf)),
@@ -309,7 +316,12 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
         let line = s.span.start().line;
         let doc = format!(
             " {} of `{}` at line {} of the kernel",
-            if s.mode == Mode::Write { "Store to a cell" } else { "Load from a cell" },
+            match (s.mode, s.until.is_some()) {
+                (Mode::Write, false) => "Store to a cell",
+                (Mode::Read, false) => "Load from a cell",
+                (Mode::Write, true) => "Asynchronous copy, while it is in flight, to a cell",
+                (Mode::Read, true) => "Asynchronous copy, while it is in flight, from a cell",
+            },
             s.buf,
             line
         );
@@ -455,7 +467,17 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                     }
                 }
             });
-            mine_clauses.push(if vars.is_empty() {
+            mine_clauses.push(if proto.sites[s.site].until.is_some() {
+                // an asynchronous copy is the thread's store in the block phase of the wait
+                // that ends it; before, its cell is declared and holds anything
+                format!(
+                    "(self.wr_{k}_at(l, tid) && bp == {bp} && buf == self.{buf}.id() && i == {idx} ==> v == self.val_{k}(l, tid))",
+                    k = s.site,
+                    bp = s.bp,
+                    buf = s.buf,
+                    idx = em.spec(&s.index, None)
+                )
+            } else if vars.is_empty() {
                 format!(
                     "(self.wr_{k}(l, 0, bp, 0, tid, buf, i) ==> v == self.val_{k}(l, tid))",
                     k = s.site
@@ -647,6 +669,23 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             "{{ assert forall|i__: int| #[trigger] dev.mem({b}.id(), i__) == mem0__.mem({b}.id(), i__) by {{ assert forall|b__: nat| b__ < grid_dim implies never_writes(k, #[trigger] block_of(run__@, grid_dim as nat, b__, block_dim as nat), {b}.id(), i__) by {{}} }} }}"
         )));
     }
+    // Asynchronous copies: the kernel says that it issues them, and has a name for what
+    // the body states of a copy in flight.
+    let mut copy_fns = Vec::new();
+    if proto.async_copies {
+        value_impls.push(quote! {
+            /// The kernel issues asynchronous copies.
+            open spec fn async_copies(&self) -> bool {
+                true
+            }
+        });
+        copy_fns.push(quote! {
+            /// A copy in flight, but for the value it carries: the cell it reads and its group.
+            pub open spec fn flight_is__(f: Flight, src: nat, at: int, group: Option<nat>) -> bool {
+                f.src == src && f.at == at && f.group == group
+            }
+        });
+    }
     let launch_doc = format!("{}{}", launch_doc, values_doc);
     let launch_body = quote! {
         let ghost mem0__ = *dev;
@@ -709,6 +748,8 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             #(#sched_fns)*
 
             #(#value_fns)*
+
+            #(#copy_fns)*
 
             #[doc = #launch_doc]
             #[allow(unused_variables)]

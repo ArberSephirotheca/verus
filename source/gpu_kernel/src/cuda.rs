@@ -442,6 +442,14 @@ impl Printer<'_> {
 
 /// The kernel as a CUDA C translation unit.
 pub fn emit(kernel: &Kernel) -> Result<String, Vec<Error>> {
+    if crate::infer::has_copies(&kernel.body) {
+        // the twin is what the reference reads, and the reference has no rule for cp.async
+        return Err(vec![Error::new(
+            kernel.name.span(),
+            "a kernel with asynchronous copies has no CUDA twin: the reference has no rule for cp.async"
+                .to_string(),
+        )]);
+    }
     let mut p = Printer { kernel, errors: Vec::new(), uses_reduce: false };
     let mut params: Vec<String> = Vec::new();
     for param in &kernel.params {
