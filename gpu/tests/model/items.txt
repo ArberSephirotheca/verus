@@ -236,5 +236,9 @@ FT3      verifies typed_cells/ft3_expansion_target_clamp.rs
 FT4      verifies typed_cells/ft4_expansion_target_gated_barrier.rs
 FT5      verifies typed_cells/ft5_expansion_target_float_shuffle.rs
 FN3      rejected typed_cells/fn3_barrier_under_a_loaded_float.rs
+# ---- the tensor-core multiply-accumulate in the kernel syntax (RFC 0012): the target written by hand, what the expansion is to write for a kernel whose lanes load their registers, multiply and store their elements of the result, with a host that learns one element in terms of a row and a column of what it uploaded; an expansion that says two registers the other way round, and a host that claims another row
+TS1      verifies tensor_syntax/ts1_expansion_target_tile.rs
+TSN1     rejected tensor_syntax/tsn1_registers_exchanged.rs
+TSN2     rejected tensor_syntax/tsn2_host_claims_another_row.rs
 # ---- the template for a new kernel written against the model: commented step by step, and checked like every item so that it stays true
 TPL      verifies template/kernel_template.rs
