@@ -152,7 +152,8 @@ addition that a cell of a buffer it stores to which no thread stores to holds wh
 
 The first two stages need nothing from the author. Kinds B and C do. How it is written was
 a choice for the maintainer, who accepted the three points below on 2026-12-05. Points 1
-and 2 (kind B) are in the expansion since 2026-12-09 (see State); point 3 (kind C) is not.
+and 2 (kind B) are in the expansion since 2026-12-09, point 3 (kind C) since 2026-12-10
+(see State).
 On the two examples that the model's suite has by hand (`gpu/tests/model/phase_memory/p2_reduction.rs`, a tree reduction;
 `gpu/tests/model/grid_memory/gp4_rounds_per_block.rs`, a number of rounds loaded from
 memory):
@@ -282,6 +283,43 @@ translation of `at`, `entry` and `old`.
   that is not followed (rejected). Tamper experiment `round-adds-two`: an expansion that
   says, consistently, that a round adds 2 where the kernel adds 1 is rejected by the model.
 
+2026-12-10: kind C is in the expansion.
+
+- A loop invariant `local == e` of a `for v in lo..hi` loop with known bounds, about a
+  local that the loop assigns, is taken as what the local holds at the head of an
+  iteration: `e` becomes a value of the inference (`Sym::Spec`: the author's expression as
+  a template, with the kernel's values in it as arguments), in the walk for values only.
+  After the loop the local holds `e` for the variable's last value. The store of such a
+  local has a value function like any other, and a store after the loop, in the last block
+  phase, gets a postcondition of `launch` as in kind A, also when the number of barriers is
+  not a constant. The invariant in the body is printed from the same template as the value
+  function, so that Verus sees one term; it is checked like any invariant.
+- In `e` and in any other specification of the body, `old(buf)[i]` is a cell of a buffer
+  argument that the kernel never stores to, as it was before the launch, and
+  `entry(buf)[i]` is a cell of a buffer or a shared array when the block entered the block
+  phase the thread is in. In `e`, `thread_idx()` and the other launch queries are `nat`,
+  and a loop variable, a parameter or a local of the kernel has its Rust type.
+- In a loop with such an invariant, or with any invariant that names memory, a load from
+  a buffer the kernel stores to comes with what its cell held one block phase back (the
+  model's `step` for a phase the thread has left, and the store of that phase by the one
+  thread that may have stored to the cell): that is what connects "the cell as this phase
+  found it" to an invariant in terms of the memory before the launch.
+- Not taken, and then an invariant like any other (the local is not known after the loop):
+  an expression that mentions a local the inference does not know, a buffer by itself, a
+  macro, a `match`; a local whose value then decides where or whether an access happens.
+  A local named by `entry(..)` is followed into the stores, but the launch says nothing of
+  it by itself: what a cell holds at the entry of a phase is for an `ensures`.
+- Cases KV21 to KV25: a sum kept in a local across the barriers of a loop over tiles, and
+  a host that learns one column; the same with an invariant that names the wrong column
+  (rejected); a sum over a shared array in a loop without barriers; a local named by
+  `entry(..)` and stored back in every round, with an `ensures` proved by induction;
+  `old(..)` of a shared array (rejected). Tamper experiment `local-holds-other-column`:
+  an expansion that says, consistently, that the local holds another column, with the true
+  invariant in the body, is rejected by the model.
+- A store after a loop with barriers whose value does not depend on what the rounds leave
+  is now derived; where it loads from a buffer of the rounds, the reason printed by
+  `gpu-kernel followed` is `load-origin` (it was `barrier-count`).
+
 Where it differs from the example above, and what is the maintainer's to confirm:
 
 - The stride of the reduction is written `let mut stride: u32 = 4; while stride > 0 { ..;
@@ -290,3 +328,8 @@ Where it differs from the example above, and what is the maintainer's to confirm
 - The name `NAME::block(b)`, by which a host asks the postcondition about one block, is
   the expansion's choice, by analogy with `NAME::BUF_cell(b, t)`.
 - The capability `kernel-postcondition` is gone: `ensures` is accepted.
+- `old(buf)[i]` in the body is refused for a buffer the kernel stores to and for a shared
+  array (the error names `entry(buf)[i]`).
+- `old(..)` and `entry(..)` are accepted in every specification of the body, not only in
+  an invariant `local == e`.
+- Cells of type `f32` and of the 16-bit types did not come with kind C (Order, item 4).

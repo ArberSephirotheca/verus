@@ -214,10 +214,15 @@ impl VisitMut for Terms<'_> {
 /// A value of the kernel inside the lemma: the launch is `l__`, the phase `p__`, the cell
 /// `i__`, a parameter a field.
 fn text(proto: &Protocol, s: &Sym) -> String {
+    text_with(&|v| proto.binders[v].name.clone(), s)
+}
+
+/// The same, with the names of the loop variables given.
+fn text_with(names: &dyn Fn(usize) -> String, s: &Sym) -> String {
     let var = |v: usize| match v {
         values::PHASE => "p__".to_string(),
         values::CELL => "i__".to_string(),
-        _ => proto.binders[v].name.clone(),
+        _ => names(v),
     };
     sym::verus(
         s,
@@ -225,29 +230,59 @@ fn text(proto: &Protocol, s: &Sym) -> String {
     )
 }
 
+/// One store to a buffer, for cell `i__` and block phase `p__` of block `l__`: the
+/// condition under which it is the store of phase `p__ - 1` to the cell, its thread, and
+/// the arguments of its value function after the launch.
+fn arm(c: &values::Case, plan: &Plan, names: &dyn Fn(usize) -> String) -> (String, String, String) {
+    let s = &plan.stores[c.store];
+    let th = text_with(names, &c.thread);
+    let round: String = c.round.iter().map(|r| format!(", {}", text_with(names, r))).collect();
+    let (bp, index) =
+        (text_with(names, &c.of(&s.bp, s.round)), text_with(names, &c.of(&s.index, s.round)));
+    let when = format!(
+        "{bp} == p__ - 1 && 0 <= {th} && {th} < l__.bdim && self.wr_{k}_at(l__, ({th}) as nat{round}) && {index} == i__",
+        k = s.site
+    );
+    (when, th, round)
+}
+
+/// For cell `i__` of the buffer and a block phase `p__` that is not the first, of block
+/// `l__` (three names of the place where the text is put), given `step` of the model for
+/// phase `p__ - 1` and the cell: the proof of what the cell holds when the block enters
+/// phase `p__`. By cases over the stores to the buffer: the thread of the store of phase
+/// `p__ - 1` to the cell is the only one that may have stored to it, or no thread may
+/// have. `None`: a store to the buffer for which thread and iteration are not found.
+pub fn step_cases(t: &Transition, plan: &Plan, names: &dyn Fn(usize) -> String) -> Option<String> {
+    let Ok(cases) = &t.cases else { return None };
+    let buf = &t.buf;
+    let mut proof = String::new();
+    for c in cases {
+        let k = plan.stores[c.store].site;
+        let (when, th, _) = arm(c, plan, names);
+        proof.push_str(&format!(
+            "if {when} {{ assert(self.wr_{k}(l__, 0, (p__ - 1) as nat, 0, ({th}) as nat, self.{buf}.id(), i__)); self.alone_{k}(l__, ({th}) as nat, (p__ - 1) as nat, i__); }} else "
+        ));
+    }
+    proof.push_str(&format!(
+        "{{ assert(no_writer(*self, l__, 0, (p__ - 1) as nat, self.{buf}.id(), i__)); }}"
+    ));
+    Some(proof)
+}
+
 /// The facts of the stores to one buffer, as statements of the lemma.
 fn facts(t: &Transition, plan: &Plan, proto: &Protocol, out: &mut String) {
     let Ok(cases) = &t.cases else { return };
     let buf = &t.buf;
     let last = text(proto, &plan.last);
-    // per store: (when it is the store to cell `i__` in phase `p__ - 1`, its value, the
-    // thread, the proof that the thread may store there)
-    let mut arms: Vec<(String, String, String)> = Vec::new();
+    let names = |v: usize| proto.binders[v].name.clone();
+    // the value of the cell when the block enters phase `p__`, by cases over the stores
+    let mut value = String::new();
     for c in cases {
         let s = &plan.stores[c.store];
         let k = s.site;
-        let th = text(proto, &c.thread);
-        let round: String = c.round.iter().map(|r| format!(", {}", text(proto, r))).collect();
-        let (bp, index) =
-            (text(proto, &c.of(&s.bp, s.round)), text(proto, &c.of(&s.index, s.round)));
-        let when = format!(
-            "{bp} == p__ - 1 && 0 <= {th} && {th} < l__.bdim && self.wr_{k}_at(l__, ({th}) as nat{round}) && {index} == i__"
-        );
-        arms.push((
-            when.clone(),
-            format!("self.val_{k}(l__, ({th}) as nat{round})"),
-            format!("({th}) as nat"),
-        ));
+        let (when, th, round) = arm(c, plan, &names);
+        let index = text(proto, &c.of(&s.index, s.round));
+        value.push_str(&format!("if {when} {{ self.val_{k}(l__, ({th}) as nat{round}) }} else "));
         // A cell of a buffer argument that the block stores to: no other block stores to
         // it (Condition 1), so the device ends with what the block left there.
         if t.param {
@@ -273,16 +308,9 @@ fn facts(t: &Transition, plan: &Plan, proto: &Protocol, out: &mut String) {
         }
     }
     let kept = format!("l__.run.at(self.{buf}.id(), i__, 0, (p__ - 1) as nat)");
-    let mut value = String::new();
-    let mut proof = String::new();
-    for (k, (when, val, th)) in cases.iter().map(|c| plan.stores[c.store].site).zip(&arms) {
-        value.push_str(&format!("if {when} {{ {val} }} else "));
-        proof.push_str(&format!(
-            "if {when} {{ assert(self.wr_{k}(l__, 0, (p__ - 1) as nat, 0, {th}, self.{buf}.id(), i__)); self.alone_{k}(l__, {th}, (p__ - 1) as nat, i__); }} else "
-        ));
-    }
+    let proof = step_cases(t, plan, &names).unwrap_or_default();
     out.push_str(&format!(
-        "assert forall|p__: int, i__: int| 1 <= p__ && p__ <= {last} + 1 implies #[trigger] self.{buf}_at(l__, p__, i__) == ({value}{{ {kept} }}) by {{ assert(step(*self, l__, 0, (p__ - 1) as nat, self.{buf}.id(), i__)); {proof}{{ assert(no_writer(*self, l__, 0, (p__ - 1) as nat, self.{buf}.id(), i__)); }} }}\n"
+        "assert forall|p__: int, i__: int| 1 <= p__ && p__ <= {last} + 1 implies #[trigger] self.{buf}_at(l__, p__, i__) == ({value}{{ {kept} }}) by {{ assert(step(*self, l__, 0, (p__ - 1) as nat, self.{buf}.id(), i__)); {proof} }}\n"
     ));
 }
 

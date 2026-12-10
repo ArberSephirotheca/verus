@@ -10,8 +10,36 @@ use crate::sym::{self, Names, Sym, add, int};
 use crate::values::Step;
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
-use verus_syn::Expr;
+use verus_syn::visit::{self, Visit};
 use verus_syn::visit_mut::VisitMut;
+use verus_syn::{Expr, UnOp};
+
+/// The closures in the template of a `Sym::Spec` that are values (the outermost ones; what a
+/// quantifier binds is not one), as text.
+fn closures(template: &str) -> Vec<String> {
+    struct Found(Vec<String>);
+    impl<'ast> Visit<'ast> for Found {
+        fn visit_expr(&mut self, e: &'ast Expr) {
+            match e {
+                Expr::Closure(c) => self.0.push(quote::ToTokens::to_token_stream(c).to_string()),
+                Expr::Unary(u)
+                    if matches!(u.op, UnOp::Forall(_) | UnOp::Exists(_) | UnOp::Choose(_)) =>
+                {
+                    match &*u.expr {
+                        Expr::Closure(c) => self.visit_expr(&c.body),
+                        other => self.visit_expr(other),
+                    }
+                }
+                _ => visit::visit_expr(self, e),
+            }
+        }
+    }
+    let mut found = Found(Vec::new());
+    if let Ok(e) = verus_syn::parse_str::<Expr>(template) {
+        found.visit_expr(&e);
+    }
+    found.0
+}
 
 struct Emit<'a> {
     kernel: &'a Kernel,
@@ -558,11 +586,17 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             let stored_in = em.parse(&conj(&inside));
             let index_in = em.parse(&inside(&s.index));
             let value_in = em.parse(&format!("({}) as u32", inside(&o.value)));
+            // a block phase as an argument of the model's functions
+            let phase = |bp: &Sym| match bp.as_int() {
+                Some(k) => k.to_string(),
+                None => format!("(({}) as nat)", inside(bp)),
+            };
             let mut steps = String::from("{ ");
             for st in &o.steps {
                 match st {
                     Step::Stored { site, buf, bp, thread, index, vars } => {
                         let (t, i) = (inside(thread), inside(index));
+                        let bp = phase(bp);
                         if !vars.is_empty() {
                             let vs: String =
                                 vars.iter().map(|v| format!(", {}", inside(v))).collect();
@@ -582,13 +616,35 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                     }
                 }
             }
-            // (a store whose cell after the launch is derived is in a constant block phase)
             steps.push_str(&format!(
-                "lemma_owner_alone(*self, l__, 0, {}, 0, t__, self.{}.id(), {}); }}",
-                s.bp.as_int().unwrap_or(0),
+                "lemma_owner_alone(*self, l__, 0, {}, 0, t__, self.{}.id(), {}); ",
+                phase(&s.bp),
                 s.buf,
                 inside(&s.index)
             ));
+            // What a loop invariant says of a local, with a cell before the launch inside a
+            // closure: the closure over the launch's memory and the one over the device are
+            // the same function.
+            for (in_kernel, on_host) in &o.same {
+                let (Sym::Spec(tk, ak), Sym::Spec(th, ah)) = (in_kernel, on_host) else { continue };
+                let names = Names {
+                    launch: "l__",
+                    tid: "t__",
+                    warp: None,
+                    var: &var_name,
+                    param_prefix: "self.",
+                };
+                for (ck, ch) in closures(tk).iter().zip(closures(th).iter()) {
+                    if sym::template_has(ck, sym::STABLE) {
+                        steps.push_str(&format!(
+                            "assert(({}) =~= ({})); ",
+                            sym::expand(ck, ak, &names),
+                            sym::expand(ch, ah, &names)
+                        ));
+                    }
+                }
+            }
+            steps.push('}');
             let steps = em.parse(&steps);
             let line = proto.sites[s.site].span.start().line;
             let cell_doc = format!(
@@ -632,8 +688,21 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                 "forall|b__: nat, t__: nat{decl_vars}| #![trigger Self::{cell}(b__, t__{call_vars})] Self::{cell}(b__, t__{call_vars}) && b__ < grid_dim && t__ < block_dim && ({st}) ==> final(dev).mem({p}.id(), {ix}) == {va}"
             )));
             let (st, ix, va) = clause("mem0__");
+            // The lemma is asked about the device as it was when the launch began. With an
+            // invariant's expression in the value it is asked about the device before the
+            // shared arrays were allocated (the same for the block: no buffer argument
+            // changed), so that a closure over that device is the term of the postcondition.
+            let call = if o.same.is_empty() {
+                format!(
+                    "k.{holds}(block_of(run__@, grid_dim as nat, b__, block_dim as nat), before__, *dev, t__{call_vars});"
+                )
+            } else {
+                format!(
+                    "let l__ = block_of(run__@, grid_dim as nat, b__, block_dim as nat); assert(block_ran(k, l__, mem0__, *dev)); k.{holds}(l__, mem0__, *dev, t__{call_vars});"
+                )
+            };
             post_proofs.push(em.parse(&format!(
-                "{{ assert forall|b__: nat, t__: nat{decl_vars}| #[trigger] Self::{cell}(b__, t__{call_vars}) && b__ < grid_dim && t__ < block_dim && ({st}) implies dev.mem({p}.id(), {ix}) == {va} by {{ k.{holds}(block_of(run__@, grid_dim as nat, b__, block_dim as nat), before__, *dev, t__{call_vars}); }} }}"
+                "{{ assert forall|b__: nat, t__: nat{decl_vars}| #[trigger] Self::{cell}(b__, t__{call_vars}) && b__ < grid_dim && t__ < block_dim && ({st}) implies dev.mem({p}.id(), {ix}) == {va} by {{ {call} }} }}"
             )));
             // A cell of the buffer that no thread stores to holds what it held. (For a store
             // in a loop this is not said yet.)

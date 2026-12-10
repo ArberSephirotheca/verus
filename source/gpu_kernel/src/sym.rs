@@ -175,6 +175,15 @@ pub enum Sym {
     /// VALUES ONLY, on the host's side. The value of cell `index` of the global buffer
     /// `name` on the device before the launch (printed as `MEM0.mem(..)`).
     Mem(String, Box<Sym>),
+    /// VALUES ONLY. What a loop invariant `local == e` says the local holds (gpu/rfcs/0007,
+    /// a value kept in a local): the author's expression `e` as a template, with the values
+    /// of the kernel that it mentions as arguments. In the template the word `hole__K`
+    /// stands for argument `K`; `stable__BUF(i)` for cell `i` of the buffer argument `BUF`,
+    /// which the kernel never stores to, as every thread of the launch loads it;
+    /// `mem__BUF(i)` for the same cell on the device before the launch (the host's side);
+    /// `at__BUF(i, cp, bp)` for a cell in the block's view of memory at the entry of a
+    /// phase. The value is the template's, as an integer.
+    Spec(String, Vec<Sym>),
     Add(Box<Sym>, Box<Sym>),
     Sub(Box<Sym>, Box<Sym>),
     Mul(Box<Sym>, Box<Sym>),
@@ -272,6 +281,11 @@ impl Sym {
                 bp.walk(f);
                 wp.walk(f);
             }
+            Sym::Spec(_, args) => {
+                for a in args {
+                    a.walk(f);
+                }
+            }
             _ => {}
         }
     }
@@ -324,6 +338,9 @@ impl Sym {
             Sym::WarpLoad(buf, a, bp, wp) => Sym::WarpLoad(buf.clone(), r(a), r(bp), r(wp)),
             Sym::At(buf, a, bp) => Sym::At(buf.clone(), r(a), r(bp)),
             Sym::Mem(buf, a) => Sym::Mem(buf.clone(), r(a)),
+            Sym::Spec(t, args) => {
+                Sym::Spec(t.clone(), args.iter().map(|a| a.subst(v, by)).collect())
+            }
             Sym::Ite(c, a, b) => Sym::Ite(r(c), r(a), r(b)),
             other => other.clone(),
         };
@@ -353,6 +370,7 @@ impl Sym {
             Sym::WarpLoad(buf, a, bp, wp) => Sym::WarpLoad(buf.clone(), r(a), r(bp), r(wp)),
             Sym::At(buf, a, bp) => Sym::At(buf.clone(), r(a), r(bp)),
             Sym::Mem(buf, a) => Sym::Mem(buf.clone(), r(a)),
+            Sym::Spec(t, args) => Sym::Spec(t.clone(), args.iter().map(|a| a.replace(f)).collect()),
             Sym::Ite(c, a, b) => Sym::Ite(r(c), r(a), r(b)),
             other => other.clone(),
         };
@@ -524,6 +542,7 @@ pub fn simp(s: Sym) -> Sym {
         }
         Sym::Load(buf, a) => Sym::Load(buf, Box::new(simp(*a))),
         Sym::Mem(buf, a) => Sym::Mem(buf, Box::new(simp(*a))),
+        Sym::Spec(t, args) => Sym::Spec(t, args.into_iter().map(simp).collect()),
         Sym::At(buf, a, bp) => Sym::At(buf, Box::new(simp(*a)), Box::new(simp(*bp))),
         Sym::BlockLoad(buf, a, bp) => Sym::BlockLoad(buf, Box::new(simp(*a)), Box::new(simp(*bp))),
         Sym::WarpLoad(buf, a, bp, wp) => {
@@ -659,6 +678,128 @@ pub fn var_coeff(index: &Sym, v: usize) -> Option<i128> {
 pub const MEM0: &str = "mem0__";
 
 // ---------------------------------------------------------------------------------------
+// Templates (`Sym::Spec`)
+// ---------------------------------------------------------------------------------------
+
+/// The words of a template that are not the author's.
+pub const HOLE: &str = "hole__";
+pub const STABLE: &str = "stable__";
+pub const BEFORE: &str = "mem__";
+pub const AT: &str = "at__";
+
+/// A template cut into words (names, keywords) and what is between them. A string literal
+/// is not looked into.
+fn pieces(template: &str) -> Vec<(bool, &str)> {
+    let b = template.as_bytes();
+    let word = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    let mut out = Vec::new();
+    let (mut i, mut from) = (0, 0);
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' {
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                if b[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i = (i + 1).min(b.len());
+        } else if (c == b'_' || c.is_ascii_alphabetic()) && (i == 0 || !word(b[i - 1])) {
+            if from < i {
+                out.push((false, &template[from..i]));
+            }
+            let start = i;
+            while i < b.len() && word(b[i]) {
+                i += 1;
+            }
+            out.push((true, &template[start..i]));
+            from = i;
+        } else {
+            i += 1;
+        }
+    }
+    if from < b.len() {
+        out.push((false, &template[from..]));
+    }
+    out
+}
+
+/// Is the word one of a template's own (so that an expression of the author with such a
+/// name is not made a template)?
+pub fn template_word(w: &str) -> bool {
+    [HOLE, STABLE, BEFORE, AT].iter().any(|p| w.starts_with(p))
+}
+
+/// Does the template name a cell by the marker `prefix`?
+pub fn template_has(template: &str, prefix: &str) -> bool {
+    pieces(template).iter().any(|(word, w)| *word && w.starts_with(prefix))
+}
+
+/// The template with every marker `from` turned into the marker `to`.
+pub fn template_rename(template: &str, from: &str, to: &str) -> String {
+    let mut out = String::new();
+    for (word, w) in pieces(template) {
+        match w.strip_prefix(from) {
+            Some(rest) if word => {
+                out.push_str(to);
+                out.push_str(rest);
+            }
+            _ => out.push_str(w),
+        }
+    }
+    out
+}
+
+/// A template as a Verus specification expression: its arguments printed in place of the
+/// holes, its cells as terms of the model.
+pub fn expand(template: &str, args: &[Sym], n: &Names) -> String {
+    let ps = pieces(template);
+    let mut out = String::new();
+    let mut k = 0;
+    while k < ps.len() {
+        let (word, w) = ps[k];
+        k += 1;
+        if !word {
+            out.push_str(w);
+            continue;
+        }
+        if let Some(a) = w.strip_prefix(HOLE).and_then(|x| x.parse::<usize>().ok()) {
+            match args.get(a) {
+                Some(arg) => put(arg, n, &mut out),
+                None => out.push_str(w),
+            }
+            continue;
+        }
+        let cell = [(STABLE, 0), (BEFORE, 1), (AT, 2)]
+            .iter()
+            .find_map(|(p, which)| w.strip_prefix(p).map(|buf| (*which, buf)));
+        // the marker is followed by its arguments in parentheses
+        let open = ps.get(k).and_then(|(_, next)| next.trim_start().strip_prefix('('));
+        match (cell, open) {
+            (Some((which, buf)), Some(rest)) => {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                let _ = match which {
+                    0 => write!(
+                        out,
+                        "{}.run.grid().stable({}{}.id(), ",
+                        n.launch, n.param_prefix, buf
+                    ),
+                    1 => write!(out, "{}.mem({}{}.id(), ", MEM0, n.param_prefix, buf),
+                    _ => write!(out, "{}.run.at({}{}.id(), ", n.launch, n.param_prefix, buf),
+                };
+                out.push_str(rest);
+                k += 1;
+            }
+            _ => out.push_str(w),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------
 // Printing
 // ---------------------------------------------------------------------------------------
 
@@ -767,6 +908,11 @@ fn put(s: &Sym, n: &Names, out: &mut String) {
             put(a, n, out);
             out.push_str(") as int)");
         }
+        Sym::Spec(template, args) => {
+            out.push_str("((");
+            out.push_str(&expand(template, args, n));
+            out.push_str(") as int)");
+        }
         Sym::Add(a, b) => bin("+", a, b, out),
         Sym::Sub(a, b) => bin("-", a, b, out),
         Sym::Mul(a, b) => bin("*", a, b, out),
@@ -873,7 +1019,7 @@ fn put_json(s: &Sym, vn: &dyn Fn(usize) -> String, out: &mut String) {
             out.push('}');
         }
         // (a value of `crate::values`; no protocol contains one)
-        Sym::At(..) | Sym::Mem(..) => out.push_str("{\"kind\": \"values-only\"}"),
+        Sym::At(..) | Sym::Mem(..) | Sym::Spec(..) => out.push_str("{\"kind\": \"values-only\"}"),
         Sym::Add(a, b) => bin("binary", Some("add"), a, b, out),
         Sym::Sub(a, b) => bin("binary", Some("sub"), a, b, out),
         Sym::Mul(a, b) => bin("binary", Some("mul"), a, b, out),
@@ -973,6 +1119,44 @@ mod tests {
         assert!(e.mentions(&|x| matches!(x, Sym::Warp)));
         assert_eq!(load(Sym::Var(1)).subst(1, &int(7)), load(int(7)));
         assert!(nonneg(&load(Sym::Tid), &|_| None));
+        // a template: holes, cells, and what is the author's
+        let spec = |t: &str| {
+            Sym::Spec(
+                t.to_string(),
+                vec![Sym::Tid, add(Sym::Var(0), int(1)), Sym::Param("n".into())],
+            )
+        };
+        let names = Names {
+            launch: "l",
+            tid: "tid",
+            warp: None,
+            var: &|_| "v".into(),
+            param_prefix: "self.",
+        };
+        assert_eq!(
+            verus(
+                &spec("f (| i : int | (stable__x ((i) as int)), (hole__0 as nat), hole__1)"),
+                &names
+            ),
+            "((f (| i : int | (l.run.grid().stable(self.x.id(), (i) as int)), ((tid as int) as nat), ((v as int) + 1int))) as int)"
+        );
+        assert_eq!(
+            expand(
+                "(mem__x((i) as int)) + (at__s (0, 0nat, (hole__2) as nat)) + \"hole__0\" + hole__9 + my_hole__0",
+                &[int(4), int(5), int(6)],
+                &names
+            ),
+            "(mem0__.mem(self.x.id(), (i) as int)) + (l.run.at(self.s.id(), 0, 0nat, (6int) as nat)) + \"hole__0\" + hole__9 + my_hole__0"
+        );
+        assert_eq!(
+            template_rename("(stable__x(i)) unstable__x", STABLE, BEFORE),
+            "(mem__x(i)) unstable__x"
+        );
+        assert!(template_has("(at__s(i))", AT) && !template_has("(flat__s(i))", AT));
+        assert_eq!(
+            spec("hole__1").subst(0, &int(7)),
+            Sym::Spec("hole__1".into(), vec![Sym::Tid, int(8), Sym::Param("n".into())])
+        );
         assert_eq!(
             json(&load(int(3)), &|_| String::new()),
             "{\"kind\": \"load\", \"array\": \"a\", \"index\": {\"kind\": \"num\", \"value\": 3}}"
