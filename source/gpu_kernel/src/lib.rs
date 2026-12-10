@@ -15,6 +15,7 @@ pub mod export;
 pub mod fmt;
 pub mod infer;
 pub mod kernel;
+pub mod mma;
 pub mod sym;
 pub mod values;
 
@@ -1921,5 +1922,248 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
 }
 ";
         assert_eq!(twin, expected);
+    }
+
+    // ---- the tensor cores (gpu/rfcs/0012) -----------------------------------------------------
+
+    /// A kernel whose body loads the registers of one tile and then is `rest`.
+    fn tile(params: &str, rest: &str) -> String {
+        format!(
+            "kernel fn tile(q: &Buf, kt: &Buf, c: &Buf<f32>, s: &Buf<f32>{}) {{
+                let g = thread_idx() / 4;
+                let t = thread_idx() % 4;
+                let a = [q[g * 8 + t], q[(g + 8) * 8 + t], q[g * 8 + t + 4], q[(g + 8) * 8 + t + 4]];
+                let b = [kt[g * 8 + t], kt[g * 8 + t + 4]];
+                let acc = [c[g * 8 + 2 * t], c[g * 8 + 2 * t + 1], c[(g + 8) * 8 + 2 * t], c[(g + 8) * 8 + 2 * t + 1]];
+                {}
+            }}",
+            params, rest
+        )
+    }
+
+    fn squeezed(text: &str) -> String {
+        text.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    #[test]
+    fn a_multiply_accumulate_is_an_event_of_the_warp_and_says_what_every_lane_supplies() {
+        let src = tile(
+            "",
+            "let d = mma_bf16(acc, a, b); s[g * 8 + 2 * t] = d[0]; s[g * 8 + 2 * t + 1] = d[1];",
+        );
+        let a = analysed(&src);
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        assert_eq!(plan.mmas.len(), 1);
+        let words = plan.mmas[0].words.as_ref().expect("what the lanes supply is stated");
+        assert_eq!(words.len(), 10, "four registers of A, two of B, four of C");
+        // a word is what a lane loaded, at an index of the lane: a register of A, and an
+        // element of C as its bits
+        assert_eq!(
+            text(&a, &words[1]),
+            "(l.run.grid().stable(q.id(), (((8int * ((tid as int) / 4int)) + ((tid as int) % 4int)) + 64int)) as int)"
+        );
+        assert_eq!(
+            text(&a, &words[6]),
+            "(l.run.grid().stable(c.id(), ((8int * ((tid as int) / 4int)) + (2int * ((tid as int) % 4int)))) as int)"
+        );
+        // what the thread stores is its element of the result, by the kernel's function of
+        // the instruction, applied to the memory of the launch
+        assert_eq!(
+            text(&a, &plan.stores[1].value),
+            "(f32_to_bits((Self::mma_0_d(|i__: int| (l.run.grid().stable(q.id(), i__)), |i__: int| (l.run.grid().stable(kt.id(), i__)), |i__: int| (l.run.grid().stable(c.id(), i__)), (((tid as int)) as nat) / 32, mma_row((((tid as int)) as nat) % 32, 1), mma_col((((tid as int)) as nat) % 32, 1)))) as int)"
+        );
+
+        let (text, errors) = expansion(&src);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text = squeezed(&text);
+        for part in [
+            // the schedule of the warp has the instruction
+            "WarpEv::Mma",
+            // the functions of the instruction, the lemma that the launch gives them, and the
+            // condition of the model on every lane's words
+            "specfnmma_0_word(q:spec_fn(int)->u32,kt:spec_fn(int)->u32,c:spec_fn(int)->u32,tid__:nat,slot__:nat)->u32",
+            "specfnmma_0_d(",
+            "specfnmma_0_a(",
+            "specfnmma_0_b(",
+            "specfnmma_0_c(",
+            "prooffnmma_0_kept(&self,l:Launch,warp:nat,r:int,j:int)",
+            "specfnmma_inv(&self,l:Launch,warp:nat,pos:nat,lane:nat,slot:nat,v:u32)->bool",
+            "(pos==0==>v==Self::mma_0_word(",
+            // the body: the registers, the instruction of the model, the lemma for the four
+            // elements of the lane
+            "=th__.mma_bf16(mma_c__",
+            "self.mma_0_kept(mma_l__",
+            // two stores of a thread to `s`: one name for the host, a lemma each
+            "specfns_cell(",
+            "prooffns_holds_",
+        ] {
+            assert!(text.contains(part), "{} is not in {}", part, text);
+        }
+        assert_eq!(text.matches("specfns_cell(").count(), 1);
+        assert_eq!(text.matches("prooffns_holds_").count(), 2);
+    }
+
+    #[test]
+    fn when_a_multiply_accumulate_says_what_every_lane_supplies() {
+        let stated = |params: &str, rest: &str| {
+            let a = analysed(&tile(params, rest));
+            let plan = a.inferred.values.as_ref().ok()?;
+            Some(plan.mmas.iter().map(|m| m.words.is_some()).collect::<Vec<_>>())
+        };
+        let store = "s[g * 8 + 2 * t] = d[0];";
+        // loads from buffers that no thread stores to, parameters, literals, operations
+        assert_eq!(
+            stated("", &format!("let d = mma_bf16(acc, a, b); {}", store)),
+            Some(vec![true])
+        );
+        assert_eq!(
+            stated(
+                ", n: u32, x: f32",
+                &format!(
+                    "let mut z = [0.0; 4]; z[0] = acc[1] * 2.0; z[3] = x; let mut b2 = b; b2[1] = n.wrapping_add(1);
+                     let d = mma_bf16(z, a, b2); {}",
+                    store
+                )
+            ),
+            Some(vec![true])
+        );
+        // under a condition that every thread takes alike
+        assert_eq!(
+            stated(", on: bool", &format!("if on {{ let d = mma_bf16(acc, a, b); {} }}", store)),
+            Some(vec![true])
+        );
+        // the result of one that says it, as the C of the next
+        assert_eq!(
+            stated(
+                "",
+                &format!("let d1 = mma_bf16(acc, a, b); let d = mma_bf16(d1, a, b); {}", store)
+            ),
+            Some(vec![true, true])
+        );
+        // and a float computed from one
+        assert_eq!(
+            stated(
+                "",
+                &format!(
+                    "let d1 = mma_bf16(acc, a, b);
+                     let z = [d1[0] * 2.0, d1[1], d1[2].max(d1[3]), d1[3]];
+                     let d = mma_bf16(z, a, b); {}",
+                    store
+                )
+            ),
+            Some(vec![true, true])
+        );
+        // not in a loop: the store of its result is then a store of a value that is not known
+        let a = analysed(&tile(
+            "",
+            &format!("let mut d = acc; for i in 0..4 {{ d = mma_bf16(d, a, b); }} {}", store),
+        ));
+        assert_eq!(a.inferred.values.as_ref().err().map(|w| w.code()), Some("store-value"));
+        // not a word loaded from the buffer that the kernel stores to: a lane cannot say
+        // what another lane loaded
+        let a = analysed(&tile(
+            "",
+            &format!(
+                "let z = [s[thread_idx()], acc[1], acc[2], acc[3]]; let d = mma_bf16(z, a, b); {}",
+                "s[thread_idx()] = d[0];"
+            ),
+        ));
+        assert_eq!(a.inferred.values.as_ref().err().map(|w| w.code()), Some("store-value"));
+        // not a word by an operation that the inference does not follow
+        let a = analysed(&tile(
+            ", n: u32",
+            &format!("let b2 = [b[0], n ^ 1]; let d = mma_bf16(acc, a, b2); {}", store),
+        ));
+        assert_eq!(a.inferred.values.as_ref().err().map(|w| w.code()), Some("store-value"));
+        // not a register that is not followed (an element assigned at an index that is not a
+        // literal)
+        let a = analysed(&tile(
+            "",
+            &format!("let mut z = acc; z[t as usize] = 1.0; let d = mma_bf16(z, a, b); {}", store),
+        ));
+        assert_eq!(a.inferred.values.as_ref().err().map(|w| w.code()), Some("store-value"));
+        // either way the instruction is in the schedule of the warp, and the body calls the
+        // model's
+        let (text, errors) = expansion(&tile(
+            "",
+            &format!("let mut d = acc; for i in 0..4 {{ d = mma_bf16(d, a, b); }} {}", store),
+        ));
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text = squeezed(&text);
+        assert!(text.contains("WarpEv::Mma"), "{}", text);
+        assert!(text.contains("d=th__.mma_bf16(d,a,b);"), "{}", text);
+        assert!(!text.contains("mma_0_word"), "{}", text);
+    }
+
+    #[test]
+    fn a_multiply_accumulate_needs_every_lane_of_the_warp() {
+        // as a shuffle: not under a condition that the lanes of a warp may take differently
+        let r = rejection(&tile(
+            "",
+            "if thread_idx() < 16 { let d = mma_bf16(acc, a, b); s[thread_idx()] = d[0]; }",
+        ));
+        assert!(r.contains("every thread of the warp must take it the same way"), "{}", r);
+        let r = rejection(&tile(
+            "",
+            "if q[thread_idx()] == 0 { let d = mma_bf16(acc, a, b); s[thread_idx()] = d[0]; }",
+        ));
+        assert!(r.contains("every thread of the warp must take it the same way"), "{}", r);
+    }
+
+    #[test]
+    fn a_register_is_followed_element_by_element() {
+        // an element is a value like a local: here the index of a store
+        let index = |body: &str| {
+            let a = analysed(&format!("kernel fn k(n: u32, y: &Buf) {{ {} }}", body));
+            let p = &a.inferred.protocol;
+            assert_eq!(p.sites.len(), 1);
+            text(&a, p.sites[0].index.as_ref().expect("the index is known"))
+        };
+        assert_eq!(index("let r = [n, thread_idx()]; y[r[1]] = 1;"), "(tid as int)");
+        assert_eq!(
+            index("let mut r = [0; 2]; r[1] = thread_idx(); y[r[1] + r[0]] = 1;"),
+            "(tid as int)"
+        );
+        assert_eq!(
+            index("let mut r = [n; 2]; let q = r; r = [1, 2]; y[q[0] + r[1] + thread_idx()] = 1;"),
+            "(((n as int) + (tid as int)) + 2int)"
+        );
+        // assigned in one branch: the value of the other branch elsewhere
+        assert_eq!(
+            index("let mut r = [0, 0]; if n == 0 { r[0] = 8; } y[r[0] + thread_idx()] = 1;"),
+            "((tid as int) + (if ((n as int) == 0int) { 8int } else { 0int }))"
+        );
+
+        // `[e; N]` is written out (the model allows a kernel the device's operations only),
+        // and a compound assignment to an element of floats is the model's operation
+        let (text, errors) = expansion(
+            "kernel fn k(x: f32, y: &Buf<f32>) {
+                let mut r = [x; 3];
+                r[2] += 1.0;
+                y[thread_idx()] = r[2];
+            }",
+        );
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text = squeezed(&text);
+        assert!(text.contains("letmutr=({letrep__0=x;[rep__0,rep__0,rep__0]});"), "{}", text);
+        assert!(text.contains("r[2]=f_add(r[2],1.0);"), "{}", text);
+        assert_eq!(
+            stored(
+                "kernel fn k(x: f32, y: &Buf<f32>) { let mut r = [x; 3]; r[2] += 1.0; y[thread_idx()] = r[2]; }"
+            ),
+            "(f32_to_bits(fadd(x, 1.0f32)) as int)"
+        );
+    }
+
+    #[test]
+    fn a_kernel_with_a_multiply_accumulate_has_no_twin() {
+        let tokens = preprocess(
+            tile("", "let d = mma_bf16(acc, a, b); s[thread_idx()] = d[0];").parse().unwrap(),
+        );
+        let items = verus_syn::parse2::<Items>(tokens).unwrap().0;
+        let k = parse_items(&items).remove(0).ok().unwrap();
+        let why: Vec<String> =
+            cuda::emit(&k).err().expect("no twin").into_iter().map(|e| e.msg).collect();
+        assert!(why.len() == 1 && why[0].contains("has no CUDA twin"), "{:?}", why);
     }
 }

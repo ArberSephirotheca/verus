@@ -24,6 +24,7 @@
 
 use crate::infer::{Ev, Maybe, Mode, Protocol, Sched};
 use crate::kernel::{Kernel, ParamKind};
+use crate::mma::Mma;
 use crate::sym::{self, CmpOp, F, Sym, Ty, cmp, int, simp};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -131,6 +132,9 @@ pub struct Plan {
     pub underived: Vec<(usize, NotFollowed)>,
     /// For the proof of an `ensures`: one per buffer the kernel stores to.
     pub transitions: Vec<Transition>,
+    /// The multiply-accumulates of the tensor cores (gpu/rfcs/0012), with what the kernel
+    /// says every lane supplies to each (`Mma::words`), from the walk for values.
+    pub mmas: Vec<Mma>,
 }
 
 /// The kinds of reason why the values of a kernel are not followed. The code of a kind is
@@ -158,7 +162,9 @@ pub enum Kind {
     StoreInLoop,
     /// The value of a store is not known, or mentions something that is not followed.
     StoreValue,
-    /// Two stores to one buffer argument, or to one shared array in one block phase.
+    /// Two stores to one buffer argument, or to one shared array in one block phase. (Not
+    /// the stores of a thread in one block phase, outside every loop, at indices that differ
+    /// by a constant: those are stores to different cells, each with its own promise.)
     SeveralStores,
     /// A stored value mentions a load, and the one store of an earlier block phase that
     /// the cell has its value from is not found.
@@ -332,6 +338,15 @@ impl Resolver<'_> {
                         Sym::Mem(buf.clone(), Box::new(i))
                     }
                     Some((s, at)) => {
+                        if to_buf.iter().filter(|(_, _, a)| *a == at).count() > 1 {
+                            return Err(NotFollowed::new(
+                                Kind::LoadOrigin,
+                                format!(
+                                    "a load from `{}` after several stores of a thread to it in one block phase (which of them stored to the cell is not worked out yet)",
+                                    buf
+                                ),
+                            ));
+                        }
                         if !s.binders.is_empty() {
                             return Err(NotFollowed::new(
                                 Kind::LoadOrigin,
@@ -508,6 +523,22 @@ pub fn plan(
                     "an access to `{}` whose place or condition depends on a value loaded from a buffer the kernel stores to",
                     a.buf
                 ),
+            ));
+        }
+    }
+    // A multiply-accumulate is where the protocol has it in the schedule of its warp, or
+    // what the kernel says of its words would be about another place.
+    if shadow.mmas.len() != proto.mmas.len() {
+        return Err(NotFollowed::new(
+            Kind::Internal,
+            "internal: the walk for values saw other accesses",
+        ));
+    }
+    for (a, b) in proto.mmas.iter().zip(&shadow.mmas) {
+        if a.pos != b.pos || a.guards != b.guards {
+            return Err(NotFollowed::new(
+                Kind::MemoryDependentAccess,
+                "a multiply-accumulate whose place in the schedule of its warp depends on a value loaded from a buffer the kernel stores to",
             ));
         }
     }
@@ -700,7 +731,17 @@ pub fn plan(
                 _ => o.from != o.bp || from != bp || o.bp == bp,
             }
         };
-        if stores.iter().any(same_phase) {
+        // Several stores of a thread in one block phase are followed if they are outside
+        // every loop and their indices differ by a constant: they are stores to different
+        // cells, and the promise of the phase is one for each (gpu/rfcs/0012).
+        let apart = |o: &Store| -> bool {
+            o.binders.is_empty()
+                && s.binders.is_empty()
+                && o.from == o.bp
+                && from == bp
+                && matches!(sym::const_diff(&o.index, &index), Some(d) if d != 0)
+        };
+        if stores.iter().any(|o| same_phase(o) && !apart(o)) {
             return Err(NotFollowed::new(
                 Kind::SeveralStores,
                 format!(
@@ -731,12 +772,22 @@ pub fn plan(
             }
         });
     }
+    // what a lane supplies to a multiply-accumulate: the body shows it of its own words
+    let mmas = shadow.mmas.clone();
+    for w in mmas.iter().flat_map(|m| m.words.iter().flatten()) {
+        w.walk(&mut |x| {
+            if let Sym::Load(..) = x {
+                loads.insert(x.clone());
+            }
+        });
+    }
     // What the device holds after the launch in the cell of a store to a buffer argument.
     // A kernel without a loop with barriers is followed only if that is derived for every
     // such store. With such a loop the kernel is followed for the promises of its phases,
     // and what is not derived is left to an `ensures`.
     let derive = |k: usize, s: &Store| -> Result<Output, NotFollowed> {
-        if stores.iter().filter(|o| o.buf == s.buf).count() > 1 {
+        // (the other stores to the buffer in the same block phase are to other cells: above)
+        if stores.iter().any(|o| o.buf == s.buf && (o.bp != s.bp || o.from != s.from)) {
             return Err(NotFollowed::new(
                 Kind::SeveralStores,
                 format!("two stores to `{}`", s.buf),
@@ -818,7 +869,7 @@ pub fn plan(
             transitions.push(transition(&s.buf, s.param, &stores, proto));
         }
     }
-    Ok(Plan { stores, loads, last, outputs, underived, transitions })
+    Ok(Plan { stores, loads, last, outputs, underived, transitions, mmas })
 }
 
 impl Case {
@@ -1117,6 +1168,21 @@ mod tests {
                 "kernel fn k(y: &Buf) { y[thread_idx()] = 1; y[thread_idx()] = 2; }",
             ),
             (
+                // the indices are not a constant apart: the two may be one cell
+                "several-stores",
+                "two stores to `y`",
+                "kernel fn k(y: &Buf) { y[2 * thread_idx()] = 1; y[3 * thread_idx()] = 2; }",
+            ),
+            (
+                // a constant apart, but one of them is every iteration of a loop
+                "several-stores",
+                "two stores to `y`",
+                "kernel fn k(y: &Buf) {
+                    for j in 0..2 { y[4 * thread_idx() + j] = j; }
+                    y[4 * thread_idx() + 2] = 9;
+                }",
+            ),
+            (
                 "several-stores",
                 "two stores to `s` in one block phase",
                 "kernel fn k(y: &Buf) {
@@ -1147,6 +1213,17 @@ mod tests {
             ),
             (
                 "load-origin",
+                "a load from `s` after several stores of a thread to it in one block phase (which of them stored to the cell is not worked out yet)",
+                "kernel fn k(y: &Buf) {
+                    let s = shared_buf(64);
+                    s[thread_idx()] = 1;
+                    s[thread_idx() + 32] = 2;
+                    sync_threads();
+                    y[thread_idx()] = s[thread_idx()];
+                }",
+            ),
+            (
+                "load-origin",
                 "a load from `s`: the thread that stored to the cell is not found (the index of the store is not `e + thread_idx()`)",
                 "kernel fn k(y: &Buf) {
                     let s = shared_buf(64);
@@ -1162,6 +1239,41 @@ mod tests {
         // every kind but `internal` (the next test)
         let reached: BTreeSet<&str> = cases.iter().map(|c| c.0).collect();
         assert_eq!(reached.len(), 9, "{:?}", reached);
+    }
+
+    #[test]
+    fn stores_of_a_thread_to_cells_a_constant_apart_are_followed() {
+        // gpu/rfcs/0012: outside every loop, in one block phase, the indices a nonzero
+        // constant apart. Each store has its clause of the postcondition.
+        let a = analysed(
+            "kernel fn k(x: &Buf, y: &Buf) {
+                let v = x[thread_idx()];
+                y[2 * thread_idx()] = v;
+                y[2 * thread_idx() + 1] = v.wrapping_add(1);
+            }",
+        );
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        assert_eq!(plan.stores.len(), 2);
+        assert_eq!(plan.outputs.iter().map(|o| o.store).collect::<Vec<_>>(), [0, 1]);
+        // also under conditions, and in whichever order the two are written
+        let a = analysed(
+            "kernel fn k(n: u32, y: &Buf) {
+                if thread_idx() < n { y[thread_idx() + 8] = 1; }
+                y[thread_idx()] = 2;
+            }",
+        );
+        assert!(a.inferred.values.is_ok());
+        // a shared array: the two stores are of one block phase, and nothing loads from it
+        let a = analysed(
+            "kernel fn k(y: &Buf) {
+                let s = shared_buf(64);
+                s[thread_idx()] = 1;
+                s[thread_idx() + 32] = 2;
+                sync_threads();
+                y[thread_idx()] = 3;
+            }",
+        );
+        assert!(a.inferred.values.is_ok());
     }
 
     #[test]

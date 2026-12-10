@@ -274,6 +274,53 @@ EXPERIMENTS = [
         ],
         "barrier-uniformity",
     ),
+    (
+        "mma-registers-exchanged",
+        "tensor/tile.rs",
+        "what every lane supplies to the multiply-accumulate is declared with registers 1 and 2 of A "
+        "exchanged: the kernel's function of the lanes' words says so, and with it the condition on every "
+        "lane's words, the lemma of the launch and its postcondition; the body supplies the registers as "
+        "it loaded them, the proof in the body that its words are the declared ones is left out, and the "
+        "host claims nothing",
+        [
+            ("} else if slot__ == 1 {", "} else if slot__ == 1000 {", 1),
+            ("} else if slot__ == 2 {", "} else if slot__ == 1 {", 1),
+            ("} else if slot__ == 1000 {", "} else if slot__ == 2 {", 1),
+            ("assert forall | s__: nat | s__ < 10 implies th__@.mma_ok(th__@.lane(), s__, #[trigger] "
+             "mma_word(mma_c__10, mma_a__10, mma_b__10, s__)) by {}", "", 1),
+            ("ensures tile::mma_0_d(qm, km, cm, 0, 9, 3) == mma_bf16_elem(9, 3, row(qm, 0, 9), row(km, 0, 3), "
+             "f32_of_bits(cm((9 * 8 + 3) as int))), {", "ensures true, {", 1),
+            ("assert (Seq::new(16, | k: int | tile::mma_0_a(qm, km, cm, 0, 9, k)) =~= row(qm, 0, 9));", "", 1),
+            ("assert (r == mma_bf16_elem(9, 3, row(qm, 0, 9), row(km, 0, 3), 3.0f32));", "assert (true);", 1),
+        ],
+        "operand-inv",
+    ),
+    (
+        "two-stores-one-cell",
+        "values/two_cells.rs",
+        "a kernel whose thread stores twice to one cell is followed as if it stored to two: the second "
+        "store, to y[2 * tid + 1], is moved to y[2 * tid] in the body, in its footprint and in the race "
+        "lemmas, while the value of each store, the lemmas of the launch and its postcondition stay those "
+        "of two stores; the proof in the body that the thread leaves the promised values is left out",
+        [
+            ("((2int * (tid as int)) + 1int)", "(2int * (tid as int))", None),
+            ("((2int * (t1 as int)) + 1int)", "(2int * (t1 as int))", None),
+            ("((2int * (t2 as int)) + 1int)", "(2int * (t2 as int))", None),
+            ("((2int * (t__ as int)) + 1int)", "(2int * (t__ as int))", None),
+            ("let idx__2 = 2 * th__.thread_idx() + 1;", "let idx__2 = 2 * th__.thread_idx();", 1),
+            ("implies self.next(l__, 0, 0, buf__, i__, th__.leaves(buf__, i__),) by {", "implies true by {", 1),
+        ],
+        "values",
+    ),
+    (
+        "mma-declared-a-barrier",
+        "tensor/tile.rs",
+        "the schedule of the warp declares a warp barrier where the body has the multiply-accumulate",
+        [
+            ("if k < 1int { WarpEv::Mma } else { WarpEv::Sync }", "WarpEv::Sync", 1),
+        ],
+        "participation",
+    ),
 ]
 
 

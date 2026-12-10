@@ -885,6 +885,16 @@ pub fn template_has(template: &str, prefix: &str) -> bool {
     pieces(template).iter().any(|(word, w)| *word && w.starts_with(prefix))
 }
 
+/// The buffers whose cells the template names by the marker `prefix`.
+pub fn template_cells(template: &str, prefix: &str) -> Vec<String> {
+    pieces(template)
+        .iter()
+        .filter(|(word, _)| *word)
+        .filter_map(|(_, w)| w.strip_prefix(prefix))
+        .map(|buf| buf.to_string())
+        .collect()
+}
+
 /// The template with every marker `from` turned into the marker `to`.
 pub fn template_rename(template: &str, from: &str, to: &str) -> String {
     let mut out = String::new();
