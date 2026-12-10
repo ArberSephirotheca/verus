@@ -359,6 +359,9 @@ mod tests {
             }
             Missing::CompoundStore => "kernel fn k(y: &Buf) { y[thread_idx()] += 1; }",
             Missing::TypedBuffers => "kernel fn k(x: &u32, y: &Buf) { y[thread_idx()] = 1; }",
+            Missing::FloatOperation => {
+                "kernel fn k(y: &Buf<f32>) { y[thread_idx()] = -y[thread_idx()]; }"
+            }
             Missing::GenericKernel => "kernel fn k<T>(y: &Buf) { y[thread_idx()] = 1; }",
             Missing::NestedItem => "kernel fn k(y: &Buf) { fn f() {} y[thread_idx()] = 1; }",
             Missing::Closure => "kernel fn k(y: &Buf) { let f = |a: u32| a; y[thread_idx()] = 1; }",
@@ -1557,6 +1560,212 @@ __global__ void k(unsigned int n, unsigned int *a) {
     a[i] = (s[0] + i);
   }
   __syncthreads();
+}
+";
+        assert_eq!(twin, expected);
+    }
+
+    // ---- floats (gpu/rfcs/0011) ---------------------------------------------------------------
+
+    /// What the one store of a kernel stores.
+    fn stored(src: &str) -> String {
+        let a = analysed(src);
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        assert_eq!(plan.stores.len(), 1);
+        text(&a, &plan.stores[0].value)
+    }
+
+    #[test]
+    fn a_float_value_is_the_operations_of_the_model_on_what_was_loaded() {
+        // operators and methods of Rust, a literal and a negative one, a compound assignment,
+        // an operation by the model's own name, locals with and without a type
+        let v = stored(
+            "kernel fn k(a: f32, x: &Buf<f32>, y: &Buf<f32>) {
+                let mut v = (x[thread_idx()] * a - 1.5).exp2();
+                v += f_log2(x[0]);
+                let w: f32 = v / 2.;
+                y[thread_idx()] = w.max(-1.0);
+            }",
+        );
+        assert_eq!(
+            v,
+            "(f32_to_bits(fmax(fdiv(fadd(fexp2(fsub(fmul(f32_of_bits(l.run.grid().stable(x.id(), (tid as int))), a), 1.5f32)), flog2(f32_of_bits(l.run.grid().stable(x.id(), 0int)))), 2.0f32), (-1.0f32))) as int)"
+        );
+    }
+
+    #[test]
+    fn an_operation_on_floats_has_no_law() {
+        let of = |e: &str| {
+            stored(&format!(
+                "kernel fn k(a: f32, b: f32, c: f32, y: &Buf<f32>) {{ y[thread_idx()] = {}; }}",
+                e
+            ))
+        };
+        // the operands are in the order of the kernel, and so are the operations
+        assert_eq!(of("a + b"), "(f32_to_bits(fadd(a, b)) as int)");
+        assert_eq!(of("b + a"), "(f32_to_bits(fadd(b, a)) as int)");
+        assert_eq!(of("a + b + c"), "(f32_to_bits(fadd(fadd(a, b), c)) as int)");
+        assert_eq!(of("a + (b + c)"), "(f32_to_bits(fadd(a, fadd(b, c))) as int)");
+        // nothing is computed, not even with literals
+        assert_eq!(of("1.0 + 2.0"), "(f32_to_bits(fadd(1.0f32, 2.0f32)) as int)");
+        assert_eq!(of("a * 1.0"), "(f32_to_bits(fmul(a, 1.0f32)) as int)");
+    }
+
+    #[test]
+    fn the_two_conversions_undo_each_other() {
+        let cell = "(l.run.grid().stable(x.id(), (tid as int)) as int)";
+        // the bits of a cell, read as a float and stored as bits again
+        assert_eq!(
+            stored(
+                "kernel fn k(x: &Buf<f32>, y: &Buf<f32>) { y[thread_idx()] = x[thread_idx()]; }"
+            ),
+            cell
+        );
+        assert_eq!(
+            stored(
+                "kernel fn k(x: &Buf, y: &Buf) {
+                    y[thread_idx()] = float_as_uint(uint_as_float(x[thread_idx()]));
+                }"
+            ),
+            cell
+        );
+        // a float through its bits
+        assert_eq!(
+            stored(
+                "kernel fn k(a: f32, y: &Buf<f32>) {
+                    y[thread_idx()] = uint_as_float(float_as_uint(a * a));
+                }"
+            ),
+            "(f32_to_bits(fmul(a, a)) as int)"
+        );
+    }
+
+    #[test]
+    fn the_body_calls_the_functions_of_the_model() {
+        let (out, errors) = expansion(
+            "kernel fn k(a: f32, x: &Buf<f32>, y: &Buf<f32>) {
+                let v = x[thread_idx()];
+                if v > a { y[thread_idx()] = v * a; }
+            }",
+        );
+        assert!(errors.is_empty(), "{:?}", errors);
+        let flat: String = out.split_whitespace().collect();
+        for call in ["=uint_as_float(({", "=float_as_uint(f_mul(v,a));", "f_lt(gt_right__"] {
+            assert!(flat.contains(call), "the expansion lacks {}", call);
+        }
+        // Rust's operators on floats, whose results Verus does not specify, are gone
+        assert!(!flat.contains("v*a") && !flat.contains("v>a"));
+        // and the buffers are the model's, whatever their cells
+        assert!(flat.contains("pubx:&'aBuf,puby:&'aBuf") && !flat.contains("Buf<"));
+    }
+
+    #[test]
+    fn a_comparison_of_floats_is_a_condition_the_inference_does_not_know() {
+        let a = analysed(
+            "kernel fn k(a: f32, x: &Buf<f32>, y: &Buf<f32>) {
+                if x[thread_idx()] < a { y[thread_idx()] = a; }
+            }",
+        );
+        assert_eq!(a.inferred.values.as_ref().unwrap_err().code(), "unknown-access");
+    }
+
+    #[test]
+    fn the_bits_of_a_computed_float_stay_out_of_the_protocol() {
+        // stored, they are a value
+        assert_eq!(
+            stored(
+                "kernel fn k(x: &Buf<f32>, y: &Buf) {
+                    y[thread_idx()] = float_as_uint(x[0] * 2.0);
+                }"
+            ),
+            "(f32_to_bits(fmul(f32_of_bits(l.run.grid().stable(x.id(), 0int)), 2.0f32)) as int)"
+        );
+        // where an access depends on them, they are not one: the condition is unknown
+        let a = analysed(
+            "kernel fn k(x: &Buf<f32>, y: &Buf) {
+                if float_as_uint(x[0] * 2.0) == 0 { y[thread_idx()] = 1; }
+            }",
+        );
+        assert_eq!(a.inferred.values.as_ref().unwrap_err().code(), "unknown-access");
+        let float = |s: &sym::Sym| s.mentions(&|x| matches!(x, sym::Sym::F(..)));
+        for s in &a.inferred.protocol.sites {
+            assert!(!s.guards.iter().any(float) && !s.index.as_ref().is_some_and(float));
+        }
+    }
+
+    #[test]
+    fn an_operation_on_floats_that_the_model_does_not_name_is_refused() {
+        for body in [
+            "y[0] = -x[0];",
+            "if x[0] <= x[1] { }",
+            "if x[0] >= x[1] { }",
+            "if x[0] == x[1] { }",
+            "if x[0] != 1.0 { }",
+            "y[0] = x[0].sqrt();",
+            "y[0] = x[0].min(x[1]);",
+            "y[0] = x[0] % x[1];",
+            "let n = x[0] as u32;",
+            "y[0] = thread_idx() as f32;",
+            "y[0] = shfl(x[0], 1);",
+            "y[0] = shfl_xor(x[0], 1);",
+            "let d: f64 = 1.0;",
+            "y[0] = 1.0f64;",
+        ] {
+            let r = rejection(&format!("kernel fn k(x: &Buf<f32>, y: &Buf<f32>) {{ {} }}", body));
+            assert!(r.contains("capability `float-operation`"), "`{}`: {}", body, r);
+        }
+        let r = rejection("kernel fn k(x: &Buf<f64>) { }");
+        assert!(r.contains("capability `typed-buffers`"), "{}", r);
+        let r = rejection("kernel fn k(x: &Buf) { let s = shared_buf::<u16>(8); }");
+        assert!(r.contains("capability `typed-buffers`"), "{}", r);
+        // a copy moves bits between two buffers of the same cells
+        let r = rejection(
+            "kernel fn k(x: &Buf<f32>) {
+                let s = shared_buf(8);
+                cp_async(&s[thread_idx()], &x[thread_idx()]);
+                cp_async_commit();
+                cp_async_wait(0);
+            }",
+        );
+        assert!(r.contains("capability `typed-buffers`"), "{}", r);
+    }
+
+    #[test]
+    fn the_twin_of_a_kernel_with_floats() {
+        let tokens = preprocess(
+            "kernel fn k(a: f32, x: &Buf<f32>, raw: &Buf, y: &Buf<f32>) requires grid_dim() == 1 {
+                let s = shared_buf::<f32>(8);
+                let mut m: f32 = uint_as_float(raw[0]);
+                let v = x[thread_idx()] * a - 1.5;
+                if v > m { m = v.max(-2.0).exp2(); }
+                m += f_log2(v);
+                s[thread_idx()] = m;
+                sync_threads();
+                y[thread_idx()] = s[0];
+                raw[thread_idx() + 1] = float_as_uint(m);
+            }"
+            .parse()
+            .unwrap(),
+        );
+        let items = verus_syn::parse2::<Items>(tokens).unwrap().0;
+        let k = parse_items(&items).remove(0).ok().unwrap();
+        let twin = cuda::emit(&k).ok().unwrap();
+        let expected = "\
+__global__ void k(float a, float *x, unsigned int *raw, float *y) {
+  __assume(blockDim.y == 1 && blockDim.z == 1);
+  __assume(gridDim.y == 1 && gridDim.z == 1);
+  __assume(((unsigned long)gridDim.x == 1ul));
+  __shared__ float s[8];
+  float m = __uint_as_float(raw[0]);
+  float v = (x[threadIdx.x] * a) - 1.5f;
+  if (v > m) {
+    m = exp2f(fmaxf(v, -2.0f));
+  }
+  m += log2f(v);
+  s[threadIdx.x] = m;
+  __syncthreads();
+  y[threadIdx.x] = s[0];
+  raw[threadIdx.x + 1] = __float_as_uint(m);
 }
 ";
         assert_eq!(twin, expected);

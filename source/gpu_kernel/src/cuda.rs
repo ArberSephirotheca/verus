@@ -10,8 +10,13 @@
 //! differ only where the Rust kernel would not verify; a clause of the launch contract is
 //! printed as an `__assume` over 64-bit values, so that it means in C what it means in
 //! the specification.
+//!
+//! Floats (gpu/rfcs/0011): a buffer of `f32` cells is a `float *`, an operation on floats the
+//! C operator or the function of CUDA's `math.h` (`fmaxf`, `exp2f`, `log2f`), and the two
+//! conversions CUDA's `__uint_as_float` and `__float_as_uint`. A local without a type is a
+//! `float` if its initialiser is one by its form (`Printer::is_float`).
 
-use crate::kernel::{Error, Kernel, ParamKind};
+use crate::kernel::{Cell, Error, Kernel, ParamKind};
 use proc_macro2::Span;
 use verus_syn::spanned::Spanned;
 use verus_syn::{BinOp, Block, Expr, Lit, Pat, RangeLimits, Stmt, Type, UnOp};
@@ -20,6 +25,8 @@ struct Printer<'k> {
     kernel: &'k Kernel,
     errors: Vec<Error>,
     uses_reduce: bool,
+    /// The parameters and locals that are floats.
+    floats: Vec<String>,
 }
 
 fn c_type(name: &str) -> Option<&'static str> {
@@ -109,12 +116,49 @@ impl Printer<'_> {
         })
     }
 
+    /// Is the expression a float, by its form?
+    fn is_float(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Lit(l) => matches!(l.lit, Lit::Float(_)),
+            Expr::Paren(p) => self.is_float(&p.expr),
+            Expr::Group(g) => self.is_float(&g.expr),
+            Expr::Path(_) => ident_of(e).is_some_and(|n| self.floats.contains(&n)),
+            Expr::Index(ix) => ident_of(&ix.expr).is_some_and(|b| self.kernel.is_float_buf(&b)),
+            Expr::Unary(u) => matches!(u.op, UnOp::Neg(_)) && self.is_float(&u.expr),
+            Expr::Binary(b) => {
+                matches!(b.op, BinOp::Add(_) | BinOp::Sub(_) | BinOp::Mul(_) | BinOp::Div(_))
+                    && (self.is_float(&b.left) || self.is_float(&b.right))
+            }
+            Expr::MethodCall(m) => {
+                matches!(m.method.to_string().as_str(), "max" | "exp2" | "log2")
+                    && self.is_float(&m.receiver)
+            }
+            Expr::Call(c) => ident_of(&c.func)
+                .is_some_and(|n| n == "uint_as_float" || crate::sym::FOp::from_exec(&n).is_some()),
+            Expr::If(i) => match i.then_branch.stmts.as_slice() {
+                [Stmt::Expr(e, None)] => self.is_float(e),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// A function of CUDA on floats, by its name there (CUDA's headers declare it, and so
+    /// does the reference's).
+    fn helper(&mut self, name: &'static str, args: &[String]) -> String {
+        format!("{}({})", name, args.join(", "))
+    }
+
     /// An expression of the body.
     fn expr(&mut self, e: &Expr) -> String {
         match e {
             Expr::Lit(l) => match &l.lit {
                 Lit::Int(i) => i.base10_digits().to_string(),
                 Lit::Bool(b) => if b.value { "true" } else { "false" }.to_string(),
+                Lit::Float(f) if f.suffix() != "f64" => {
+                    let digits = f.base10_digits();
+                    format!("{}{}f", digits, if digits.ends_with('.') { "0" } else { "" })
+                }
                 _ => self.no(e.span(), "this literal"),
             },
             Expr::Paren(p) => format!("({})", self.expr(&p.expr)),
@@ -156,8 +200,36 @@ impl Printer<'_> {
                         self.uses_reduce = true;
                         format!("warp_reduce_sum({})", args[0])
                     }
+                    Some("uint_as_float") if args.len() == 1 => {
+                        self.helper("__uint_as_float", &args)
+                    }
+                    Some("float_as_uint") if args.len() == 1 => {
+                        self.helper("__float_as_uint", &args)
+                    }
+                    // an operation of the model, written by its name
+                    Some("f_add") if args.len() == 2 => format!("({} + {})", args[0], args[1]),
+                    Some("f_sub") if args.len() == 2 => format!("({} - {})", args[0], args[1]),
+                    Some("f_mul") if args.len() == 2 => format!("({} * {})", args[0], args[1]),
+                    Some("f_div") if args.len() == 2 => format!("({} / {})", args[0], args[1]),
+                    Some("f_lt") if args.len() == 2 => format!("({} < {})", args[0], args[1]),
+                    Some("f_max") if args.len() == 2 => self.helper("fmaxf", &args),
+                    Some("f_exp2") if args.len() == 1 => self.helper("exp2f", &args),
+                    Some("f_log2") if args.len() == 1 => self.helper("log2f", &args),
                     _ => self.no(e.span(), "a call of this function"),
                 }
+            }
+            Expr::MethodCall(m) if self.is_float(&m.receiver) => {
+                let name = match (m.method.to_string().as_str(), m.args.len()) {
+                    ("max", 1) => "fmaxf",
+                    ("exp2", 0) => "exp2f",
+                    ("log2", 0) => "log2f",
+                    _ => return self.no(m.method.span(), "this method of a float"),
+                };
+                let mut args = vec![self.expr(&m.receiver)];
+                for a in m.args.iter() {
+                    args.push(self.expr(a));
+                }
+                self.helper(name, &args)
             }
             Expr::MethodCall(m) => {
                 let op = match m.method.to_string().as_str() {
@@ -230,6 +302,7 @@ impl Printer<'_> {
                 if let Some(n) = ident_of(e) {
                     match self.kernel.params.iter().find(|q| q.name == n).map(|q| &q.kind) {
                         Some(ParamKind::Scalar(Some(crate::sym::Ty::Bool))) => n,
+                        Some(ParamKind::Scalar(Some(crate::sym::Ty::F32))) => return None,
                         Some(ParamKind::Scalar(Some(_))) => format!("(unsigned long){}", n),
                         _ => return None,
                     }
@@ -319,8 +392,12 @@ impl Printer<'_> {
                             return;
                         }
                     },
+                    None if local.init.as_ref().is_some_and(|i| self.is_float(&i.expr)) => "float",
                     None => "unsigned int",
                 };
+                if ty == "float" && !self.floats.contains(&name) {
+                    self.floats.push(name.clone());
+                }
                 match &local.init {
                     Some(init) => {
                         let value = self.expr(&init.expr);
@@ -450,13 +527,22 @@ pub fn emit(kernel: &Kernel) -> Result<String, Vec<Error>> {
                 .to_string(),
         )]);
     }
-    let mut p = Printer { kernel, errors: Vec::new(), uses_reduce: false };
+    let mut p = Printer { kernel, errors: Vec::new(), uses_reduce: false, floats: Vec::new() };
+    let cell = |c: Cell| match c {
+        Cell::U32 => "unsigned int",
+        Cell::F32 => "float",
+    };
     let mut params: Vec<String> = Vec::new();
     for param in &kernel.params {
         match &param.kind {
-            ParamKind::Buf => params.push(format!("unsigned int *{}", param.name)),
+            ParamKind::Buf => params.push(format!("{} *{}", cell(param.cell), param.name)),
             ParamKind::Scalar(_) => match type_name(&param.ty).as_deref().and_then(c_type) {
-                Some(t) => params.push(format!("{} {}", t, param.name)),
+                Some(t) => {
+                    if t == "float" {
+                        p.floats.push(param.name.to_string());
+                    }
+                    params.push(format!("{} {}", t, param.name))
+                }
                 None => {
                     p.no(param.ty.span(), "a parameter of this type");
                 }
@@ -481,7 +567,7 @@ pub fn emit(kernel: &Kernel) -> Result<String, Vec<Error>> {
         }
     }
     for s in &kernel.shared {
-        Printer::line(1, &format!("__shared__ unsigned int {}[{}];", s.name, s.len), &mut body);
+        Printer::line(1, &format!("__shared__ {} {}[{}];", cell(s.cell), s.name, s.len), &mut body);
     }
     p.block(&kernel.body, 1, &mut body);
     if !p.errors.is_empty() {

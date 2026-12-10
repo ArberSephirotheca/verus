@@ -194,6 +194,55 @@ EXPERIMENTS = [
         ],
         "values",
     ),
+    (
+        "float-operation-swapped",
+        "floats/saxpy.rs",
+        "a kernel that adds two floats is said to subtract them, consistently: the value of the store, the "
+        "lemma for its cell, the postcondition of the launch and what the host learns all say `fsub` where "
+        "the body calls `f_add`, and the proof in the body that the thread leaves the promised value is "
+        "left out",
+        [
+            ("fadd(fmul(", "fsub(fmul(", 6),
+            ("implies self.next(l__, 0, 0, buf__, i__, th__.leaves(buf__, i__),) by {", "implies true by {", 1),
+        ],
+        "values",
+    ),
+    (
+        "float-operands-exchanged",
+        "floats/saxpy.rs",
+        "the product `a * x[i]` is said to be `x[i] * a`, on a device the same number and in the model "
+        "another name: in the value of the store, the lemma for its cell and the postcondition of the "
+        "launch; the proof in the body that the thread leaves the promised value is left out",
+        [
+            ("fmul(self.a, f32_of_bits(l.run.grid().stable(self.x.id(), (tid as int))))",
+             "fmul(f32_of_bits(l.run.grid().stable(self.x.id(), (tid as int))), self.a)", 1),
+            ("fmul(self.a, f32_of_bits(mem0__.mem(self.x.id(), (t__ as int))))",
+             "fmul(f32_of_bits(mem0__.mem(self.x.id(), (t__ as int))), self.a)", 2),
+            ("fmul(a, f32_of_bits((*old(dev)).mem(x.id(), (t__ as int))))",
+             "fmul(f32_of_bits((*old(dev)).mem(x.id(), (t__ as int))), a)", 1),
+            ("fmul(a, f32_of_bits(mem0__.mem(x.id(), (t__ as int))))",
+             "fmul(f32_of_bits(mem0__.mem(x.id(), (t__ as int))), a)", 1),
+            ("implies self.next(l__, 0, 0, buf__, i__, th__.leaves(buf__, i__),) by {", "implies true by {", 1),
+        ],
+        "values",
+    ),
+    (
+        "float-local-other-column",
+        "floats/tile_max.rs",
+        "a kernel whose float local is the running maximum of the column of the right neighbour is said "
+        "to store the maximum of the column after that one: the value of the store after the loop, the "
+        "lemma of the launch and its postcondition all say so, and the host claims nothing; the invariant "
+        "in the body is the true one, and the proof that the thread leaves the promised value at its end "
+        "is left out",
+        [
+            ("(((tid as int) as nat) + 1) % 64", "(((tid as int) as nat) + 2) % 64", 1),
+            ("(((t__ as int) as nat) + 1) % 64", "(((t__ as int) as nat) + 2) % 64", 4),
+            ("assert (r == fmax(fmax(neg_inf(), fmul(1.5f32, 2.0f32)), fmul(0.5f32, 2.0f32)));", "assert (true);", 1),
+            ("implies self.next(l__, 0, (((2int * (self.n as int))) as nat), buf__, i__, th__.leaves(buf__, i__),) by {",
+             "implies true by {", 1),
+        ],
+        "values",
+    ),
 ]
 
 

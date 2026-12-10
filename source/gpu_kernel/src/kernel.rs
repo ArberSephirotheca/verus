@@ -83,7 +83,9 @@ missing! {
     CompoundStore "compound-store"
         "a compound assignment to a buffer cell (`b[i] += v`)"
     TypedBuffers "typed-buffers"
-        "a reference parameter other than `&Buf` (the cells of a buffer are `u32`)"
+        "a reference parameter other than `&Buf`, `&Buf<u32>` or `&Buf<f32>`, a shared array of other cells than `u32` or `f32`, and a copy between a buffer of `f32` cells and one of `u32` cells"
+    FloatOperation "float-operation"
+        "an operation on floats that the model has no name for (`<=`, `>=`, `==`, `!=`, `%`, the negation of a value, a method other than `max`, `exp2`, `log2`, a cast, `f64`), and a float across lanes (`shfl`, `shfl_xor`, `reduce_sum`)"
     GenericKernel "generic-kernel"
         "a kernel with generic parameters"
     NestedItem "nested-item"
@@ -124,18 +126,40 @@ pub enum ParamKind {
     Scalar(Option<Ty>),
 }
 
+/// What the kernel takes the cells of a buffer to hold (gpu/rfcs/0011). It is a view that
+/// the kernel declares: a cell of the model is 32 bits, and a float is kept as its bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cell {
+    U32,
+    F32,
+}
+
+impl Cell {
+    fn from_name(name: &str) -> Option<Cell> {
+        match name {
+            "u32" => Some(Cell::U32),
+            "f32" => Some(Cell::F32),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Param {
     pub name: Ident,
     pub ty: Type,
     pub kind: ParamKind,
+    /// For a buffer: its cells (`&Buf` is `&Buf<u32>`).
+    pub cell: Cell,
 }
 
 /// `let NAME = shared_buf(LEN);` at the top of the body: a `__shared__` array.
+/// `shared_buf::<f32>(LEN)` is one of floats.
 #[derive(Clone)]
 pub struct Shared {
     pub name: Ident,
     pub len: u64,
+    pub cell: Cell,
 }
 
 /// The name under which `crate::preprocess` hands over the proof of an `ensures` clause:
@@ -175,6 +199,14 @@ impl Kernel {
     pub fn is_buffer(&self, name: &str) -> bool {
         self.buffers().iter().any(|b| *b == name)
     }
+
+    /// Does the kernel read and write the cells of this buffer as floats?
+    pub fn is_float_buf(&self, name: &str) -> bool {
+        self.params
+            .iter()
+            .any(|p| p.kind == ParamKind::Buf && p.name == name && p.cell == Cell::F32)
+            || self.shared.iter().any(|s| s.name == name && s.cell == Cell::F32)
+    }
 }
 
 pub fn is_kernel(f: &ItemFn) -> bool {
@@ -189,15 +221,68 @@ fn type_name(ty: &Type) -> Option<String> {
     }
 }
 
+/// The one type argument of the last segment of a path (`Buf<f32>`, `shared_buf::<f32>`):
+/// `Some(None)` if the path has no arguments, `None` if it has others than one type.
+fn cell_argument(path: &verus_syn::Path, name: &str) -> Option<Option<String>> {
+    if path.leading_colon.is_some() || path.segments.len() != 1 {
+        return None;
+    }
+    let seg = path.segments.first()?;
+    if seg.ident != name {
+        return None;
+    }
+    match &seg.arguments {
+        verus_syn::PathArguments::None => Some(None),
+        verus_syn::PathArguments::AngleBracketed(a) if a.args.len() == 1 => match a.args.first()? {
+            verus_syn::GenericArgument::Type(t) => Some(Some(type_name(t)?)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `Buf` or `Buf<CELL>`: the cells. `None`: not a buffer type the kernel syntax has.
+fn buffer_cell(ty: &Type) -> Option<Cell> {
+    match ty {
+        Type::Path(p) if p.qself.is_none() => match cell_argument(&p.path, "Buf")? {
+            None => Some(Cell::U32),
+            Some(cell) => Cell::from_name(&cell),
+        },
+        Type::Paren(p) => buffer_cell(&p.elem),
+        _ => None,
+    }
+}
+
 /// `shared_buf(LEN)` with a literal length.
 fn shared_decl(stmt: &Stmt) -> Option<Result<Shared, Error>> {
     let Stmt::Local(local) = stmt else { return None };
     let init = local.init.as_ref()?;
     let Expr::Call(call) = &*init.expr else { return None };
     let Expr::Path(func) = &*call.func else { return None };
-    if !func.path.is_ident("shared_buf") {
-        return None;
-    }
+    let cell = match cell_argument(&func.path, "shared_buf") {
+        Some(None) => Cell::U32,
+        Some(Some(cell)) => match Cell::from_name(&cell) {
+            Some(c) => c,
+            None => {
+                return Some(Err(Error::unsupported(
+                    func.span(),
+                    Missing::TypedBuffers,
+                    "a shared array of other cells than `u32` or `f32`",
+                )));
+            }
+        },
+        None => {
+            // `shared_buf` with other arguments than one type
+            let named = func.path.segments.last().map_or(false, |s| s.ident == "shared_buf");
+            if named && func.path.segments.len() == 1 {
+                return Some(Err(Error::new(
+                    func.span(),
+                    "a shared array is `shared_buf(LEN)` or `shared_buf::<f32>(LEN)`",
+                )));
+            }
+            return None;
+        }
+    };
     let name = match &local.pat {
         Pat::Ident(p) if p.mutability.is_none() && p.by_ref.is_none() => p.ident.clone(),
         other => {
@@ -215,7 +300,7 @@ fn shared_decl(stmt: &Stmt) -> Option<Result<Shared, Error>> {
         _ => None,
     };
     Some(match len {
-        Some(len) if len > 0 && len <= u32::MAX as u64 => Ok(Shared { name, len }),
+        Some(len) if len > 0 && len <= u32::MAX as u64 => Ok(Shared { name, len, cell }),
         _ => Err(Error::new(
             call.span(),
             "the length of a shared array is a positive integer literal",
@@ -332,25 +417,37 @@ pub fn parse(f: ItemFn) -> Result<Kernel, Vec<Error>> {
             errors
                 .push(Error::new(pname.span(), format!("parameter `{}` is declared twice", pname)));
         }
+        let mut cell = Cell::U32;
         let kind = match &*pt.ty {
             Type::Reference(r) => {
-                if r.mutability.is_none()
-                    && r.lifetime.is_none()
-                    && type_name(&r.elem).as_deref() == Some("Buf")
-                {
-                    ParamKind::Buf
-                } else {
-                    errors.push(Error::unsupported(
-                        r.span(),
-                        Missing::TypedBuffers,
-                        "a reference parameter other than `&Buf` (a device buffer of `u32` cells)",
-                    ));
-                    continue;
+                let cells = buffer_cell(&r.elem);
+                match cells {
+                    Some(c) if r.mutability.is_none() && r.lifetime.is_none() => {
+                        cell = c;
+                        ParamKind::Buf
+                    }
+                    _ => {
+                        errors.push(Error::unsupported(
+                            r.span(),
+                            Missing::TypedBuffers,
+                            "a reference parameter other than `&Buf`, `&Buf<u32>` or `&Buf<f32>` (a device buffer whose cells the kernel reads as `u32` or as `f32`)",
+                        ));
+                        continue;
+                    }
                 }
             }
-            ty => ParamKind::Scalar(type_name(ty).and_then(|n| Ty::from_name(&n))),
+            ty => {
+                if type_name(ty).as_deref() == Some("f64") {
+                    errors.push(Error::unsupported(
+                        ty.span(),
+                        Missing::FloatOperation,
+                        "a parameter of type `f64` (the floats of a kernel are `f32`)",
+                    ));
+                }
+                ParamKind::Scalar(type_name(ty).and_then(|n| Ty::from_name(&n)))
+            }
         };
-        params.push(Param { name: pname, ty: (*pt.ty).clone(), kind });
+        params.push(Param { name: pname, ty: (*pt.ty).clone(), kind, cell });
     }
 
     // `let s = shared_buf(N);` declarations: at the top of the body only.
