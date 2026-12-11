@@ -894,6 +894,34 @@ impl<K: Protocol> Thread<K> {
             self.flights().contains_key(d) ==> self.declares(bp, d.0, d.1, self.flights()[d].src, self.flights()[d].at)
     }
 
+    // ---- Zero fill and copies of 16 bytes (RFC 0014) --------------------------------------
+    /// Neither cell of a copy from (src, j) to (dst, i) that this thread is about to issue
+    /// is a cell of a copy of this thread that is in flight. (The three clauses that
+    /// `Buf::cp_async` asks for.)
+    pub open spec fn clear_of_flights(&self, dst: nat, i: int, src: nat, j: int) -> bool {
+        &&& !self.lands_in(dst, i)
+        &&& !self.feeds(dst, i)
+        &&& !self.lands_in(src, j)
+    }
+
+    /// What a copy issued now from (src, j) carries: zero if it does not take its source
+    /// (`take` false: source size 0), and otherwise what `Buf::read` says of a load of the
+    /// source at this point. (With `take`, the four clauses of `Buf::cp_async`.)
+    pub open spec fn carries(&self, src: nat, j: int, take: bool, v: u32) -> bool {
+        &&& !take ==> v == 0
+        &&& take && self@.quiescent(src, j) ==> v == self@.launch.run.stable(
+            src,
+            j,
+            self@.cphase,
+            self@.bphase,
+            self@.warp(),
+            self@.wphase,
+        )
+        &&& take && self@.block_quiescent(src, j) ==> v == self@.launch.run.block_stable(src, j, self@.cphase, self@.bphase)
+        &&& take && self@.grid_quiescent(src, j) ==> v == self@.launch.run.grid().stable(src, j)
+        &&& take && self@.undisturbed(src, j) ==> v == self.leaves(src, j)
+    }
+
     /// `cp.async.commit_group`: the copies this thread has issued since its last commit
     /// become a group. Local to the thread: no event of a schedule, no phase.
     #[verifier::external_body]
@@ -1786,7 +1814,7 @@ impl Buf {
         unimplemented!()
     }
 
-    /// Asynchronous copies (RFC 0009). `cp.async.cg.shared.global [self + i], [src + j], 4`:
+    /// Asynchronous copies (RFC 0009). `cp.async.ca.shared.global [self + i], [src + j], 4`:
     /// start a copy of cell `j` of the global buffer `src` to cell `i` of this `__shared__`
     /// array. The instruction returns at once; the copy is in flight until the thread waits
     /// for it (`Thread::cp_async_commit`, then `Thread::cp_async_wait`).
@@ -1846,6 +1874,96 @@ impl Buf {
                 j as int,
             ),
             old(th)@.undisturbed(src.id(), j as int) ==> v@ == old(th).leaves(src.id(), j as int),
+        opens_invariants none
+    {
+        unimplemented!()
+    }
+
+    /// Zero fill (RFC 0014). `cp.async.ca.shared.global [self + i], [src + j], 4, n` with
+    /// the source size `n = 4` if `take` holds and `n = 0` if not. PTX: the bytes of the
+    /// destination beyond the source size are filled with zeros.
+    ///
+    /// It is `cp_async` with one more thing known of the value that the copy carries: it is
+    /// zero if the copy does not take its source. Everything that `cp_async` asks for is
+    /// asked for here, also of a copy that does not take its source: `j` is a cell of `src`,
+    /// the footprints declare it as read, and the thread does not store to it while the copy
+    /// is in flight. So the rule says nothing about what the device does with the address of
+    /// a source of size 0, and the argument of `cp_async` holds as it stands: a zero that
+    /// lands at some time before the wait cannot be told from a zero stored at the wait.
+    #[verifier::external_body]
+    pub fn cp_async_zfill<K: Protocol>(&self, i: u32, src: &Buf, j: u32, take: bool, th: &mut Thread<K>) -> (v: Ghost<u32>)
+        requires
+            old(th)@.kernel.async_copies(),  // OBL[async-declared: the kernel does not say that it issues asynchronous copies (`async_copies`)]
+            old(th)@.block_phases_only(),  // OBL[async-cluster: the rule for asynchronous copies is not stated for kernels with cluster barriers]
+            self.shared(),  // OBL[async-kind: cp.async copies from global memory to a `__shared__` array]
+            !src.shared(),  // OBL[async-kind: cp.async copies from global memory to a `__shared__` array]
+            i < self.len(),  // OBL[bounds: write index out of bounds]
+            j < src.len(),  // OBL[bounds: read index out of bounds]
+            old(th).declares(old(th)@.bphase, self.id(), i as int, src.id(), j as int),  // OBL[async-footprint: a copy is in flight in a block phase whose footprints do not declare it]
+            !old(th).lands_in(self.id(), i as int),  // OBL[async-in-flight: access to a cell of a copy of this thread that is in flight]
+            !old(th).feeds(self.id(), i as int),  // OBL[async-in-flight: access to a cell of a copy of this thread that is in flight]
+            !old(th).lands_in(src.id(), j as int),  // OBL[async-in-flight: access to a cell of a copy of this thread that is in flight]
+        ensures
+            final(th)@ == old(th)@,
+            final(th).flights() == old(th).flights().insert(
+                (self.id(), i as int),
+                Flight { src: src.id(), at: j as int, value: v@, group: None },
+            ),
+            final(th).stores() == old(th).stores(),
+            old(th).carries(src.id(), j as int, take, v@),
+        opens_invariants none
+    {
+        unimplemented!()
+    }
+
+    /// Copies of 16 bytes (RFC 0014). `cp.async.cg.shared.global [self + i], [src + j], 16, n`
+    /// with the source size `n = 16` if `take` holds and `n = 0` if not: the four cells from
+    /// `i` and the four cells from `j`, with one instruction. It is four copies of one cell
+    /// each, issued together into the open group, each with the rule of `cp_async_zfill`.
+    ///
+    /// PTX: an address that is not a multiple of the access size is undefined behaviour. A
+    /// buffer starts at a multiple of 16 bytes (`gpu/ASSUMPTIONS.md`), so the rule asks that
+    /// both indices are multiples of four cells.
+    #[verifier::external_body]
+    pub fn cp_async16<K: Protocol>(&self, i: u32, src: &Buf, j: u32, take: bool, th: &mut Thread<K>) -> (v: Ghost<Seq<u32>>)
+        requires
+            old(th)@.kernel.async_copies(),  // OBL[async-declared: the kernel does not say that it issues asynchronous copies (`async_copies`)]
+            old(th)@.block_phases_only(),  // OBL[async-cluster: the rule for asynchronous copies is not stated for kernels with cluster barriers]
+            self.shared(),  // OBL[async-kind: cp.async copies from global memory to a `__shared__` array]
+            !src.shared(),  // OBL[async-kind: cp.async copies from global memory to a `__shared__` array]
+            i % 4 == 0,  // OBL[async-align: the destination of a copy of 16 bytes does not start at a multiple of four cells]
+            j % 4 == 0,  // OBL[async-align: the source of a copy of 16 bytes does not start at a multiple of four cells]
+            i + 4 <= self.len(),  // OBL[bounds: write index out of bounds]
+            j + 4 <= src.len(),  // OBL[bounds: read index out of bounds]
+            old(th).declares(old(th)@.bphase, self.id(), i as int, src.id(), j as int),  // OBL[async-footprint: a copy is in flight in a block phase whose footprints do not declare it]
+            old(th).declares(old(th)@.bphase, self.id(), i + 1, src.id(), j + 1),  // OBL[async-footprint: a copy is in flight in a block phase whose footprints do not declare it]
+            old(th).declares(old(th)@.bphase, self.id(), i + 2, src.id(), j + 2),  // OBL[async-footprint: a copy is in flight in a block phase whose footprints do not declare it]
+            old(th).declares(old(th)@.bphase, self.id(), i + 3, src.id(), j + 3),  // OBL[async-footprint: a copy is in flight in a block phase whose footprints do not declare it]
+            old(th).clear_of_flights(self.id(), i as int, src.id(), j as int),  // OBL[async-in-flight: access to a cell of a copy of this thread that is in flight]
+            old(th).clear_of_flights(self.id(), i + 1, src.id(), j + 1),  // OBL[async-in-flight: access to a cell of a copy of this thread that is in flight]
+            old(th).clear_of_flights(self.id(), i + 2, src.id(), j + 2),  // OBL[async-in-flight: access to a cell of a copy of this thread that is in flight]
+            old(th).clear_of_flights(self.id(), i + 3, src.id(), j + 3),  // OBL[async-in-flight: access to a cell of a copy of this thread that is in flight]
+        ensures
+            final(th)@ == old(th)@,
+            v@.len() == 4,
+            final(th).flights() == old(th).flights().insert(
+                (self.id(), i as int),
+                Flight { src: src.id(), at: j as int, value: v@[0], group: None },
+            ).insert(
+                (self.id(), i + 1),
+                Flight { src: src.id(), at: j + 1, value: v@[1], group: None },
+            ).insert(
+                (self.id(), i + 2),
+                Flight { src: src.id(), at: j + 2, value: v@[2], group: None },
+            ).insert(
+                (self.id(), i + 3),
+                Flight { src: src.id(), at: j + 3, value: v@[3], group: None },
+            ),
+            final(th).stores() == old(th).stores(),
+            old(th).carries(src.id(), j as int, take, v@[0]),
+            old(th).carries(src.id(), j + 1, take, v@[1]),
+            old(th).carries(src.id(), j + 2, take, v@[2]),
+            old(th).carries(src.id(), j + 3, take, v@[3]),
         opens_invariants none
     {
         unimplemented!()

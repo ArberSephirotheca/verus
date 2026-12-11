@@ -4,6 +4,6 @@
 # that check it); after that: gpu/x trusted --accept "RFC NNNN, DATE" [FILE ...]
 # Also trusted and not listed here: upstream Verus, rustc, Z3, and the changes this branch
 # makes to upstream files (gpu/ci/upstream-files.txt).
-3dc1ecacab59ee9fd502d92951dbeca983f44ca3ac5f69c330167e083dda729e  gpu/lib/gpu.rs  RFC 0012 (the conversions between f32 and BF16), 2026-12-10
+d04a4eb37bfe7c046a31039e7a3c189b45546d5495ced81150d1440bca24644e  gpu/lib/gpu.rs  RFC 0014 (zero fill and copies of 16 bytes), 2026-12-11
 2e3db7bb4c11763a3d4748918acba65a295dd60e8a470256e0fd6e10881edaf4  gpu/tools/harness.py  the kernel profile as of 2026-11-29 (RFC 0001)
 1c91f9ac434c32dc5ae455efec24a6f2c066ae739dd8a66fd7d4e167816e2d22  source/vir/src/warp_participation.rs  rebase onto upstream 6b7d8968, 2026-12-05: a call has a list of destinations

@@ -230,6 +230,29 @@ AV1      rejected async_copies/av1_vacuity_of_the_new_contracts.rs
 # ---- the targets of the kernel syntax, written by hand (RFC 0010): what the expansion writes for a kernel that stages its input with a copy, and for a loop that fetches one tile ahead (KC1 and KC2 of ../kernels)
 AT1      verifies async_copies/at1_expansion_target_staged_copy.rs
 AT2      verifies async_copies/at2_expansion_target_prefetch.rs
+# ---- zero fill and copies of 16 bytes (new, RFC 0014): a copy with a source size (`Buf::cp_async_zfill`) carries zero when it does not take its source and is a copy in everything else; a copy of 16 bytes (`Buf::cp_async16`) is four copies of one cell issued together, at indices that are multiples of four cells (`async-align`)
+# ---- accepted: a copy with zero fill staged through shared memory, and a host that learns which cells hold zero; a tile fetch (copies of 16 bytes in a loop, one group) and what the host learns of the tile; the first kernel and one copy of 16 bytes per thread, for safety only
+ZP1      verifies async_copies/zp1_staged_zero_fill.rs
+ZP2      verifies async_copies/zp2_tile_fetch.rs
+ZS1      verifies async_copies/zs1_safety_only.rs
+ZS2      verifies async_copies/zs2_sixteen_safety_only.rs
+# ---- rejected, zero fill: a source of size 0 beyond the buffer; the destination touched before the wait; a zero claimed to be something else; a footprint without the destination; a promise that does not know of the zero; a neighbour without a barrier; a footprint without the source
+ZN1      rejected async_copies/zn1_source_beyond_the_buffer.rs
+ZN2      rejected async_copies/zn2_touched_before_the_wait.rs
+ZN3      rejected async_copies/zn3_zero_claimed_otherwise.rs
+ZN4      rejected async_copies/zn4_destination_not_declared.rs
+ZN5      rejected async_copies/zn5_promise_of_the_source.rs
+ZN6      rejected async_copies/zn6_peer_without_barrier.rs
+ZN7      rejected async_copies/zn7_source_not_declared.rs
+# ---- rejected, 16 bytes: a source or a destination that is not aligned; a source that ends inside the group; a footprint with one cell of four; a copy over a copy in flight; a loop that does not advance its row
+ZN8      rejected async_copies/zn8_source_not_aligned.rs
+ZN9      rejected async_copies/zn9_destination_not_aligned.rs
+ZN10     rejected async_copies/zn10_source_ends_in_the_group.rs
+ZN11     rejected async_copies/zn11_one_cell_declared.rs
+ZN12     rejected async_copies/zn12_over_a_copy_in_flight.rs
+ZN13     rejected async_copies/zn13_loop_same_row.rs
+# ---- probes: the new contracts are not contradictory and do not prove too much
+ZV1      rejected async_copies/zv1_vacuity_of_the_new_contracts.rs
 # ---- typed cells and float values in the kernel syntax (RFC 0011): the targets written by hand, what the expansion is to write for a kernel that computes with floats and for a float kept in a local across barriers; and two rejected: Rust's own operators on floats carry no value, and the host learns an order of operations, not a number
 FT1      verifies typed_cells/ft1_expansion_target_float_saxpy.rs
 FT2      verifies typed_cells/ft2_expansion_target_running_max.rs

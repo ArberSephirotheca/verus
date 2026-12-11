@@ -2,7 +2,7 @@
 //
 //   __global__ void rotate(const unsigned *x, unsigned *out) {      // one block of n threads
 //     __shared__ unsigned s[64];
-//     cp_async(&s[threadIdx.x], &x[threadIdx.x]);     // cp.async.cg.shared.global
+//     cp_async(&s[threadIdx.x], &x[threadIdx.x]);     // cp.async.ca.shared.global
 //     cp_async_commit();                              // cp.async.commit_group
 //     cp_async_wait<0>();                             // cp.async.wait_group 0
 //     __syncthreads();

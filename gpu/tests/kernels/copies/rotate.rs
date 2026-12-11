@@ -1,7 +1,7 @@
 // values/rotate.rs with an asynchronous copy in place of the load and the store: every block
 // rotates its slice of `x` into `out`, staged through a shared array. The host writes nothing
 // about the kernel but the call, and knows `out` afterwards, as it does there.
-// CUDA (the three helpers are the usual wrappers of cp.async.cg.shared.global,
+// CUDA (the three helpers are the usual wrappers of cp.async.ca.shared.global,
 // cp.async.commit_group and cp.async.wait_group):
 //   __shared__ unsigned s[64];
 //   unsigned base = blockIdx.x * blockDim.x;

@@ -41,9 +41,15 @@ are about a launch that has finished (partial correctness).
 - Asynchronous copies. The bookkeeping of a thread's copies in flight: an issue adds one, a
   commit ages the groups, a wait takes out the copies of the groups it covers, nothing else
   changes it. In the reference execution a copy loads its source at the issue and stores to
-  its destination at the wait; on the device it runs at some time between the two. Two facts
-  are PTX's text: a wait makes the copies of the groups it covers visible to the waiting
-  thread, and a group without a copy counts as a group.
+  its destination at the wait; on the device it runs at some time between the two. Three
+  facts are PTX's text: a wait makes the copies of the groups it covers visible to the
+  waiting thread, a group without a copy counts as a group, and a copy with source size 0
+  fills its destination with zeros. Such a copy still names a cell of its source, in bounds
+  and declared as read: nothing is assumed about what the device does with the address.
+- Copies of 16 bytes. One instruction is four copies of one cell each, issued together. A
+  buffer starts at a multiple of 16 bytes, so an index that is a multiple of four cells is
+  an address that PTX allows for the instruction. A backend must place a `__shared__` array
+  so.
 - Floats and tensor cores. Each instruction is a function of the bits of its operands, the
   same in every warp, block and launch of one device; where PTX leaves a result unspecified
   (order and rounding of the multiply-accumulate, the approximations, the bits of a NaN)
@@ -84,9 +90,10 @@ assumption above, not a proof of it. The records are of a device of compute capa
   element of D did not change by a bit when every place outside its row of A, its column of
   B and its element of C was given another value, and the same operands gave the same bits
   in another warp of another launch;
-- an asynchronous copy with a source size, of 4 and of 16 bytes: after the wait the
-  destination holds what the source held, or zero when the size is zero. The device
-  allocations and a shared array declared `alignas(16)` started at multiples of 16 bytes;
+- an asynchronous copy with a source size, of 4 and of 16 bytes (`Buf::cp_async_zfill`,
+  `Buf::cp_async16`): after the wait the destination holds what the source held, or zero
+  when the size is zero. The device allocations and a shared array declared `alignas(16)`
+  started at multiples of 16 bytes;
 - the two BF16 conversions, on all 2^32 floats and all 2^16 patterns: an operand has one
   result, whichever thread converts it. The record also says which functions they are (to
   BF16: a NaN gives `7fff`, any other float is rounded to the nearest, a tie to the even
@@ -109,7 +116,7 @@ Verus, rustc and Z3, and the changes this branch makes to upstream files
 checks everything it produces, and `gpu/x step tamper` checks that a wrong inference is
 caught.
 
-Comments cite the decisions behind the model and the kernel syntax as RFC 0001 to 0013. An RFC
+Comments cite the decisions behind the model and the kernel syntax as RFC 0001 to 0014. An RFC
 is in `rfcs/` while it is a decision that is not yet code. When all of it is built it is
 deleted: the code, the cases and this file say what holds, and the text is in the history
 of this branch (`git log --diff-filter=D --name-only -- gpu/rfcs`).
