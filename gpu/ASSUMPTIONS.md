@@ -85,6 +85,7 @@ Verus, rustc and Z3, and the changes this branch makes to upstream files
 checks everything it produces, and `gpu/x step tamper` checks that a wrong inference is
 caught.
 
-Comments cite the decisions behind the model as RFC 0001 to 0009 and RFC 0012. An RFC is in `rfcs/` while
-it is a decision that is not yet code; the others are in the history of this branch
-(`git log --diff-filter=D --name-only -- gpu/rfcs`).
+Comments cite the decisions behind the model and the kernel syntax as RFC 0001 to 0013. An RFC
+is in `rfcs/` while it is a decision that is not yet code. When all of it is built it is
+deleted: the code, the cases and this file say what holds, and the text is in the history
+of this branch (`git log --diff-filter=D --name-only -- gpu/rfcs`).

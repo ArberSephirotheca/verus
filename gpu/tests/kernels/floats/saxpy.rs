@@ -1,4 +1,4 @@
-// Floats (gpu/rfcs/0011). The cells of the two buffers are `f32`, and so is the factor. The
+// Floats (RFC 0011). The cells of the two buffers are `f32`, and so is the factor. The
 // host learns which operations of the device were applied to which of the values it
 // uploaded, in which order: `y[t] == fadd(fmul(a, x[t]), y[t])`. It does not learn a number:
 // the model does not say what `fmul(2.0, 2.0)` is.

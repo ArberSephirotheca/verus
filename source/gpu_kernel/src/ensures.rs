@@ -1,4 +1,4 @@
-//! `ensures` on a kernel (gpu/rfcs/0007): what one block of a launch leaves in memory, as
+//! `ensures` on a kernel (RFC 0007): what one block of a launch leaves in memory, as
 //! the author states it.
 //!
 //! ```text
@@ -15,7 +15,7 @@
 //! the cell before it; `block_idx()`, `block_dim()` and `grid_dim()` are those of the block
 //! the clause is about. In the proof after `by`, `at(buf, p)[i]` is the cell when the block
 //! enters block phase `p`. A cell of a buffer of `f32` cells is a float in all three
-//! (gpu/rfcs/0011): the float with the bits that the model has for the cell.
+//! (RFC 0011): the float with the bits that the model has for the cell.
 //!
 //! Nothing here is trusted. The clauses are the postcondition of a lemma about one block
 //! (`ensures__`), which Verus checks from what the model says a block did (`block_ran`):

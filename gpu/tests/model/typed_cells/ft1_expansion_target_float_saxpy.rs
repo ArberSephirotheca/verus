@@ -1,4 +1,4 @@
-// FT1  a target for the kernel syntax, written by hand (gpu/rfcs/0011): what the expansion is
+// FT1  a target for the kernel syntax, written by hand (RFC 0011): what the expansion is
 // to write for a kernel that computes with floats.
 //
 // The author writes the kernel as in CUDA, with the cells of the two buffers typed:

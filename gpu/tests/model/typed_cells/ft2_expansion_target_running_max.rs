@@ -1,4 +1,4 @@
-// FT2  a target for the kernel syntax, written by hand (gpu/rfcs/0011): a float kept in a
+// FT2  a target for the kernel syntax, written by hand (RFC 0011): a float kept in a
 // local across barriers, through a shared array of floats. It is the shape of the running row
 // maximum of an attention kernel: every tile is scaled, staged in shared memory, and folded
 // into a maximum that a thread keeps in a register.

@@ -1,4 +1,4 @@
-// A comparison of floats is a condition that the inference knows (stage 2 of gpu/rfcs/0011):
+// A comparison of floats is a condition that the inference knows (stage 2 of RFC 0011):
 // it has the name that the model gives the device's comparison, `flt(a, b)`, and no law. The
 // value of the store is chosen by two comparisons, and the host learns it in those terms:
 // `out[t] == if flt(hi, c) { hi } else { c }` with `c == if flt(x[t], lo) { lo } else { x[t] }`.

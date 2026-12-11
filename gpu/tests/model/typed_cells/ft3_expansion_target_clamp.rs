@@ -1,4 +1,4 @@
-// FT3  a target for the kernel syntax, written by hand (gpu/rfcs/0011, stage 2): a comparison
+// FT3  a target for the kernel syntax, written by hand (RFC 0011, stage 2): a comparison
 // of floats as a condition that the inference knows.
 //
 //   kernel fn clamp(lo: f32, hi: f32, x: &Buf<f32>, out: &Buf<f32>)

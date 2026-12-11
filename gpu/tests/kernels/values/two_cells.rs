@@ -1,4 +1,4 @@
-// Two stores of a thread to one buffer in one block phase (gpu/rfcs/0012): followed when
+// Two stores of a thread to one buffer in one block phase (RFC 0012): followed when
 // they are outside every loop and their indices differ by a constant, for then they are
 // stores to two cells. One name, `pairs::y_cell(b, t)`, asks `launch` about both cells of a
 // thread, and a cell that no thread stores to holds what it held.

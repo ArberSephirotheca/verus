@@ -166,7 +166,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
         let (n, ty) = (&p.name, &p.ty);
         match p.kind {
             // (whatever the type of its cells, a buffer is the model's `Buf`: a cell of
-            // floats is a view that the kernel declares, gpu/rfcs/0011)
+            // floats is a view that the kernel declares, RFC 0011)
             ParamKind::Buf => {
                 fields.push(quote!(pub #n: &'a Buf));
                 launch_params.push(quote!(#n: &'a Buf));
@@ -275,7 +275,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
     for (i, (clause, written)) in requires.iter().zip(kernel.requires.iter()).enumerate() {
         // A clause about what a buffer holds is a fact about the device's memory at the
         // launch: the model asks for the precondition of a kernel only of the runs that start
-        // from it (`launch_grid_v`), and so does the launch of the host (gpu/rfcs/0013).
+        // from it (`launch_grid_v`), and so does the launch of the host (RFC 0013).
         let block = quote! {
             l__.gdim == grid_dim && l__.bidx < grid_dim && l__.bdim == block_dim && l__.cdim == 1
         };
@@ -441,7 +441,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
         name
     );
 
-    // ---- values (gpu/rfcs/0007) ---------------------------------------------------------
+    // ---- values (RFC 0007) ---------------------------------------------------------
     // What the stores leave in memory, as the promise of every block phase, and what the
     // launch leaves on the device, as its postcondition. None of it is trusted.
     let mut value_fns = Vec::new();
@@ -587,7 +587,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             let p = format_ident!("{}", s.buf);
             let cell = format_ident!("{}_cell", s.buf);
             // The stores of a thread to this buffer (several of one block phase are stores
-            // to different cells, gpu/rfcs/0012): one name asks `launch` about the cells of
+            // to different cells, RFC 0012): one name asks `launch` about the cells of
             // all of them, and each has its lemma.
             let group: Vec<&Output> =
                 plan.outputs.iter().filter(|x| plan.stores[x.store].buf == s.buf).collect();
@@ -608,7 +608,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             // inside the lemma of the kernel type: about one block `l__`
             let stored_in = em.parse(&conj(&inside));
             // A cell of a buffer of floats that holds the bits of a float the kernel computed
-            // is stated as the float with its bits, and its value as a float (gpu/rfcs/0011).
+            // is stated as the float with its bits, and its value as a float (RFC 0011).
             // Bits that no operation on floats computed (a copy of another cell, an integer
             // read as a float) are stated as bits: that says more, and a host that reads
             // the cell as a float has the float of those bits.
@@ -828,7 +828,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             )));
         }
     }
-    // ---- the multiply-accumulates of the tensor cores (gpu/rfcs/0012) --------------------
+    // ---- the multiply-accumulates of the tensor cores (RFC 0012) --------------------
     // For each whose words the kernel states of every lane: the word of a thread, the
     // element of the result as the device's function of the words of the warp, the lemma
     // that the model's result is that, and in `mma_inv` what every lane supplies.

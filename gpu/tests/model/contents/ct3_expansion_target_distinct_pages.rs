@@ -1,4 +1,4 @@
-// CT3  a target for the kernel syntax, written by hand (gpu/rfcs/0013): two blocks do not
+// CT3  a target for the kernel syntax, written by hand (RFC 0013): two blocks do not
 // store to the same cell because the table has no page twice. It is checked against the
 // model as it is.
 //

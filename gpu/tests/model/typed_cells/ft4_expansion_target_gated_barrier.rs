@@ -1,4 +1,4 @@
-// FT4  a target for the kernel syntax, written by hand (gpu/rfcs/0011, stage 2): a barrier
+// FT4  a target for the kernel syntax, written by hand (RFC 0011, stage 2): a barrier
 // under a comparison of floats.
 //
 //   kernel fn gated_rotate(gain: f32, x: &Buf<f32>, out: &Buf<f32>)

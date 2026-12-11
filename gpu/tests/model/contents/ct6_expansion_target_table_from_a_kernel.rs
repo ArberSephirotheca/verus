@@ -1,4 +1,4 @@
-// CT6  a target for the kernel syntax, written by hand (gpu/rfcs/0013): one kernel writes
+// CT6  a target for the kernel syntax, written by hand (RFC 0013): one kernel writes
 // the table, and the next one requires a fact about it. It is checked against the model as
 // it is.
 //

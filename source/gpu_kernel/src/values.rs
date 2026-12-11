@@ -1,4 +1,4 @@
-//! What a kernel computes (gpu/rfcs/0007): from the stores of the body to the promise of
+//! What a kernel computes (RFC 0007): from the stores of the body to the promise of
 //! every block phase (`Protocol::next` of the model) and to what `launch` tells the host.
 //!
 //! The inference walks the body once more, with every load named by the memory it reads: a
@@ -92,7 +92,7 @@ pub struct Output {
     /// that the two closures are the same function.
     pub same: Vec<(Sym, Sym)>,
     /// The floats, over the device before the launch, that a store of the kernel stored as
-    /// their bits and a load read back as a float (gpu/rfcs/0011): for each the lemma calls
+    /// their bits and a load read back as a float (RFC 0011): for each the lemma calls
     /// the model's lemma that a float is the float of its bits.
     pub floats: Vec<Sym>,
 }
@@ -139,7 +139,7 @@ pub struct Plan {
     pub underived: Vec<(usize, NotFollowed)>,
     /// For the proof of an `ensures`: one per buffer the kernel stores to.
     pub transitions: Vec<Transition>,
-    /// The multiply-accumulates of the tensor cores (gpu/rfcs/0012), with what the kernel
+    /// The multiply-accumulates of the tensor cores (RFC 0012), with what the kernel
     /// says every lane supplies to each (`Mma::words`), from the walk for values.
     pub mmas: Vec<Mma>,
 }
@@ -702,7 +702,7 @@ pub fn plan(
             ));
         }
         // A value loaded from a buffer nobody stores to is the same for the whole launch, and
-        // the host knows it: the cell of the device before the launch (gpu/rfcs/0013). The
+        // the host knows it: the cell of the device before the launch (RFC 0013). The
         // other loaded values that the place of an access can mention are those of a buffer
         // the kernel stores to that a barrier or a collective depends on (above): what the
         // host knows of such a cell is not worked out here.
@@ -777,7 +777,7 @@ pub fn plan(
         };
         // Several stores of a thread in one block phase are followed if they are outside
         // every loop and their indices differ by a constant: they are stores to different
-        // cells, and the promise of the phase is one for each (gpu/rfcs/0012).
+        // cells, and the promise of the phase is one for each (RFC 0012).
         let apart = |o: &Store| -> bool {
             o.binders.is_empty()
                 && s.binders.is_empty()
@@ -1113,7 +1113,7 @@ mod tests {
             ),
             (
                 // (a value loaded from a buffer nobody stores to is followed there,
-                // gpu/rfcs/0013; this one is loaded from a buffer the kernel stores to)
+                // RFC 0013; this one is loaded from a buffer the kernel stores to)
                 "memory-dependent-access",
                 "a store to `y` whose index or condition depends on a loaded value that a barrier or a collective depends on",
                 "kernel fn k(g: &Buf, y: &Buf) {
@@ -1225,7 +1225,7 @@ mod tests {
             ),
             (
                 // (`x[idx[thread_idx()]]`, of two buffers nobody stores to, is followed:
-                // gpu/rfcs/0013)
+                // RFC 0013)
                 "store-value",
                 "a store to `y` whose value mentions a load at a loaded index from a buffer the kernel stores to or from a shared array",
                 "kernel fn k(idx: &Buf, x: &Buf, y: &Buf) {
@@ -1316,7 +1316,7 @@ mod tests {
 
     #[test]
     fn stores_of_a_thread_to_cells_a_constant_apart_are_followed() {
-        // gpu/rfcs/0012: outside every loop, in one block phase, the indices a nonzero
+        // RFC 0012: outside every loop, in one block phase, the indices a nonzero
         // constant apart. Each store has its clause of the postcondition.
         let a = analysed(
             "kernel fn k(x: &Buf, y: &Buf) {

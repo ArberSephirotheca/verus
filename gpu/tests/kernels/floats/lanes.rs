@@ -1,4 +1,4 @@
-// A float across the lanes of a warp (stage 2 of gpu/rfcs/0011). A shuffle moves 32 bits from
+// A float across the lanes of a warp (stage 2 of RFC 0011). A shuffle moves 32 bits from
 // one lane to another: of a float, its bits (`uint_as_float(shfl_xor(float_as_uint(v), 1))`
 // in the expansion). What the other lane sent is not followed, for a float as for an
 // integer: the kernel is checked for races and for the participation of every lane.

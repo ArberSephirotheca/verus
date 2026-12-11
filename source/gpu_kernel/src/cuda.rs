@@ -11,7 +11,7 @@
 //! printed as an `__assume` over 64-bit values, so that it means in C what it means in
 //! the specification.
 //!
-//! Floats (gpu/rfcs/0011): a buffer of `f32` cells is a `float *`, an operation on floats the
+//! Floats (RFC 0011): a buffer of `f32` cells is a `float *`, an operation on floats the
 //! C operator or the function of CUDA's `math.h` (`fmaxf`, `exp2f`, `log2f`), and the two
 //! conversions CUDA's `__uint_as_float` and `__float_as_uint`. A local without a type is a
 //! `float` if its initialiser is one by its form (`Printer::is_float`).

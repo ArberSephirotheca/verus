@@ -1,4 +1,4 @@
-// CT2  a target for the kernel syntax, written by hand (gpu/rfcs/0013): the keys of a
+// CT2  a target for the kernel syntax, written by hand (RFC 0013): the keys of a
 // product on the tensor cores are read through a page table, and the host learns a score
 // in terms of the key in the page that the table names. It is checked against the model as
 // it is.

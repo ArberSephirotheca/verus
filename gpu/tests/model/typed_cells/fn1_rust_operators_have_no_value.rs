@@ -9,7 +9,7 @@
 // about their results, not even that the same operands give the same result twice. So the
 // thread cannot show that it stores what the kernel promises for the cell, and the promise of
 // the phase fails. This is why the expansion of the kernel syntax has to write the model's
-// operations where the author writes an operator (gpu/rfcs/0011, FT1 next to this file).
+// operations where the author writes an operator (RFC 0011, FT1 next to this file).
 use crate::gpu::*;
 use vstd::prelude::*;
 

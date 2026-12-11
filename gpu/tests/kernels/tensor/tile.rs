@@ -1,4 +1,4 @@
-// One 16x16 tile of `S = C + Q * K^T` on the tensor cores (gpu/rfcs/0012): a block of one
+// One 16x16 tile of `S = C + Q * K^T` on the tensor cores (RFC 0012): a block of one
 // warp, and every lane fills its registers from the buffers by the layout of the fragments
 // (A and B as pairs of BF16 in a cell, C and D as floats). `q` holds Q by rows, `kt` holds
 // K by rows (B = K^T by columns), eight cells a row.

@@ -1,4 +1,4 @@
-// CT4  a target for the kernel syntax, written by hand (gpu/rfcs/0013): loop bounds loaded
+// CT4  a target for the kernel syntax, written by hand (RFC 0013): loop bounds loaded
 // from memory, and a clause that keeps them inside the buffer the loop reads. It is checked
 // against the model as it is.
 //

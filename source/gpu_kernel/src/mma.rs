@@ -1,4 +1,4 @@
-//! The multiply-accumulate of the tensor cores in a kernel body (`mma_bf16`, gpu/rfcs/0012).
+//! The multiply-accumulate of the tensor cores in a kernel body (`mma_bf16`, RFC 0012).
 //!
 //! What a lane receives depends on what the other 31 lanes of its warp supply. The model has
 //! the rule (`Thread::mma_bf16`): every lane proves the kernel's `mma_inv` of its own ten

@@ -1,4 +1,4 @@
-// FT5  a target for the kernel syntax, written by hand (gpu/rfcs/0011, stage 2): a float
+// FT5  a target for the kernel syntax, written by hand (RFC 0011, stage 2): a float
 // across the lanes of a warp.
 //
 //   kernel fn pair_sum(x: &Buf<f32>, out: &Buf<f32>)

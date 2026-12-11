@@ -1,4 +1,4 @@
-// TS1  a target for the kernel syntax, written by hand (gpu/rfcs/0012): one tensor-core
+// TS1  a target for the kernel syntax, written by hand (RFC 0012): one tensor-core
 // multiply-accumulate of a warp, with its value. It is checked against the model as it is:
 // the multiply-accumulate and its value rule are in the model already (RFC 0008).
 //
