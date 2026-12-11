@@ -10,7 +10,8 @@
 //   }
 // The loads of val are at indices that depend on what row holds; the only store is y[i].
 // (`j < nnz` is checked at run time: that the row pointers stay inside val is a fact about
-// the contents of memory, which a kernel has no way to require yet.)
+// the contents of memory. With a contract that says so there is no check:
+// ../contents/row_pointers.rs.)
 use crate::gpu::*;
 use vstd::prelude::*;
 

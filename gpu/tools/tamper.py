@@ -448,6 +448,30 @@ EXPERIMENTS = [
         ],
         "operand-inv",
     ),
+    (
+        "contents-not-asked",
+        "contents/entry_out_of_range.rs",
+        "the launch does not ask the host for the clause of the contract about what `pt` holds, so a host "
+        "whose table names a page that `kv` does not have passes the precondition of `launch`",
+        [
+            ("forall | l__: Launch | #![trigger Self::contract_5(l__, pt, kv, out)] !(l__.gdim == grid_dim && "
+             "l__.bidx < grid_dim && l__.bdim == block_dim && l__.cdim == 1 && starts_from(l__, *old(dev))) || "
+             "Self::contract_5(l__, pt, kv, out),", "true,", 1),
+        ],
+        "launch-contract",
+    ),
+    (
+        "contents-clause-weakened",
+        "contents/entry_out_of_range.rs",
+        "the clause of the contract about what `pt` holds is written one page weaker than the kernel says "
+        "it (`< 5`), in the contract and so in what the launch asks, so a host whose table names page 4 "
+        "passes the launch; the body loads through `pt` as the kernel does",
+        [
+            ("0 <= i < 8 ==> (launch.run.grid().stable(pt.id(), (i) as int)) < 4",
+             "0 <= i < 8 ==> (launch.run.grid().stable(pt.id(), (i) as int)) < 5", 1),
+        ],
+        "bounds",
+    ),
 ]
 
 

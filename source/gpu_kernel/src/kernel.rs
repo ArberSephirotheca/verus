@@ -116,6 +116,8 @@ missing! {
         "a copy whose destination is not a shared array of the kernel, or whose source is not a buffer argument"
     AsyncLoopForm "async-loop-form"
         "a copy operation in a loop with barriers that is not a `for v in lo..hi` loop outside every other loop"
+    StoredContents "stored-contents"
+        "a clause of the launch contract (`requires`) about a cell of a buffer that the kernel stores to"
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

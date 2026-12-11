@@ -427,6 +427,13 @@ mod tests {
                     }
                 }"
             }
+            Missing::StoredContents => {
+                "kernel fn k(x: &Buf)
+                    requires forall|i: int| 0 <= i < x.len() ==> x[i] < 1000,
+                {
+                    x[thread_idx()] = x[thread_idx()] + 1;
+                }"
+            }
         }
     }
 
@@ -2519,5 +2526,178 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
             twin
         );
         assert!(twin.contains("f_to_bf16(a * bf16_to_f(x[threadIdx.x] >> 16))"), "{}", twin);
+    }
+
+    // ---- what a buffer holds, in the launch contract (gpu/rfcs/0013) ----------------------
+
+    const GATHER: &str = "kernel fn gather(pt: &Buf, kv: &Buf, out: &Buf)
+        requires
+            block_dim() == 64,
+            pt.len() == 8,
+            kv.len() == 32,
+            out.len() == 64,
+            forall|i: int| 0 <= i < 8 ==> pt[i] < 4,
+        {
+            let r = thread_idx() / 8;
+            let c = thread_idx() % 8;
+            out[thread_idx()] = kv[pt[r] * 8 + c];
+        }";
+
+    /// The text without its white space: a comparison that does not depend on how the tokens
+    /// are printed.
+    fn dense(s: &str) -> String {
+        s.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    #[test]
+    fn a_clause_about_a_cell_is_asked_of_what_the_device_holds() {
+        let (out, errors) = expansion(GATHER);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let out = dense(&out);
+        // the cell of the clause is the value that the cell has for the whole launch
+        assert!(
+            out.contains(&dense(
+                "forall|i: int| 0 <= i < 8 ==> (launch.run.grid().stable(pt.id(), (i) as int)) < 4"
+            )),
+            "{}",
+            out
+        );
+        // the launch asks for that clause, and for no other, of the runs that start from the
+        // device's memory
+        assert_eq!(out.matches("starts_from(l__,*old(dev))").count(), 1, "{}", out);
+        assert!(
+            out.contains(&dense(
+                "&& l__.cdim == 1 && starts_from(l__, *old(dev))) || Self::contract_4(l__, pt, kv, out)"
+            )),
+            "{}",
+            out
+        );
+        // the host reads the clause as the author wrote it
+        assert!(
+            out.contains(&dense(
+                "the kernel requires `forall | i: int | 0 <= i < 8 ==> pt[i] < 4`, and this launch"
+            )),
+            "{}",
+            out
+        );
+        // every load of the buffer is shown to be the value that the clause speaks of
+        assert!(out.contains(&dense("self.quiet__pt();")), "{}", out);
+    }
+
+    #[test]
+    fn a_load_that_nothing_else_names_still_gets_the_fact_of_the_contract() {
+        // the sum is computed in a loop, so the inference does not follow the value; that the
+        // addition does not overflow is the clause, about each load
+        let k = |clause: &str| {
+            format!(
+                "kernel fn k(n: u32, x: &Buf, y: &Buf)
+                    requires n <= x.len(), block_dim() <= y.len(), {}
+                {{
+                    let mut acc: u32 = 0;
+                    for j in 0..n {{
+                        acc = acc.wrapping_add(x[j] + 1);
+                    }}
+                    y[thread_idx()] = acc;
+                }}",
+                clause
+            )
+        };
+        let (with, errors) = expansion(&k("forall|i: int| 0 <= i < x.len() ==> x[i] < 1000,"));
+        assert!(errors.is_empty(), "{:?}", errors);
+        assert!(dense(&with).contains("self.quiet__x();"), "{}", with);
+        let (without, errors) = expansion(&k(""));
+        assert!(errors.is_empty(), "{:?}", errors);
+        assert!(!dense(&without).contains("self.quiet__x();"), "{}", without);
+        assert!(!without.contains("starts_from"), "{}", without);
+    }
+
+    #[test]
+    fn a_cell_of_floats_in_a_clause_is_a_float() {
+        let (out, errors) = expansion(
+            "kernel fn k(lo: f32, x: &Buf<f32>, y: &Buf<f32>)
+                requires block_dim() <= x.len(), block_dim() <= y.len(), flt(lo, #[trigger] x[0]),
+            {
+                y[thread_idx()] = x[thread_idx()];
+            }",
+        );
+        assert!(errors.is_empty(), "{:?}", errors);
+        assert!(
+            dense(&out).contains(&dense(
+                "flt(lo, #[trigger] f32_of_bits(launch.run.grid().stable(x.id(), (0) as int)))"
+            )),
+            "{}",
+            out
+        );
+    }
+
+    #[test]
+    fn a_clause_names_a_cell_of_a_block_by_the_launch() {
+        // the index of the cell is a launch query: one clause for every block
+        let (out, errors) = expansion(
+            "kernel fn k(table: &Buf, out: &Buf)
+                requires grid_dim() <= table.len(), block_dim() <= 16, 4096 <= out.len(),
+                    table[block_idx() as int] < 256,
+            {
+                out[table[block_idx()] * 16 + thread_idx()] = 1;
+            }",
+        );
+        assert!(errors.is_empty(), "{:?}", errors);
+        assert!(
+            dense(&out).contains(&dense(
+                "launch.run.grid().stable(table.id(), ((launch.bidx) as int) as int)"
+            )),
+            "{}",
+            out
+        );
+    }
+
+    #[test]
+    fn a_clause_about_a_buffer_that_is_not_the_launchs_is_refused() {
+        let refused = |src: &str| -> String {
+            let (_, errors) = expansion(src);
+            assert!(!errors.is_empty(), "accepted: {}", src);
+            errors.join("; ")
+        };
+        // a buffer that the kernel stores to: by name
+        let msg = refused(
+            "kernel fn k(x: &Buf)
+                requires block_dim() <= x.len(), forall|i: int| 0 <= i < x.len() ==> x[i] < 1000,
+            {
+                x[thread_idx()] = x[thread_idx()] + 1;
+            }",
+        );
+        assert!(msg.contains("(capability `stored-contents`)"), "{}", msg);
+        assert!(msg.contains("the kernel stores to `x`"), "{}", msg);
+        // the spelling of the body
+        let msg = refused(&GATHER.replace("pt[i] < 4", "old(pt)[i] < 4"));
+        assert!(msg.contains("a cell is written `pt[..]` there"), "{}", msg);
+        // a shared array
+        let msg = refused(
+            "kernel fn k(y: &Buf)
+                requires block_dim() <= 64, block_dim() <= y.len(), s[0] < 4,
+            {
+                let s = shared_buf(64);
+                s[thread_idx()] = 1;
+                sync_threads();
+                y[thread_idx()] = s[0];
+            }",
+        );
+        assert!(msg.contains("`s` is a shared array of the kernel"), "{}", msg);
+    }
+
+    #[test]
+    fn the_twin_has_a_clause_about_a_cell_as_a_comment() {
+        let tokens = preprocess(GATHER.parse().unwrap());
+        let items = verus_syn::parse2::<Items>(tokens).unwrap().0;
+        let k = parse_items(&items).remove(0).ok().unwrap();
+        let twin = cuda::emit(&k).ok().unwrap();
+        assert!(
+            twin.contains(
+                "// not a fact about the launch in C: forall | i: int | 0 <= i < 8 ==> pt[i] < 4\n"
+            ),
+            "{}",
+            twin
+        );
+        assert!(!twin.contains("__assume(pt"), "{}", twin);
     }
 }

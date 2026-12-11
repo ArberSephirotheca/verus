@@ -182,6 +182,17 @@ KBF2     rejected bf16/other_half.rs
 KBF3     verifies bf16/input.rs
 KBF4     rejected bf16/whole_word.rs
 KBF5     rejected bf16/no_round_trip.rs
+# ---- contents: what a buffer holds, in the launch contract (RFC 0013). A clause of `requires` names a cell of a buffer argument that the kernel never stores to (`pt[i]`): a fact about every load of it, and the host is asked for it at every launch, of what the device holds then. The bound of a load through a page table; a table without a page twice, by which two blocks do not race (the reference reports a race: DISAGREEMENTS.md); row pointers that stay inside the buffer a loop reads; the keys of a product on the tensor cores, with what the host learns; a table that one kernel writes and the next one requires a fact about
+KR1      verifies contents/gather.rs
+KR2      rejected contents/entry_out_of_range.rs
+KR3      rejected contents/clause_too_weak.rs
+KR4      verifies contents/distinct_pages.rs
+KR5      rejected contents/page_repeated.rs
+KR6      verifies contents/row_pointers.rs
+KR7      verifies contents/paged_keys.rs
+KR8      rejected contents/another_page.rs
+KR9      verifies contents/table_from_a_kernel.rs
+KR10     verifies contents/fact_at_every_load.rs
 # ---- unsupported: rejected by name (gpu/x capabilities)
 KU1      rejected unsupported/while_barrier.rs
 KU2      rejected unsupported/early_return.rs
@@ -189,3 +200,4 @@ KU3      rejected unsupported/nested_barrier_loops.rs
 KU4      rejected unsupported/float_le.rs
 KU5      rejected unsupported/float_reduce.rs
 KU6      rejected unsupported/buffer_of_other_cells.rs
+KU7      rejected unsupported/contents_of_a_stored_buffer.rs
