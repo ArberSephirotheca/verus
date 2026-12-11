@@ -618,7 +618,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             let cell_in = em.parse(&format!(
                 "{fo}after__.mem(self.{}.id(), {}){fc}",
                 s.buf,
-                inside(&s.index)
+                inside(&o.index)
             ));
             let value_in = em.parse(&if float_cell {
                 inside(&as_float)
@@ -742,7 +742,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             let clause = |mem: &str| -> (String, String, String) {
                 (
                     plain(conj(&host), mem),
-                    plain(host(&s.index), mem),
+                    plain(host(&o.index), mem),
                     plain(
                         if float_cell {
                             host(&as_float)
@@ -784,7 +784,9 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             {
                 continue;
             }
-            let guards = |x: &Store, mem: &str| -> String {
+            // (the stores to the buffer are those of `group`: each has its output, with its
+            // index and its conditions over the device before the launch)
+            let guards = |x: &Output, mem: &str| -> String {
                 if x.guards.is_empty() {
                     "true".to_string()
                 } else {
@@ -795,7 +797,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             // is to cell `i__`
             let elsewhere = |mem: &str| -> String {
                 let named = format!("Self::{cell}(b__, t__) && b__ < grid_dim && t__ < block_dim");
-                match all.as_slice() {
+                match group.as_slice() {
                     [x] => format!(
                         "{named} && ({}) ==> {} != i__",
                         guards(x, mem),

@@ -472,6 +472,29 @@ EXPERIMENTS = [
         ],
         "bounds",
     ),
+    (
+        "gather-through-another-row",
+        "contents/gather_from_another_page.rs",
+        "a gather through a page table is said to take the page of its row from the entry two rows on: "
+        "the value of the store to `out`, the lemma for its cell and the postcondition of the launch all "
+        "name that entry of the table, so the host's claim of the value in the other page follows; the "
+        "body loads through the entry of its row, and its proof that the thread leaves the promised value "
+        "is left out",
+        [
+            ("pub open spec fn val_2(&self, l: Launch, tid: nat) -> u32 { l.run.grid().stable(self.kv.id(), ((8int * "
+             "(l.run.grid().stable(self.pt.id(), ((tid as int) / 8int)) as int))",
+             "pub open spec fn val_2(&self, l: Launch, tid: nat) -> u32 { l.run.grid().stable(self.kv.id(), ((8int * "
+             "(l.run.grid().stable(self.pt.id(), ((((tid as int) / 8int) + 2int) % 8int)) as int))", 1),
+            ("mem0__.mem(self.pt.id(), ((t__ as int) / 8int))",
+             "mem0__.mem(self.pt.id(), ((((t__ as int) / 8int) + 2int) % 8int))", 1),
+            ("(*old(dev)).mem(pt.id(), ((t__ as int) / 8int))",
+             "(*old(dev)).mem(pt.id(), ((((t__ as int) / 8int) + 2int) % 8int))", 1),
+            ("mem0__.mem(pt.id(), ((t__ as int) / 8int))",
+             "mem0__.mem(pt.id(), ((((t__ as int) / 8int) + 2int) % 8int))", 1),
+            ("implies self.next(l__, 0, 0, buf__, i__, th__.leaves(buf__, i__),) by {", "implies true by {", 1),
+        ],
+        "values",
+    ),
 ]
 
 

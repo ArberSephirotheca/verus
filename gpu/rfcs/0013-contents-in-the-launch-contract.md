@@ -3,11 +3,13 @@
 Status: accepted by the maintainer (2026-12-10), with the three choices as recommended: a
 cell is written `pt[i]`; only a buffer argument that the kernel never stores to can be
 named, and a clause about another buffer is refused by name; a kernel that is race free
-because of a clause is recorded as an intended difference from the reference. Stage 1 is in
-the expansion (`source/gpu_kernel`): the cases are `gpu/tests/kernels/contents` (`KR1` to
-`KR10`) and `KU7`. Nothing changed in the trusted model. The targets that were written by
-hand before the build stay as items of the model (`CT1` to `CT6`, `CTN1` to `CTN5` in
-`gpu/tests/model/contents`). This file keeps what was decided and what is not built.
+because of a clause is recorded as an intended difference from the reference. Both stages
+are in the expansion (`source/gpu_kernel`): the clause (stage 1), and what the host learns
+about a store whose value, index or condition was loaded through such a buffer (stage 2).
+The cases are `gpu/tests/kernels/contents` (`KR1` to `KR14`) and `KU7`. Nothing changed in
+the trusted model. The targets that were written by hand before the build stay as items of
+the model (`CT1` to `CT6`, `CTN1` to `CTN5` in `gpu/tests/model/contents`). This file keeps
+what was decided and what is not built.
 
 ## The question
 
@@ -142,6 +144,69 @@ own business:
   and the launch of the kernel that loads through the table is accepted. No cell of the
   table is uploaded: the two kernels and the host are checked as one program.
 
+## What the host learns
+
+A buffer that the kernel never stores to holds, during the whole launch, what the device held
+before it. So what a thread loaded from it is, for the host, a cell of the device before the
+launch, and the postcondition of the generated `launch` is written with those cells. That
+covers the value of a store, its index and its condition, and a loaded value that is itself
+the index of a load.
+
+The value. A gather through a page table:
+
+```rust
+kernel fn gather(pt: &Buf, kv: &Buf, out: &Buf)
+    requires
+        grid_dim() <= 2,
+        block_dim() == 64,
+        pt.len() == 8,
+        kv.len() == 4 * 8,
+        out.len() == 2 * 64,
+        forall|i: int| 0 <= i < 8 ==> pt[i] < 4,
+{
+    let r = thread_idx() / 8;
+    let c = thread_idx() % 8;
+    out[block_idx() * 64 + thread_idx()] = kv[pt[r] * 8 + c];
+}
+```
+
+Its launch says, for thread `t` of block `b`, with `old(dev)` the device before the launch:
+
+```
+final(dev).mem(out.id(), b * 64 + t)
+    == old(dev).mem(kv.id(), old(dev).mem(pt.id(), t / 8) * 8 + t % 8)
+```
+
+In `KR1` the host puts row 1 in page 3 and the value 77 in cell 5 of that page, and after
+the launch it reads 77 from the cell of thread 13 of block 1, which has row 1 and column 5:
+
+```rust
+dev.upload(&kv, 3 * 8 + 5, 77);
+gather::launch(&mut dev, 2, 64, &pt, &kv, &out);
+assert(gather::out_cell(1, 13));
+let v = dev.download(&out, 64 + 13);
+assert(v == 77);
+```
+
+A host that claims the value it put in page 1 is rejected (`KR11`). In `KR9` the table was
+written by another kernel, and the host reads the result of the gather through it.
+
+The index. In `KR4` block `b` stores into the page that `table[b]` names. The launch says
+that the cell `old(dev).mem(table.id(), b) * 16 + t` holds `t`, and that a cell of `out`
+which is that cell for no thread of no block holds what it held. The host of `KR4` reads the
+5 that thread 5 of block 1 stored into its page, and the 9 that it had put into a page that
+its table does not name. A host that claims a cell of a block's page to be as it was is
+rejected (`KR12`).
+
+The condition. In `KR13` thread `t` loads an index and stores `x[j]` only if `j < n`. The
+launch says what the cell of the thread holds if `old(dev).mem(idx.id(), t) < n`, and that
+the cell is as it was otherwise. A host that gives a thread an index that `x` does not have
+and claims that it stored all the same is rejected (`KR14`).
+
+Not followed, as before: a store whose index or condition depends on a value loaded from a
+buffer that the kernel stores to, and a load at a loaded index from such a buffer or from a
+shared array. What the host knows of such a cell depends on when the thread loaded it.
+
 ## Why nothing new is trusted
 
 The model asks for the precondition of a kernel only of the runs that start from the
@@ -162,6 +227,14 @@ stores to, either: in `CTN3` (written by hand, the generator refuses it) the ker
 to the table, passes a barrier and loads through the table. The value of the clause is not
 what that load returns, and the kernel is rejected at the load of `kv`.
 
+What the host learns is a postcondition of the generated `launch`, proved in the expansion
+from what the model says of a launch that ran: the run started from the device's memory, so
+the value that a cell nobody stores to has during the launch is the cell of the device
+before it. A third experiment plays a generator that follows a gather through the wrong
+entry of the table, in the value of the store, in the lemma for its cell and in the
+postcondition, so that a wrong claim of the host would follow: it is rejected where the
+model asks a thread to leave the value that the kernel promises.
+
 ## Rejected
 
 | Case | What | Rejected where |
@@ -170,17 +243,22 @@ what that load returns, and the kernel is rejected at the load of `kv`.
 | `KR3` | the clause is `pt[i] <= 4` | the load of `kv` (bounds) |
 | `KR5` | the host's table for `KR4` names a page twice | the launch, by the clause |
 | `KR8` | the host claims the score against the key of another page | the host's assertion |
+| `KR11` | the host of `KR1` claims the value that it put in another page | the host's assertion |
+| `KR12` | the host of `KR4` claims that a cell of a block's page is as it was | the host's assertion |
+| `KR14` | the host of `KR13` claims a store by a thread whose index is out of range | the host's assertion |
 | `KU7` | the clause is about a buffer that the kernel stores to | the expansion, by name |
 
 ## The reference
 
 The twin prints a clause that C cannot say as a comment, as it does for a clause about a
 length, and the reference does not ask about bounds. Where a clause is why an access is in
-bounds, the two agree, verdict and events (`KR1`, `KR6`, `KR10`). For the twin of `KR4` the
-reference reports a race: nothing tells it that two entries of the table differ. That is the
-row `KR4` of `gpu/tests/kernels/DISAGREEMENTS.md`, of class *intended*. `KR7` has no twin
-(tensor cores), and of the two kernels of `KR9` the verdicts are compared and the events are
-not, as for every case with two kernels.
+bounds, the two agree, verdict and events (`KR1`, `KR6`, `KR10`, `KR13`). For the twin of
+`KR4` the reference reports a race: nothing tells it that two entries of the table differ.
+That is the row `KR4` of `gpu/tests/kernels/DISAGREEMENTS.md`, of class *intended*. `KR7`
+has no twin (tensor cores), and of the two kernels of `KR9` the verdicts are compared and
+the events are not, as for every case with two kernels. What a launch leaves in memory is
+not a question the reference has: where only a claim of the host fails (`KR11`, `KR12`,
+`KR14`), the port checks more.
 
 ## Decided
 
@@ -196,11 +274,11 @@ not, as for every case with two kernels.
 
 ## Not built
 
-- Stage 2: what the host learns about a plain store whose value or index was loaded through
-  a table. The kernels of `KR1` and `KR4` are checked for safety, and their launches say
-  nothing about `out`: the inference does not follow such a store. Where the loaded cells
-  are operands of the tensor cores it does (`KR7`). Closing that gap needs no new syntax.
 - A clause about a buffer that the kernel stores to (point 2 above).
+- What the host learns where a loaded index or condition comes from a buffer that the
+  kernel stores to, or where a table is first staged in shared memory (above).
+- A value that a loop adds up from loaded cells (the row sums of `KR6`): the inference does
+  not know a value computed in a loop, and the launch of that kernel says nothing about `y`.
 
 ## Not in this RFC
 
