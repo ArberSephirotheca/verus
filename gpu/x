@@ -25,6 +25,9 @@ STALE = (
     'echo "source/gpu_kernel or source/builtin_macros is newer than the built Verus: run gpu/x build" >&2; exit 1; fi; '
     'else echo "note: no Verus built in this tree; using VERUS=$VERUS (it does not see changes under source/)"; fi'
 )
+# A step prints its summary line, and before it the lines of what failed (a run on another
+# machine has nothing else to go by).
+FAILED_ITEMS = " | grep -E 'MISMATCH|^---- [0-9]'"
 STEPS = {
     "lint": ("static checks (gpu/tools/lint.py: what each one enforces is in its --help)",
              "python3 gpu/tools/lint.py && python3 gpu/tools/lint.py --self-test && python3 gpu/x plan --self-test"),
@@ -36,18 +39,19 @@ STEPS = {
     "events": ("self-test of the evaluator that runs protocols on concrete launches",
                "python3 gpu/tools/events.py --self-test"),
     "kernels": ("every case in the kernel syntax: verdict and blamed obligation",
-                "gpu/tests/kernels/run.sh | tail -1"),
+                "gpu/tests/kernels/run.sh" + FAILED_ITEMS),
     "conform": ("every case against the RECORDED reference: twin, verdict class, events",
-                "python3 gpu/tools/conform.py --self-test && python3 gpu/tools/conform.py check | tail -1"),
+                "python3 gpu/tools/conform.py --self-test && python3 gpu/tools/conform.py check "
+                "| grep -vE '^[A-Za-z0-9]+ +(agree|LISTED|no-twin|unsupported) +reference='"),
     "tamper": ("expansions edited the way a wrong inference would be are rejected by the model",
-               "python3 gpu/tools/tamper.py | tail -1"),
+               "python3 gpu/tools/tamper.py | grep -vE '^[a-z0-9-]+ +rejected |^ +lie: '"),
     "example": ("host code and kernels together",
                 "python3 gpu/tools/check.py EX1 verifies gpu/examples/engine_slice.rs"),
     "reference": ("the reference itself, run again on every twin (needs faial-subgroup built)",
                   "python3 gpu/tools/oracle.py --self-test && python3 gpu/tools/conform.py verify-record | tail -3 && "
                   "python3 gpu/tools/conform.py benchmark --check"),
     "model": ("the kernels written by hand against the trusted model",
-              "gpu/tests/model/run.sh | tail -1"),
+              "gpu/tests/model/run.sh" + FAILED_ITEMS),
     "pass": ("the participation pass: its tests and the reproductions of its audit",
              "(cd source && source ../tools/activate && vargo test --release -p rust_verify_test --test warp_participation 2>&1 "
              "| { grep -E '^test result|FAILED' || true; }; test \"${PIPESTATUS[0]}\" -eq 0) && gpu/docs/participation/audit/check.sh"),
@@ -171,8 +175,8 @@ def find_items(what):
 COMMANDS = [
     ("build", "", "build Verus and the gpu-kernel tool (needed after any change under source/)"),
     ("lint", "[--base REF] [CHECK ...]", "static checks, seconds; `gpu/x lint --help` says what each enforces"),
-    ("fast", "", "the fast tier: " + " ".join(FAST)),
-    ("full", "", "the full tier: the fast tier and " + " ".join(FULL[len(FAST):])),
+    ("fast", "[--dry-run]", "the fast tier: " + " ".join(FAST)),
+    ("full", "[--dry-run]", "the full tier: the fast tier and " + " ".join(FULL[len(FAST):])),
     ("changed", "[--base REF] [--dry-run]", "the steps that the files changed since REF call for (default REF: origin/gpu)"),
     ("step", "NAME ...", "run steps by name"),
     ("check", "ID|FILE ... [verifies|rejected]", "check items by ID or file, with the reasons (an unregistered FILE needs the expectation)"),
@@ -209,13 +213,13 @@ def main(argv):
                   "(cd source && cargo build --release -p verus_gpu_kernel)")
     if cmd == "lint":
         return subprocess.call([PY, os.path.join(TOOLS, "lint.py")] + args)
-    if cmd == "fast":
-        code = run_steps(FAST)
-        print("\nfast tier: %s" % ("OK" if code == 0 else "FAILED"))
-        return code
-    if cmd == "full":
-        code = run_steps(FULL)
-        print("\nfull tier: %s" % ("OK" if code == 0 else "FAILED"))
+    if cmd in ("fast", "full"):
+        if [a for a in args if a != "--dry-run"]:
+            raise SystemExit("gpu/x %s takes no argument but --dry-run" % cmd)
+        dry = "--dry-run" in args
+        code = run_steps(FAST if cmd == "fast" else FULL, dry=dry)
+        if not dry:
+            print("\n%s tier: %s" % (cmd, "OK" if code == 0 else "FAILED"))
         return code
     if cmd == "step":
         unknown = [a for a in args if a not in STEPS]
