@@ -155,7 +155,7 @@ KC8      rejected copies/peer_load_no_barrier.rs
 KC9      rejected copies/tiles_reuse_early.rs
 KC10     rejected copies/long_flight.rs
 KC11     rejected copies/conditional_commit.rs
-# ---- tensor: the multiply-accumulate of the tensor cores (`mma_bf16`, RFC 0012) on registers that the kernel fills. Checked: every lane of a complete warp executes it, and every lane supplies what the kernel says every lane supplies; outside loops the host learns an element of the result as the device's function of a row, a column and a cell. No twin: the reference reads `mma_sync` on `wmma` fragments, not registers that a kernel fills itself
+# ---- tensor: the multiply-accumulate of the tensor cores (`mma_bf16`, RFC 0012) on registers that the kernel fills. Checked: every lane of a complete warp executes it, and every lane supplies what the kernel says every lane supplies; the host learns an element of the result as the device's function of a row, a column and a cell, also when the register is an accumulator over the iterations of a loop (a function of the iteration, by recursion) and when a register was staged in shared memory by another thread in the phase before. No twin: the reference reads `mma_sync` on `wmma` fragments, not registers that a kernel fills itself
 KM1      verifies tensor/tile.rs
 KM2      rejected tensor/tile_other_row.rs
 KM3      rejected tensor/short_warp.rs
@@ -167,6 +167,12 @@ KM8      verifies tensor/elements.rs
 KM9      verifies tensor/looped.rs
 KM10     verifies tensor/two_warps.rs
 KM11     rejected tensor/exit_before.rs
+KM12     verifies tensor/looped_tiles.rs
+KM13     rejected tensor/looped_one_round_less.rs
+KM14     verifies tensor/staged.rs
+KM15     rejected tensor/staged_by_half.rs
+KM16     verifies tensor/looped_scaled.rs
+KM17     verifies tensor/looped_two.rs
 # ---- unsupported: rejected by name (gpu/x capabilities)
 KU1      rejected unsupported/while_barrier.rs
 KU2      rejected unsupported/early_return.rs

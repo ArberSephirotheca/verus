@@ -2053,20 +2053,20 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
             ),
             Some(vec![true, true])
         );
-        // not in a loop: the store of its result is then a store of a value that is not known
-        let a = analysed(&tile(
-            "",
-            &format!("let mut d = acc; for i in 0..4 {{ d = mma_bf16(d, a, b); }} {}", store),
-        ));
-        assert_eq!(a.inferred.values.as_ref().err().map(|w| w.code()), Some("store-value"));
-        // not a word loaded from the buffer that the kernel stores to: a lane cannot say
-        // what another lane loaded
-        let a = analysed(&tile(
-            "",
-            &format!(
-                "let z = [s[thread_idx()], acc[1], acc[2], acc[3]]; let d = mma_bf16(z, a, b); {}",
-                "s[thread_idx()] = d[0];"
+        // a word loaded from the buffer that the kernel stores to, before the store: the cell
+        // as it is when the block starts
+        assert_eq!(
+            stated(
+                "",
+                "let z = [s[thread_idx()], acc[1], acc[2], acc[3]]; let d = mma_bf16(z, a, b); s[thread_idx()] = d[0];"
             ),
+            Some(vec![true])
+        );
+        // not in a loop, unless it accumulates into its own C (below): the store of its
+        // result is then a store of a value that is not known
+        let a = analysed(&tile(
+            "",
+            &format!("let mut d = acc; for i in 0..4 {{ d = mma_bf16(acc, a, b); }} {}", store),
         ));
         assert_eq!(a.inferred.values.as_ref().err().map(|w| w.code()), Some("store-value"));
         // not a word by an operation that the inference does not follow
@@ -2086,13 +2086,197 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         // model's
         let (text, errors) = expansion(&tile(
             "",
-            &format!("let mut d = acc; for i in 0..4 {{ d = mma_bf16(d, a, b); }} {}", store),
+            &format!("let mut d = acc; for i in 0..4 {{ d = mma_bf16(acc, a, b); }} {}", store),
         ));
         assert!(errors.is_empty(), "{:?}", errors);
         let text = squeezed(&text);
         assert!(text.contains("WarpEv::Mma"), "{}", text);
-        assert!(text.contains("d=th__.mma_bf16(d,a,b);"), "{}", text);
+        assert!(text.contains("d=th__.mma_bf16(acc,a,b);"), "{}", text);
         assert!(!text.contains("mma_0_word"), "{}", text);
+    }
+
+    #[test]
+    fn an_accumulator_in_a_loop_is_stated_for_every_iteration() {
+        let src = tile(
+            "",
+            "let mut d = acc; for i in 0..4 { d = mma_bf16(d, a, b); } s[g * 8 + 2 * t] = d[0];",
+        );
+        let a = analysed(&src);
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let m = &plan.mmas[0];
+        let acc = m.acc.as_ref().expect("the register is an accumulator");
+        assert_eq!((acc.reg.as_str(), acc.init.len()), ("d", 4));
+        assert_eq!((acc.lo.as_int(), acc.end.as_int()), (Some(0), Some(4)));
+        // in an iteration the lane supplies the bits of its register as C
+        let words = m.words.as_ref().expect("what the lanes supply is stated");
+        assert!(text(&a, &words[6]).contains("Self::mma_0_acc("), "{}", text(&a, &words[6]));
+        // after the loop the register is what the function says of the variable's last value
+        assert_eq!(
+            text(&a, &plan.stores[0].value),
+            "(f32_to_bits((Self::mma_0_acc(|i__: int| (l.run.grid().stable(q.id(), i__)), |i__: int| (l.run.grid().stable(kt.id(), i__)), |i__: int| (l.run.grid().stable(c.id(), i__)), 4int, (((tid as int)) as nat), 0))) as int)"
+        );
+        let (text, errors) = expansion(&src);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text = squeezed(&text);
+        let sig = "q:spec_fn(int)->u32,kt:spec_fn(int)->u32,c:spec_fn(int)->u32,";
+        for part in [
+            format!("specfnmma_0_ab({sig}v__:int,tid__:nat,slot__:nat)->u32"),
+            format!("specfnmma_0_init({sig}tid__:nat,e__:nat)->f32"),
+            format!("specfnmma_0_acc({sig}v__:int,tid__:nat,e__:nat)->f32decreasesv__-0int,0int"),
+            format!("specfnmma_0_word({sig}v__:int,tid__:nat,slot__:nat)->u32"),
+            format!("specfnmma_0_d({sig}v__:int,warp__:nat,r__:int,j__:int)->f32decreasesv__-0int,2int"),
+            "prooffnmma_0_kept(&self,l:Launch,v:int,pos:nat,warp:nat,r:int,j:int)".to_string(),
+            // the lemma is about one iteration, at its place in the schedule of the warp
+            "requires0int<=v<4int,pos==((2int*(vasint))+1int),".to_string(),
+            // which iteration a position of the schedule belongs to
+            "letv__:int=0int+((posasint)-1int)/2int;(1int<=(posasint)&&((posasint)-1int)%2int==0&&v__<4int)==>v==Self::mma_0_word(".to_string(),
+            // the loop keeps the register, and the instruction is given the iteration
+            "d@[0]==(Self::mma_0_acc(".to_string(),
+            "d@[3]==(Self::mma_0_acc(".to_string(),
+            "letghostmma_p__".to_string(),
+            "self.mma_0_kept(mma_l__".to_string(),
+        ] {
+            assert!(text.contains(&part), "{} is not in {}", part, text);
+        }
+    }
+
+    #[test]
+    fn when_a_register_is_an_accumulator() {
+        // (which instructions say what the lanes supply, and which are accumulators)
+        let found = |params: &str, rest: &str| {
+            let a = analysed(&tile(params, rest));
+            let plan = a.inferred.values.as_ref().ok()?;
+            Some(plan.mmas.iter().map(|m| (m.words.is_some(), m.acc.is_some())).collect::<Vec<_>>())
+        };
+        let store = "s[g * 8 + 2 * t] = d[0];";
+        let looped = |params: &str, before: &str, head: &str, body: &str| {
+            found(params, &format!("let mut d = acc; {} {} {{ {} }} {}", before, head, body, store))
+        };
+        let yes = Some(vec![(true, true)]);
+        assert_eq!(looped("", "", "for i in 0..4", "d = mma_bf16(d, a, b);"), yes);
+        // the operands of an iteration may be loaded in it, at cells of the iteration; the
+        // bounds may be parameters, the loop under a condition that the block agrees on
+        assert_eq!(
+            looped(
+                ", n: u32, on: bool",
+                "if on {",
+                "for i in 1..n",
+                "let a2 = [q[i * 128 + g * 8 + t], a[1], a[2], a[3]]; d = mma_bf16(d, a2, b); }"
+            ),
+            yes
+        );
+        // the register may be used in the loop, and after it as the C of another instruction
+        assert_eq!(
+            found(
+                "",
+                "let mut d = acc; let mut z = 0.0; for i in 0..4 { z = d[1]; d = mma_bf16(d, a, b); }
+                 let e = mma_bf16(d, a, b); s[g * 8 + 2 * t] = e[0];"
+            ),
+            Some(vec![(true, true), (true, false)])
+        );
+        // not: the body changes the register elsewhere, or an element of it
+        let no = |r: Option<Vec<(bool, bool)>>| r.is_none() || r == Some(vec![(false, false)]);
+        assert!(no(looped("", "", "for i in 0..4", "d = mma_bf16(d, a, b); d[0] = 0.0;")));
+        assert!(no(looped("", "", "for i in 0..4", "d = mma_bf16(d, a, b); d = acc;")));
+        // not: the instruction is in a loop inside the loop (under a condition in the loop
+        // it is not accepted at all: the iterations then differ in their collectives)
+        assert!(no(looped("", "", "for i in 0..4", "for j in 0..2 { d = mma_bf16(d, a, b); }")));
+        // not: its C is another register, or its A depends on the register
+        assert!(no(looped("", "", "for i in 0..4", "d = mma_bf16(acc, a, b);")));
+        assert!(no(looped(
+            "",
+            "",
+            "for i in 0..4",
+            "let a2 = [float_as_uint(d[0]), a[1], a[2], a[3]]; d = mma_bf16(d, a2, b);"
+        )));
+        // not: what the register holds before the loop is not known
+        assert!(no(found(
+            ", n: u32",
+            &format!(
+                "let mut d = acc; d[0] = uint_as_float(n ^ 1); for i in 0..4 {{ d = mma_bf16(d, a, b); }} {}",
+                store
+            )
+        )));
+    }
+
+    #[test]
+    fn a_word_from_a_cell_that_another_thread_stored_is_what_that_thread_stored() {
+        let staged = |stage: &str, load: &str| {
+            format!(
+                "kernel fn staged(q: &Buf, kt: &Buf, c: &Buf<f32>, s: &Buf<f32>) {{
+                    let sq = shared_buf(32);
+                    {stage}
+                    sync_threads();
+                    let g = thread_idx() / 4;
+                    let t = thread_idx() % 4;
+                    let a = [{load}, q[(g + 8) * 8 + t], q[g * 8 + t + 4], q[(g + 8) * 8 + t + 4]];
+                    let b = [kt[g * 8 + t], kt[g * 8 + t + 4]];
+                    let acc = [c[g * 8 + 2 * t], c[g * 8 + 2 * t + 1], c[(g + 8) * 8 + 2 * t], c[(g + 8) * 8 + 2 * t + 1]];
+                    let d = mma_bf16(acc, a, b);
+                    s[g * 8 + 2 * t] = d[0];
+                }}"
+            )
+        };
+        // thread `31 - L` stores what lane `L` loads after the barrier
+        let src = staged("sq[thread_idx()] = q[thread_idx() + 5];", "sq[31 - thread_idx()]");
+        let a = analysed(&src);
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let m = &plan.mmas[0];
+        let words = m.words.as_ref().expect("what the lanes supply is stated");
+        // the word is what that thread loaded from `q`
+        assert_eq!(
+            text(&a, &words[0]),
+            "(l.run.grid().stable(q.id(), (36int - (tid as int))) as int)"
+        );
+        assert_eq!(m.origins.len(), 1);
+        let o = &m.origins[0];
+        assert_eq!((o.buf.as_str(), o.bp), ("sq", 0));
+        assert_eq!(text(&a, &o.thread), "(31int - (tid as int))");
+        // the body shows it: the phase of the store is over, the thread executes the store
+        // and is alone with the cell
+        let (text, errors) = expansion(&src);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text = squeezed(&text);
+        let site = o.site;
+        for part in [
+            "th__.left_phase(Ghost(0asnat),Ghost(self.sq.id()),Ghost((31int-(th__@.tidasint))));"
+                .to_string(),
+            format!("self.wr_{site}(mma_l__"),
+            format!("self.alone_{site}(mma_l__"),
+        ] {
+            assert!(text.contains(&part), "{} is not in {}", part, text);
+        }
+        // not followed back: two stores to the array in that phase, a store in a loop, a
+        // store at an index that is not `e + thread_idx()`, a store two phases back
+        let stated = |stage: &str, load: &str| {
+            let a = analysed(&staged(stage, load));
+            a.inferred.values.as_ref().ok().map(|p| p.mmas[0].words.is_some())
+        };
+        let load = "sq[31 - thread_idx()]";
+        assert_eq!(stated("sq[thread_idx()] = q[thread_idx() + 5];", load), Some(true));
+        for stage in [
+            "if thread_idx() < 16 { sq[thread_idx()] = 1; } else { sq[thread_idx()] = 2; }",
+            "for i in 0..1 { sq[thread_idx() + i] = 1; }",
+            "sq[thread_idx() / 2] = 1;",
+            "sq[thread_idx()] = 1; sync_threads();",
+        ] {
+            assert_ne!(stated(stage, load), Some(true), "{}", stage);
+        }
+    }
+
+    #[test]
+    fn a_parameter_may_have_the_name_of_a_launch_in_the_expansion() {
+        let (text, errors) = expansion(
+            "kernel fn k(l: u32, x: &Buf, out: &Buf) requires l <= 4 { out[thread_idx()] = x[thread_idx()] + l; }",
+        );
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text = squeezed(&text);
+        // the launch that the contract is asked of does not hide the parameter
+        assert!(
+            text.contains("forall|l__:Launch|#![triggerSelf::contract_0(l__,l,x,out)]"),
+            "{}",
+            text
+        );
     }
 
     #[test]

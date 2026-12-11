@@ -292,9 +292,9 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
         ));
         launch_requires.push(quote! {
             #![verifier::custom_err(#msg)]
-            forall|l: Launch| #![trigger Self::#f(l #(, #param_names)*)]
-                !(l.gdim == grid_dim && l.bidx < grid_dim && l.bdim == block_dim && l.cdim == 1)
-                    || Self::#f(l #(, #param_names)*),
+            forall|l__: Launch| #![trigger Self::#f(l__ #(, #param_names)*)]
+                !(l__.gdim == grid_dim && l__.bidx < grid_dim && l__.bdim == block_dim && l__.cdim == 1)
+                    || Self::#f(l__ #(, #param_names)*),
         });
     }
 
@@ -673,7 +673,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                     param_prefix: "self.",
                 };
                 for (ck, ch) in closures(tk).iter().zip(closures(th).iter()) {
-                    if sym::template_has(ck, sym::STABLE) {
+                    if sym::template_has(ck, sym::STABLE) || sym::template_has(ck, sym::AT) {
                         steps.push_str(&format!(
                             "assert(({}) =~= ({})); ",
                             sym::expand(ck, ak, &names),
@@ -836,70 +836,106 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
         let mut said: Vec<String> = Vec::new();
         for m in &plan.mmas {
             let Some(words) = &m.words else { continue };
-            let sig = Sig::of(kernel, m.id, words);
+            let sig = match &m.acc {
+                Some(acc) => Sig::looped(kernel, m.id, &words[..6], acc),
+                None => Sig::of(kernel, m.id, words),
+            };
             let line = m.span.start().line;
             let params: Vec<TokenStream> = sig
                 .params()
                 .iter()
                 .map(|(n, ty)| format!("{}: {}", n, ty).parse().expect("a parameter"))
                 .collect();
-            let word = format_ident!("{}", sig.item("word"));
-            let word_body = em.parse(&sig.word_body(words));
-            let doc = format!(
-                " Word `slot__` of what thread `tid__` supplies to the multiply-accumulate at line {} of the kernel: registers 0 to 3 of A, 4 and 5 of B, and in 6 to 9 the bits of its four elements of C. A buffer is a function of the cell.",
-                line
-            );
-            mma_fns.push(quote! {
-                #[doc = #doc]
-                pub open spec fn #word(#(#params,)* tid__: nat, slot__: nat) -> u32 {
-                    #word_body
-                }
-            });
-            for (what, last, ty, body) in sig.layout() {
-                let f = format_ident!("{}", sig.item(what));
-                let last: TokenStream = last.parse().expect("parameters");
-                let ty = format_ident!("{}", ty);
-                let body = em.parse(&body);
-                let doc = match what {
-                    "d" => {
-                        " Element (r__, j__) of what that multiply-accumulate computes in warp `warp__`: the device's function of row r__ of A, column j__ of B and C[r__][j__], each taken from the lane and the register that hold it (PTX's layout of the fragments)."
-                    }
-                    "a" => " Element (r__, k__) of its A: one half of a register of a lane.",
-                    "b" => " Element (k__, j__) of its B: one half of a register of a lane.",
-                    _ => " Element (r__, j__) of its C: the float whose bits a lane supplies.",
+            for item in sig.items(words, m.acc.as_ref(), line) {
+                let f = format_ident!("{}", sig.item(item.what));
+                let last: TokenStream = item.last.parse().expect("parameters");
+                let ty = format_ident!("{}", item.ty);
+                let decreases: TokenStream = match &item.decreases {
+                    Some(d) => format!("decreases {}", d).parse().expect("what decreases"),
+                    None => TokenStream::new(),
                 };
+                let body = em.parse(&item.body);
+                let doc = &item.doc;
                 mma_fns.push(quote! {
                     #[doc = #doc]
-                    pub open spec fn #f(#(#params,)* warp__: nat, #last) -> #ty {
+                    pub open spec fn #f(#(#params,)* #last) -> #ty
+                        #decreases
+                    {
                         #body
                     }
                 });
             }
             let (prefix, args) = sig.prefix();
             let prefix = sym::expand(&prefix, &args, &names);
-            let pos = match m.pos.as_int() {
-                Some(k) => k.to_string(),
-                None => format!("(({}) as nat)", sym::verus(&m.pos, &names)),
-            };
             let guards: Vec<String> = m.guards.iter().map(|g| sym::verus(g, &names)).collect();
             let when: Vec<Expr> = guards.iter().map(|g| em.parse(g)).collect();
-            let all = em.parse(&format!(
-                "forall|lane: nat, slot: nat| lane < 32 && slot < 10 ==> self.mma_inv(l, warp, {pos}, lane, slot, #[trigger] l.run.mma_operand(warp, {pos}, lane, slot))"
-            ));
-            let computed = em.parse(&format!(
-                "mma_d(l.run, warp, {pos}, r, j) == Self::{}({prefix}warp, r, j)",
-                sig.item("d")
-            ));
-            let proof = em.parse(&sig.kept_proof(&prefix, &pos));
+            let also: String = guards.iter().map(|g| format!(" && {}", g)).collect();
             let kept = format_ident!("{}", sig.item("kept"));
             let doc = format!(
                 " Every lane of the warp supplied what `mma_inv` says (the model gives this to a lane after the instruction): the device then computed `{}`.",
                 sig.item("d")
             );
+            let Some(acc) = &m.acc else {
+                let pos = match m.pos.as_int() {
+                    Some(k) => k.to_string(),
+                    None => format!("(({}) as nat)", sym::verus(&m.pos, &names)),
+                };
+                let all = em.parse(&format!(
+                    "forall|lane: nat, slot: nat| lane < 32 && slot < 10 ==> self.mma_inv(l, warp, {pos}, lane, slot, #[trigger] l.run.mma_operand(warp, {pos}, lane, slot))"
+                ));
+                let computed = em.parse(&format!(
+                    "mma_d(l.run, warp, {pos}, r, j) == Self::{}({prefix}warp, r, j)",
+                    sig.item("d")
+                ));
+                let proof = em.parse(&sig.kept_proof(&prefix, &pos));
+                mma_fns.push(quote! {
+                    #[doc = #doc]
+                    pub proof fn #kept(&self, l: Launch, warp: nat, r: int, j: int)
+                        requires
+                            0 <= r < 16,
+                            0 <= j < 8,
+                            #(#when,)*
+                            #all,
+                        ensures
+                            #computed,
+                    #proof
+                });
+                said.push(format!(
+                    "(pos == {pos}{also} ==> v == Self::{}({prefix}warp * 32 + lane, slot))",
+                    sig.item("word")
+                ));
+                continue;
+            };
+            // An accumulator: the same of the iteration in which the loop variable is `v`,
+            // where the warp is at position `pos`. The positions of two iterations are
+            // `step` apart, so the position says which iteration it is.
+            let of_v = |_: usize| "v".to_string();
+            let at_v = Names {
+                launch: "l",
+                tid: "(warp * 32)",
+                warp: Some("warp"),
+                var: &of_v,
+                param_prefix: "self.",
+            };
+            let (lo, end) = (sym::verus(&acc.lo, &names), sym::verus(&acc.end, &names));
+            let first = sym::verus(&m.pos.subst(acc.binder, &acc.lo), &names);
+            let step = sym::var_coeff(&m.pos, acc.binder).unwrap_or(1);
+            let range = em.parse(&format!("{lo} <= v < {end}"));
+            let place = em.parse(&format!("pos == {}", sym::verus(&m.pos, &at_v)));
+            let all = em.parse(
+                "forall|lane: nat, slot: nat| lane < 32 && slot < 10 ==> self.mma_inv(l, warp, pos, lane, slot, #[trigger] l.run.mma_operand(warp, pos, lane, slot))",
+            );
+            let computed = em.parse(&format!(
+                "mma_d(l.run, warp, pos, r, j) == Self::{}({prefix}v, warp, r, j)",
+                sig.item("d")
+            ));
+            let proof = em.parse(&sig.kept_proof(&format!("{prefix}v, "), "pos"));
             mma_fns.push(quote! {
                 #[doc = #doc]
-                pub proof fn #kept(&self, l: Launch, warp: nat, r: int, j: int)
+                pub proof fn #kept(&self, l: Launch, v: int, pos: nat, warp: nat, r: int, j: int)
                     requires
+                        #range,
+                        #place,
                         0 <= r < 16,
                         0 <= j < 8,
                         #(#when,)*
@@ -908,9 +944,8 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                         #computed,
                 #proof
             });
-            let when: String = guards.iter().map(|g| format!(" && {}", g)).collect();
             said.push(format!(
-                "(pos == {pos}{when} ==> v == Self::{}({prefix}warp * 32 + lane, slot))",
+                "({{ let v__: int = {lo} + ((pos as int) - {first}) / {step}int; ({first} <= (pos as int) && ((pos as int) - {first}) % {step}int == 0 && v__ < {end}{also}) ==> v == Self::{}({prefix}v__, warp * 32 + lane, slot) }})",
                 sig.item("word")
             ));
         }
