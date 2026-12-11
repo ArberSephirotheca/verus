@@ -4,13 +4,15 @@ Status: accepted by the maintainer (2026-12-10), with all six choices as propose
 is a fixed-size array, the instruction is `mma_bf16(c, a, b)`, `launch` states an element of
 a result as `NAME::mma_K_d(..)`, several stores of one thread to one buffer are followed
 when the cells differ, the conversions between `f32` and BF16 enter the trusted model as
-proposed and without a law, and BF16 is the only 16-bit format. Stage 1 is in the expansion
-(`source/gpu_kernel`); the cases are `gpu/tests/kernels/tensor` and
-`gpu/tests/kernels/values/two_cells.rs`, and the target that was written by hand is an item
-of the model with its two rejected variants (`TS1`, `TSN1`, `TSN2`). The conversions are in
-the model (`gpu/lib/gpu.rs`, `gpu/ASSUMPTIONS.md`), with their items in
-`gpu/tests/model/bf16`. This file keeps what is not built, and four points where the build
-differs from the accepted text, which are the maintainer's to confirm.
+proposed and without a law, and BF16 is the only 16-bit format. Stages 1 and 2 are in the
+expansion (`source/gpu_kernel`); the cases are `gpu/tests/kernels/tensor` and
+`gpu/tests/kernels/values/two_cells.rs`, and the target that was written by hand for stage 1
+is an item of the model with its two rejected variants (`TS1`, `TSN1`, `TSN2`). The
+conversions are in the model (`gpu/lib/gpu.rs`, `gpu/ASSUMPTIONS.md`), with their items in
+`gpu/tests/model/bf16`. The maintainer confirmed the four points where stage 1 differs from
+the accepted text (2026-12-10); they are part of the description below. This file keeps what
+is not built, and the points where stage 2 differs from the accepted text, which are the
+maintainer's to confirm.
 
 ## What is built
 
@@ -88,7 +90,11 @@ a number: PTX leaves the order of the sixteen additions and their rounding open.
   local of the thread like a `u32`: it is not a buffer, has no footprint and cannot race.
   The inference follows it element by element: an array literal, `[e; N]`, a copy of
   another register, an element read or assigned at a literal index (`d[0]`,
-  `acc[1] = x`, `acc[1] += x` for floats), and what a branch leaves in it.
+  `acc[1] = x`, `acc[1] += x` for floats), and what a branch leaves in it. An array used in
+  another way (an index that is not a literal, a method) is accepted, and its elements are
+  then values that the inference does not know. `[e; N]` is written out by the expansion as
+  an array literal of N copies: the model allows a kernel the operations of the device only,
+  and Rust's repeat expression is a function of `vstd` for Verus.
 - **The instruction** is `mma_bf16(c, a, b)`, the model's name and its order of operands, and
   its result is the lane's fragment of `C + A * B`.
 - **The contract** has to give complete warps (here `block_dim() == 32`): the model allows
@@ -101,18 +107,23 @@ may have left (`tensor/lane_guarded.rs`, `tensor/exit_before.rs`).
 ### What is checked, and what the host learns
 
 Every kernel with the instruction is checked for safety: every lane of a complete warp
-executes it at the same place of the schedule, and no access races. That holds in a loop
-too (`tensor/looped.rs`), and whatever the registers hold.
+executes it at the same place of the schedule, and no access races. That holds wherever the
+instruction is and whatever the registers hold (`tensor/looped_scaled.rs`).
 
 The host learns an element of a result where the instruction says what every lane supplies.
-It does when it is outside every loop, under conditions that every thread takes alike and
-the inference knows, and each of its ten words is a value that a lane can state of another
-lane:
+It does when it is under conditions that every thread takes alike and the inference knows,
+outside every loop or as the accumulator of a loop (below), and each of its ten words is a
+value that a lane can state of another lane:
 
 - a load from a buffer that no thread stores to, at an index of the lane,
 - a parameter, a literal, and an operation on such values (`tensor/elements.rs`),
 - an element of the result of an earlier instruction that says what every lane supplies,
-  and a float computed from one (`tensor/chained.rs`).
+  and a float computed from one (`tensor/chained.rs`),
+- a load, in the first block phase, from a buffer argument that the kernel stores to: the
+  cell as the block finds it when it starts, which for the host is the cell of the device
+  before the launch (`tensor/in_place.rs`, which is `s += q * kt`),
+- a load from a cell that has its value from a store of another thread in the block phase
+  before (below).
 
 Then the expansion has, for instruction `K` of the kernel:
 
@@ -127,19 +138,168 @@ Then the expansion has, for instruction `K` of the kernel:
    of row r of A, column j of B and C[r][j] (`mma_K_a`, `mma_K_b`, `mma_K_c`), each element
    read from the lane and the register that hold it. One lemma per instruction
    (`mma_K_kept`) shows that the model's `mma_d` is `mma_K_d` once every lane kept
-   `mma_inv`. If the generator had the layout wrong, this lemma would fail.
+   `mma_inv`. If the generator had the layout wrong, this lemma would fail. (The layout in
+   `mma_K_a` and `mma_K_b` is written with the register computed directly, not as the
+   model's `i / 2` and `i % 2` of an element number: that is cheaper in a host's proof.)
 3. **The values of the stores.** Element `e` of the result of the thread is `mma_K_d` at
    the row and the column that PTX gives the lane (`mma_row`, `mma_col` of the model). The
    promise of the phase and the postcondition of `launch` follow as for any stored float.
 
+The names that the expansion owns in these functions and in the quantifiers of `launch` end
+in `__` (`tid__`, `slot__`, `warp__`, `r__`, `j__`, `l__`), so that a parameter of the kernel
+named `tid`, `warp`, `r`, `j` or `l` is not taken for one of them.
+
 Otherwise the result is a value that the inference does not know: the kernel is checked for
-safety, and `gpu/x followed` says `store-value` for a store of it (`tensor/in_place.rs`,
-where C is loaded from the buffer that the result is stored to, and `tensor/looped.rs`).
+safety, and `gpu/x followed` says `store-value` for a store of it (`tensor/looped_scaled.rs`,
+whose loop halves an element of the register after each instruction).
+
+### An accumulator in a loop
+
+A product over a dimension that is longer than one tile is a loop that adds one tile per
+iteration into the same register (`tensor/looped_tiles.rs`):
+
+```rust
+kernel fn tiles(q: &Buf, kt: &Buf, s: &Buf<f32>, n: u32, on: bool)
+    requires grid_dim() == 1, block_dim() == 32, n <= 8,
+        q.len() == 128 * 8, kt.len() == 64 * 8, s.len() == 128,
+{
+    let g = thread_idx() / 4;
+    let t = thread_idx() % 4;
+    let mut d = [0.0; 4];
+    if on {
+        for i in 0..n {
+            let a = [
+                q[i * 128 + g * 8 + t],
+                q[i * 128 + (g + 8) * 8 + t],
+                q[i * 128 + g * 8 + t + 4],
+                q[i * 128 + (g + 8) * 8 + t + 4],
+            ];
+            let b = [kt[i * 64 + g * 8 + t], kt[i * 64 + g * 8 + t + 4]];
+            d = mma_bf16(d, a, b);
+        }
+    }
+    s[g * 8 + 2 * t] = d[0];
+    s[g * 8 + 2 * t + 1] = d[1];
+}
+```
+
+What a lane supplies as C in iteration `i` is what the instruction gave it in iteration
+`i - 1`, which depends on what all the lanes supplied then. The author writes no invariant.
+The expansion defines the register as a function of the iteration, by recursion:
+
+```rust
+/// Element `e__` of what the register `d` of thread `tid__` holds at the head of the
+/// iteration in which the loop variable is `v__` (and after the loop, with the value the
+/// variable has then).
+pub open spec fn mma_0_acc(q: spec_fn(int) -> u32, kt: spec_fn(int) -> u32, v__: int, tid__: nat, e__: nat) -> f32
+    decreases v__ - 0int, 0int
+{
+    if v__ <= 0int {
+        Self::mma_0_init(q, kt, tid__, e__)           // what it held before the loop
+    } else {
+        Self::mma_0_d(q, kt, v__ - 1, tid__ / 32, mma_row(tid__ % 32, e__), mma_col(tid__ % 32, e__))
+    }
+}
+```
+
+The functions of the instruction take the iteration: `mma_0_ab(q, kt, v__, tid__, slot__)`
+is a register of A or B of a thread in iteration `v__`, `mma_0_word` is that or the bits of
+`mma_0_acc`, and `mma_0_d`, `mma_0_c` and `mma_0_acc` are defined by recursion on the
+iteration, of which Verus checks that it ends. The rest is as outside a loop, once per
+iteration:
+
+- `mma_inv` says, of the place of the schedule of the warp at which iteration `v__` has the
+  instruction, that every lane supplies `mma_0_word(.., v__, warp * 32 + lane, slot)`.
+- The loop keeps `d[e] == mma_0_acc(.., i, tid, e)` for the four elements, an invariant that
+  the expansion writes. From it every lane proves its ten words in every iteration, and
+  after the instruction `mma_0_kept`, which takes the iteration, gives it the next one.
+- After the loop the register is `mma_0_acc` at the value that the variable has then, and
+  that is what the stores and `launch` state: here
+  `if on { tiles::mma_0_acc(q before, kt before, n, t, e) } else { 0.0 }`.
+
+A register is such an accumulator when
+
+- `r = mma_bf16(r, a, b);` is a statement of the body of the loop itself, and nothing else
+  in the body assigns `r` or an element of it, or declares a local of that name;
+- the loop is a `for v in lo..hi` in no other loop, with bounds that every thread of the
+  block computes alike, under conditions that every thread takes alike and the inference
+  knows;
+- before the loop the register holds four floats that a lane can state of another lane;
+- the registers of A and B are, in every iteration, values that a lane can state of another
+  lane, in terms of the loop variable.
+
+Any other instruction in a loop is checked for safety only.
+
+The host unfolds the recursion one iteration at a time. For two tiles, lane 5 and its second
+element, which is element (1, 3):
+
+```rust
+/// Element (1, 3) of the product of tile `i`, added to `c`.
+pub open spec fn tile_1_3(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, i: int, c: f32) -> f32 {
+    mma_bf16_elem(1, 3, row(qm, i * 128, 1), row(km, i * 64, 3), c)
+}
+
+proof fn one_tile(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, i: int)
+    requires 0 <= i,
+    ensures tiles::mma_0_acc(qm, km, i + 1, 5, 1) == tile_1_3(qm, km, i, tiles::mma_0_acc(qm, km, i, 5, 1)),
+{
+    assert(Seq::new(16, |k: int| tiles::mma_0_a(qm, km, i, 0, 1, k)) =~= row(qm, i * 128, 1));
+    assert(Seq::new(16, |k: int| tiles::mma_0_b(qm, km, i, 0, k, 3)) =~= row(km, i * 64, 3));
+}
+
+// in the host, after `tiles::launch(&mut dev, 1, 32, &q, &kt, &s, 2, true)`:
+proof {
+    one_tile(qm, km, 0);
+    one_tile(qm, km, 1);
+}
+assert(r == tile_1_3(qm, km, 1, tile_1_3(qm, km, 0, 0.0f32)));
+```
+
+For a number of iterations that is not a literal the host's lemma is an induction
+(`tensor/looped.rs`). A host that claims one round less than the loop has is rejected
+(`tensor/looped_one_round_less.rs`).
+
+### A register staged in shared memory
+
+```rust
+let sq = shared_buf(32);
+let m = 31 - thread_idx();
+sq[thread_idx()] = q[(m / 4) * 8 + m % 4];
+sync_threads();
+let g = thread_idx() / 4;
+let t = thread_idx() % 4;
+let a = [sq[31 - thread_idx()], q[(g + 8) * 8 + t], q[g * 8 + t + 4], q[(g + 8) * 8 + t + 4]];
+```
+
+What lane `L` finds in `sq[31 - L]` after the barrier is not something another lane could
+state from the launch alone. The inference follows the cell back: it has its value from the
+one store to `sq` of the block phase before, whose index is `thread_idx()`, so from thread
+`31 - L`, and that thread stored a cell of `q`. The word is stated as that cell of `q`, and
+`sq` does not occur in the functions of the instruction: for the host the kernel is
+`tensor/tile.rs` (`tensor/staged.rs`).
+
+The body shows it of the lane's own word before the instruction: the phase of the store is
+over, so the cell is what the kernel promised of that phase if one thread stored to it (the
+model's `left_phase`); the thread `31 - L` is a thread of the block and executes the store;
+and no other thread may store to the cell (the race lemma of the store). If only half of the
+block stores, the second of these fails, and the kernel is rejected at the instruction with
+a message that says so (`tensor/staged_by_half.rs`).
+
+A cell is followed back when the buffer has one store in the block phase before the one of
+the load, that store is outside every loop and not an asynchronous copy, its index is
+`e + thread_idx()` with `e` the same for the block, its value is one the inference knows,
+and the phases are constants. What that thread stored may again be such a cell.
+
+### A lie of the generator
 
 A lie of the generator about these is rejected by the model, not by a generated lemma
 (`gpu/tools/tamper.py`, the experiments whose names begin with `mma-`): registers 1 and 2 of
-A exchanged in `mma_0_word` and in everything derived from it (`operand-inv`), and a schedule
-of the warp that has a barrier where the body has the instruction (`participation`).
+A exchanged in `mma_0_word` and in everything derived from it (`operand-inv`); a schedule of
+the warp that has a barrier where the body has the instruction (`participation`); the
+register of an accumulator declared to hold, after an iteration, the lane's elements of the
+result in the reverse order (`operand-inv`); a loop of four rounds followed as one of five
+(`values`); and a staged register declared as what the lane itself stored, not the thread
+of the cell (`operand-inv`).
 
 ### Several stores of one thread to one buffer
 
@@ -147,10 +307,12 @@ A lane stores four elements. The values are followed when the stores of a thread
 in one block phase are outside every loop and their indices differ by a constant that is not
 zero (`values/two_cells.rs`). `NAME::BUF_cell(b, t)` asks `launch` about all the cells that
 thread `t` of block `b` stores to in `BUF`, and a cell that no thread stores to holds what it
-held. The rule decides which kernels are followed, not what is trusted: an expansion that
-follows two stores to one cell as stores to two is rejected by the model, at the promise of
-the thread (`values`; the experiment `two-stores-one-cell`). A load, in a later phase, from a shared array that a thread stored to several times in
-one phase is not followed yet (`load-origin`).
+held; in the expansion there is a lemma for each store (`BUF_holds_SITE`). A kernel outside
+the rule has the reason `several-stores`. The rule decides which kernels are followed, not
+what is trusted: an expansion that follows two stores to one cell as stores to two is
+rejected by the model, at the promise of the thread (`values`; the experiment
+`two-stores-one-cell`). A load, in a later phase, from a shared array that a thread stored
+to several times in one phase is not followed yet (`load-origin`).
 
 ### What the host has to do
 
@@ -163,40 +325,42 @@ lemma of their own every case passes with less than half of it. An author who wa
 every host the lemma states the matrix view once, in an `ensures` of the kernel with its
 proof (RFC 0007, kind B).
 
-## Where the build differs from the accepted text
+## Where stage 2 differs from the accepted text
 
-1. **Which stores are followed.** Accepted: several stores of a thread to one buffer are
-   followed "when Verus shows the cells to differ". Built: the inference decides when to
-   try, by the rule above (one block phase, outside loops, indices a nonzero constant
-   apart), and a kernel outside it has the reason `several-stores` as before. Verus still
-   checks the promise of every store. One case of the suite is followed that was not:
-   `faial/racy_mutation.rs`, which is rejected for its race as before.
-2. **A register is not refused by a name.** The text gave three forms (an array literal, a
-   literal index, an assigned element). The inference follows the forms listed above; an
-   array used in another way (an index that is not a literal, a method) is accepted as
-   before this RFC, and its elements are then values that are not known. No capability was
-   added to `gpu/x capabilities`. `[e; N]` is written out by the expansion as an array
-   literal of N copies, because the model allows a kernel the operations of the device
-   only, and Rust's repeat expression is a function of `vstd` for Verus.
-3. **The names in the expansion.** The parameters that the expansion owns end in `__`
-   (`tid__`, `slot__`, `warp__`, `r__`, `j__`), so that a parameter of the kernel named
-   `tid`, `warp`, `r` or `j` is not taken for one of them. With several stores to a buffer there is a lemma for each
-   (`BUF_holds_SITE`), where `TS1` has one; the name for the host is one, as accepted. The
-   layout in `mma_K_a` and `mma_K_b` is written with the register computed directly, not as
-   the model's `i / 2` and `i % 2` of an element number: that is cheaper in a host's proof,
-   and `mma_K_kept` shows it to be the model's.
-4. **More than stage 1.** The result of an instruction as an operand of a later one, a float
-   computed from a result, and the instruction under a condition that every thread takes
-   alike (`tensor/flagged.rs`) were listed for stage 2 or not at all. Outside loops they
-   came with the mechanism and are built.
+1. **No invariant is written for an accumulator.** Accepted: the result of an earlier
+   multiply-accumulate in a loop, "with an invariant on the register as in RFC 0007, kind
+   C". Built: the expansion defines the register as a function of the iteration and writes
+   the invariant itself. An invariant `local == e` of the author needs an expression for the
+   register in the kernel's terms, and the register is the device's function applied once
+   per iteration to what all the lanes supply: the only expression for it is the function
+   that the expansion generates.
+2. **Which loops.** The accepted text says "in a loop". Built: the accumulator as described
+   above (a statement of the body of a `for` loop that is in no other loop, the register
+   changed by nothing else). Several accumulators in one loop are each followed
+   (`tensor/looped_two.rs`); an operand computed from the result of an instruction of the
+   same loop is not.
+3. **Which cells of shared memory.** Accepted: "a cell of shared memory that another thread
+   stored in an earlier phase". Built: the phase before, through one store at an index
+   `e + thread_idx()`, as described above. A thread that stores several cells of the array,
+   a store in a loop, a copy, and staging inside the loop of an accumulator are not
+   followed. The same is done for a buffer argument that is stored to in the phase before,
+   which no case of the suite has.
+4. **A cell of the buffer that the kernel stores to.** Built for a load in the first block
+   phase, where the cell is what the launch found, and after a barrier by point 3.
+5. **The names in the expansion.** New: `mma_K_ab`, `mma_K_init`, `mma_K_acc`. The functions
+   of an accumulator take the iteration (`v__`) after the buffers and the parameters, and
+   its `mma_K_kept` takes the iteration and the place in the schedule of the warp. The
+   launch of a generated quantifier is `l__`: a kernel with a parameter named `l` did not
+   expand to something Verus accepts before.
 
 ## Not built
 
-2. Operands that a lane cannot state of another lane from the launch alone: a cell of shared
-   memory that another thread stored in an earlier phase, a cell of the buffer that the
-   kernel stores to, and the result of an earlier multiply-accumulate in a loop (an
-   accumulator over the chunks of a head dimension, `acc = mma_bf16(acc, a, b)`, with an
-   invariant on the register as in RFC 0007, kind C).
+2. Of stage 2: an instruction in a loop that is not an accumulator as above (its result
+   stored or put into another register in the iteration, a register that the loop changes
+   in another way as well, a loop in a loop, a `while`), and a staged register that is not
+   from one store `e + thread_idx()` of the phase before. The second is the shape of a
+   kernel that fetches its tiles into shared memory in a loop, and belongs with the fetch
+   of a tile (RFC 0010, stage 3). Such kernels are checked for safety.
 3. The conversions in a body (`f_to_bf16`, `bf16_to_f` are in the model and not in the
    kernel syntax), and 16-bit output.
 

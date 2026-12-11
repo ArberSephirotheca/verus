@@ -12,6 +12,12 @@
 //!  - `mma_K_kept`: the proof that the model's `mma_d` is `mma_K_d` once every lane kept
 //!    `mma_inv`.
 //!
+//! An instruction in a loop that accumulates into the register it takes as C
+//! (`r = mma_bf16(r, a, b)`, `Acc`) has these for every iteration: they take the value of the
+//! loop variable, and what the register holds at the head of an iteration is a function
+//! defined by recursion on it (`mma_K_acc`): before the first iteration what the register
+//! held before the loop (`mma_K_init`), then the result of the iteration before.
+//!
 //! They are functions of the kernel type without `self`: the buffers are functions of the
 //! cell, so that the same text serves in the kernel (the cells as every thread of the
 //! launch loads them) and in `launch` (the cells of the device before).
@@ -38,18 +44,71 @@ pub struct Mma {
     pub guards: Vec<Sym>,
     /// What the thread supplies in its ten registers (registers 0 to 3 of A, 4 and 5 of B,
     /// then the bits of its four elements of C), if the inference can state it of every
-    /// lane: the instruction is outside every loop and each word is a function of the
-    /// launch and the thread. `None`: the instruction is checked for safety only, and what
-    /// it returns is a value the inference does not know.
+    /// lane: each word is a function of the launch and the thread, and the instruction is
+    /// outside every loop or an accumulator in one (`acc`). `None`: the instruction is
+    /// checked for safety only, and what it returns is a value the inference does not know.
     pub words: Option<Vec<Sym>>,
+    /// The instruction is `r = mma_bf16(r, a, b)` in a loop. Its words are then stated for
+    /// every iteration: the six of A and B may mention the loop variable, and the four of C
+    /// are the bits of what the register holds at the head of the iteration.
+    pub acc: Option<Acc>,
+    /// For the inference alone: the six words of A and B, if it knows them, whether or not
+    /// the words of the instruction are stated.
+    pub ab: Option<Vec<Sym>>,
+    /// The cells that a word was loaded from and that a thread of the block stored in the
+    /// block phase before: the word is stated as what that thread stored, and the body
+    /// shows of each cell that it holds that.
+    pub origins: Vec<Origin>,
+}
+
+/// A cell that the thread of a multiply-accumulate loads a word from, in a block phase that
+/// is not the first, and the store of the block phase before that the cell has its value
+/// from: the one store to the buffer in that phase, by the thread whose index is the cell.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Origin {
+    pub buf: String,
+    /// The cell, for the thread of the instruction.
+    pub index: Sym,
+    /// The block phase of the store.
+    pub bp: i128,
+    /// The write site of the store.
+    pub site: usize,
+    /// The thread that stores to the cell there.
+    pub thread: Sym,
+}
+
+/// A register that a loop accumulates into: `r = mma_bf16(r, a, b)` is a statement of the
+/// loop's body, and nothing else in the body changes `r`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Acc {
+    /// The register.
+    pub reg: String,
+    /// The variable of the loop (`Sym::Var`): a `for v in lo..hi` outside every other loop.
+    pub binder: usize,
+    /// The first value of the variable, and its value after the last iteration (`lo` again
+    /// if the loop does not run). The same for every thread of the block.
+    pub lo: Sym,
+    pub end: Sym,
+    /// What the register holds before the loop: four floats.
+    pub init: Vec<Sym>,
 }
 
 /// Can a word be stated of any lane? It is then a function of the launch and of the thread:
-/// loads from buffers nobody stores to, parameters, literals, the thread and the launch, and
-/// the result of an earlier instruction that has such words itself.
+/// loads from buffers nobody stores to, parameters, literals, the thread and the launch, the
+/// result of an earlier instruction that has such words itself, and a cell as it is when
+/// the block starts (`Sym::At` in block phase 0: of a buffer argument that the kernel
+/// stores to, what the device held before the launch).
 pub fn expressible(s: &Sym) -> bool {
+    expressible_in(s, None)
+}
+
+/// The same of a word of an instruction in the loop of variable `var`, stated for every
+/// iteration: it may mention that variable.
+pub fn expressible_in(s: &Sym, var: Option<usize>) -> bool {
     !s.mentions(&|x| match x {
-        Sym::BlockLoad(..) | Sym::WarpLoad(..) | Sym::At(..) | Sym::Mem(..) | Sym::Var(_) => true,
+        Sym::BlockLoad(..) | Sym::WarpLoad(..) | Sym::Mem(..) => true,
+        Sym::At(_, _, bp) => bp.as_int() != Some(0),
+        Sym::Var(v) => Some(*v) != var,
         Sym::Spec(template, _) => !template.starts_with("Self::mma_"),
         _ => false,
     })
@@ -96,29 +155,89 @@ impl Dim {
 }
 
 /// What the functions of one instruction take before the thread or the warp: the buffers
-/// nobody stores to that a word mentions, each as a function of the cell, then the scalar
-/// parameters and the dimensions of the launch that a word mentions.
+/// that a word mentions, each as a function of the cell (a buffer nobody stores to as every
+/// thread of the launch loads it, a buffer the kernel stores to as it is when the block
+/// starts), then the scalar parameters and the dimensions of the launch that a word
+/// mentions.
 #[derive(Clone, Debug)]
 pub struct Sig {
     pub id: usize,
     bufs: Vec<String>,
+    /// Those of `bufs` that the kernel stores to.
+    entry: BTreeSet<String>,
     scalars: Vec<(String, Scalar)>,
     dims: Vec<Dim>,
+    /// An accumulator in a loop: the functions that are about one iteration take the value
+    /// of the loop variable (`v__`) after these.
+    pub looped: bool,
 }
 
 /// The variable of the closures that stand for a buffer.
 const CELL: &str = "i__";
 
+/// Cell `i__` of a buffer inside a template: as every thread of the launch loads it, or
+/// (`entry`: a buffer the kernel stores to) as it is when the block starts.
+fn cells(buf: &str, entry: bool) -> String {
+    if entry {
+        format!("{}{}({CELL}, 0, 0)", sym::AT, buf)
+    } else {
+        format!("{}{}({CELL})", sym::STABLE, buf)
+    }
+}
+
+/// The closure that stands for the buffer argument `buf`, which the kernel stores to, in
+/// the template of a result (`Sig::prefix`), and the one that the host has for it: the
+/// cells when the block starts are the cells of the device before the launch.
+pub fn entry_closures(buf: &str) -> (String, String) {
+    (
+        format!("|{CELL}: int| ({})", cells(buf, true)),
+        format!("|{CELL}: int| ({}{}({CELL}))", sym::BEFORE, buf),
+    )
+}
+
+/// Inside the functions of an instruction a buffer is a function of the cell, whichever of
+/// the two it is: a cell when the block starts is printed like a cell every thread loads.
+fn at_entry(s: &Sym) -> Sym {
+    s.replace(&|x| match x {
+        Sym::At(b, i, bp) if bp.as_int() == Some(0) => Some(Sym::Load(b.clone(), i.clone())),
+        _ => None,
+    })
+}
+
+/// One of the specification functions of an instruction.
+pub struct Item {
+    /// `mma_K_WHAT`
+    pub what: &'static str,
+    /// Its parameters after the signature's.
+    pub last: String,
+    pub ty: &'static str,
+    /// What decreases, of a function that is defined by recursion.
+    pub decreases: Option<String>,
+    pub body: String,
+    pub doc: String,
+}
+
 impl Sig {
     pub fn of(kernel: &Kernel, id: usize, words: &[Sym]) -> Sig {
         let (mut bufs, mut scalars, mut dims) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        let mut entry = BTreeSet::new();
         for w in words {
             w.walk(&mut |x| match x {
                 Sym::Load(b, _) => {
                     bufs.insert(b.clone());
                 }
+                Sym::At(b, _, _) => {
+                    bufs.insert(b.clone());
+                    entry.insert(b.clone());
+                }
                 // (the result of an earlier instruction: the buffers its words mention)
-                Sym::Spec(template, _) => bufs.extend(sym::template_cells(template, sym::STABLE)),
+                Sym::Spec(template, _) => {
+                    bufs.extend(sym::template_cells(template, sym::STABLE));
+                    for b in sym::template_cells(template, sym::AT) {
+                        bufs.insert(b.clone());
+                        entry.insert(b);
+                    }
+                }
                 Sym::Param(p) | Sym::Flag(p) | Sym::F(F::Param(p), _) => {
                     scalars.insert(p.clone());
                 }
@@ -134,7 +253,14 @@ impl Sig {
                 _ => {}
             });
         }
-        let mut sig = Sig { id, bufs: Vec::new(), scalars: Vec::new(), dims: Vec::new() };
+        let mut sig = Sig {
+            id,
+            bufs: Vec::new(),
+            entry,
+            scalars: Vec::new(),
+            dims: Vec::new(),
+            looped: false,
+        };
         for p in &kernel.params {
             let name = p.name.to_string();
             match &p.kind {
@@ -152,6 +278,15 @@ impl Sig {
         }
         sig.dims = dims.into_iter().collect();
         sig
+    }
+
+    /// Of an accumulator: what its six words of A and B, the register before the loop and
+    /// the first value of the loop variable mention.
+    pub fn looped(kernel: &Kernel, id: usize, ab: &[Sym], acc: &Acc) -> Sig {
+        let mut all: Vec<Sym> = ab.to_vec();
+        all.extend(acc.init.iter().cloned());
+        all.push(acc.lo.clone());
+        Sig { looped: true, ..Sig::of(kernel, id, &all) }
     }
 
     /// The name of one of the instruction's items: `mma_K_word`.
@@ -185,13 +320,14 @@ impl Sig {
     }
 
     /// The same as a template (`Sym::Spec`), with the values of its holes: a buffer is the
-    /// cells that every thread of the launch loads, a scalar and a dimension are holes. Hole
-    /// 0 is the thread, which the prefix does not use.
+    /// cells that every thread of the launch loads (of a buffer the kernel stores to: the
+    /// cells when the block starts), a scalar and a dimension are holes. Hole 0 is the
+    /// thread, which the prefix does not use.
     pub fn prefix(&self) -> (String, Vec<Sym>) {
         let mut text = String::new();
         let mut args = vec![Sym::Tid];
         for b in &self.bufs {
-            text.push_str(&format!("|{CELL}: int| ({}{}({CELL})), ", sym::STABLE, b));
+            text.push_str(&format!("|{CELL}: int| ({}), ", cells(b, self.entry.contains(b))));
         }
         for (p, kind) in &self.scalars {
             let k = args.len();
@@ -217,12 +353,27 @@ impl Sig {
         (text, args)
     }
 
+    /// The prefix, and after it the value `at` of the loop variable if there is one.
+    fn prefix_at(&self, at: Option<&Sym>) -> (String, Vec<Sym>) {
+        let (mut text, mut args) = self.prefix();
+        if let Some(at) = at {
+            text.push_str(&format!("{}{}, ", sym::HOLE, args.len()));
+            args.push(at.clone());
+        }
+        (text, args)
+    }
+
     /// Element `e` of the thread's fragment of the result: `mma_K_d` at the row and the
     /// column that PTX gives the lane. It is a value of the thread as the expression of a
     /// loop invariant is one (`Sym::Spec`): stated for another thread by putting that
     /// thread into the hole, and for the host by reading the buffers before the launch.
     pub fn result(&self, e: usize) -> Sym {
-        let (prefix, args) = self.prefix();
+        self.result_at(e, None)
+    }
+
+    /// The same of an accumulator, in the iteration in which the loop variable is `at`.
+    pub fn result_at(&self, e: usize, at: Option<&Sym>) -> Sym {
+        let (prefix, args) = self.prefix_at(at);
         let tid = format!("(({}0) as nat)", sym::HOLE);
         let template = format!(
             "Self::{d}({prefix}{tid} / 32, mma_row({tid} % 32, {e}), mma_col({tid} % 32, {e}))",
@@ -231,22 +382,54 @@ impl Sig {
         Sym::F(F::Kept, vec![Sym::Spec(template, args)])
     }
 
-    /// A word inside `mma_K_word`: over the parameters of that function, for thread `tid__`.
-    pub fn word_text(&self, w: &Sym) -> String {
-        // (a word mentions no loop variable)
-        let var = |v: usize| format!("v{}__", v);
-        let names = Names { launch: "l__", tid: "tid__", warp: None, var: &var, param_prefix: "" };
-        let mut t = sym::verus_u32(w, &names);
+    /// Element `e` of what the thread's register holds at the head of the iteration in
+    /// which the loop variable is `at` (after the loop: at its value then): `mma_K_acc`.
+    pub fn acc(&self, e: usize, at: &Sym) -> Sym {
+        let (prefix, args) = self.prefix_at(Some(at));
+        let template =
+            format!("Self::{}({prefix}(({}0) as nat), {e})", self.item("acc"), sym::HOLE);
+        Sym::F(F::Kept, vec![Sym::Spec(template, args)])
+    }
+
+    /// The ten words of an accumulator: the six of A and B, then the bits of what the
+    /// register holds at the head of the iteration.
+    pub fn acc_words(&self, ab: &[Sym], acc: &Acc) -> Vec<Sym> {
+        let mut words = ab.to_vec();
+        words.extend((0..4).map(|e| sym::bits(self.acc(e, &Sym::Var(acc.binder)))));
+        words
+    }
+
+    /// A text of `sym::verus` for the launch `l__`, over the parameters of the functions:
+    /// a buffer is its function of the cell, a dimension its parameter.
+    fn over_params(&self, mut t: String) -> String {
         for b in &self.bufs {
             let cell = format!("l__.run.grid().stable({}.id(), ", b);
             t = t.replace(&format!("|{CELL}: int| ({cell}{CELL}))"), b);
             t = t.replace(&cell, &format!("{}(", b));
+            // (inside the result of an earlier instruction: the cells when the block starts)
+            t = t.replace(&format!("|{CELL}: int| (l__.run.at({}.id(), {CELL}, 0, 0))", b), b);
         }
         for d in &self.dims {
             t = t
                 .replace(&format!("(l__.{} as int)", d.field()), &format!("({} as int)", d.name()));
         }
         t
+    }
+
+    /// A value inside the functions, as an `int` (a float: as an `f32`): for thread `tid__`
+    /// and, of an accumulator, the iteration in which the loop variable is `v__`.
+    fn text(&self, s: &Sym) -> String {
+        let var = |_: usize| "v__".to_string();
+        let names = Names { launch: "l__", tid: "tid__", warp: None, var: &var, param_prefix: "" };
+        self.over_params(sym::verus(&at_entry(s), &names))
+    }
+
+    /// A word inside `mma_K_word`: over the parameters of that function, for thread `tid__`
+    /// (and, of an accumulator, the iteration in which the loop variable is `v__`).
+    pub fn word_text(&self, w: &Sym) -> String {
+        let var = |_: usize| "v__".to_string();
+        let names = Names { launch: "l__", tid: "tid__", warp: None, var: &var, param_prefix: "" };
+        self.over_params(sym::verus_u32(&at_entry(w), &names))
     }
 
     /// The body of `mma_K_word(.., tid__, slot__)`: the ten words, by register.
@@ -265,17 +448,26 @@ impl Sig {
 
     /// The bodies of `mma_K_d`, `_a`, `_b` and `_c` (their last parameters: `warp__` and two
     /// of `r__`, `k__`, `j__`): the layout of the model, with `mma_K_word` where the model
-    /// has the operand of the run.
+    /// has the operand of the run. Of an accumulator they are about one iteration (`v__`
+    /// before `warp__`); its A and B are read from `mma_K_ab` and its C from `mma_K_acc`,
+    /// so that the recursion goes through `_acc`, `_d` and `_c` alone.
     pub fn layout(&self) -> [(&'static str, &'static str, &'static str, String); 4] {
         let p = self.passed();
-        let (word, a, b, c) = (self.item("word"), self.item("a"), self.item("b"), self.item("c"));
+        let v = if self.looped { "v__, " } else { "" };
+        let (a, b, c) = (self.item("a"), self.item("b"), self.item("c"));
+        let word = self.item(if self.looped { "ab" } else { "word" });
+        let in_c = if self.looped {
+            format!("Self::{}({p}{v}warp__ * 32 + lane__, i__)", self.item("acc"))
+        } else {
+            format!("f32_of_bits(Self::{word}({p}warp__ * 32 + lane__, 6 + i__))")
+        };
         [
             (
                 "d",
                 "r__: int, j__: int",
                 "f32",
                 format!(
-                    "mma_bf16_elem(r__, j__, Seq::new(16, |k__: int| Self::{a}({p}warp__, r__, k__)), Seq::new(16, |k__: int| Self::{b}({p}warp__, k__, j__)), Self::{c}({p}warp__, r__, j__))"
+                    "mma_bf16_elem(r__, j__, Seq::new(16, |k__: int| Self::{a}({p}{v}warp__, r__, k__)), Seq::new(16, |k__: int| Self::{b}({p}{v}warp__, k__, j__)), Self::{c}({p}{v}warp__, r__, j__))"
                 ),
             ),
             (
@@ -283,7 +475,7 @@ impl Sig {
                 "r__: int, k__: int",
                 "u32",
                 format!(
-                    "{{ let lane__ = ((r__ % 8) * 4 + (k__ % 8) / 2) as nat; let reg__ = ((if k__ >= 8 {{ 2int }} else {{ 0 }}) + (if r__ >= 8 {{ 1int }} else {{ 0 }})) as nat; half(Self::{word}({p}warp__ * 32 + lane__, reg__), (k__ % 2) as nat) }}"
+                    "{{ let lane__ = ((r__ % 8) * 4 + (k__ % 8) / 2) as nat; let reg__ = ((if k__ >= 8 {{ 2int }} else {{ 0 }}) + (if r__ >= 8 {{ 1int }} else {{ 0 }})) as nat; half(Self::{word}({p}{v}warp__ * 32 + lane__, reg__), (k__ % 2) as nat) }}"
                 ),
             ),
             (
@@ -291,7 +483,7 @@ impl Sig {
                 "k__: int, j__: int",
                 "u32",
                 format!(
-                    "{{ let lane__ = (j__ * 4 + (k__ % 8) / 2) as nat; let reg__ = (if k__ >= 8 {{ 5int }} else {{ 4 }}) as nat; half(Self::{word}({p}warp__ * 32 + lane__, reg__), (k__ % 2) as nat) }}"
+                    "{{ let lane__ = (j__ * 4 + (k__ % 8) / 2) as nat; let reg__ = (if k__ >= 8 {{ 5int }} else {{ 4 }}) as nat; half(Self::{word}({p}{v}warp__ * 32 + lane__, reg__), (k__ % 2) as nat) }}"
                 ),
             ),
             (
@@ -299,17 +491,134 @@ impl Sig {
                 "r__: int, j__: int",
                 "f32",
                 format!(
-                    "{{ let lane__ = ((r__ % 8) * 4 + j__ / 2) as nat; let i__ = ((if r__ >= 8 {{ 2int }} else {{ 0 }}) + j__ % 2) as nat; f32_of_bits(Self::{word}({p}warp__ * 32 + lane__, 6 + i__)) }}"
+                    "{{ let lane__ = ((r__ % 8) * 4 + j__ / 2) as nat; let i__ = ((if r__ >= 8 {{ 2int }} else {{ 0 }}) + j__ % 2) as nat; {in_c} }}"
                 ),
             ),
         ]
     }
 
+    /// The specification functions of the instruction at line `line` of the kernel, in the
+    /// order in which they are written: `words` are its ten words, `acc` says whether it is
+    /// an accumulator.
+    pub fn items(&self, words: &[Sym], acc: Option<&Acc>, line: usize) -> Vec<Item> {
+        let p = self.passed();
+        let mut out = Vec::new();
+        let lo = acc.map(|a| self.text(&a.lo)).unwrap_or_default();
+        match acc {
+            None => out.push(Item {
+                what: "word",
+                last: "tid__: nat, slot__: nat".into(),
+                ty: "u32",
+                decreases: None,
+                body: self.word_body(words),
+                doc: format!(
+                    " Word `slot__` of what thread `tid__` supplies to the multiply-accumulate at line {line} of the kernel: registers 0 to 3 of A, 4 and 5 of B, and in 6 to 9 the bits of its four elements of C. A buffer is a function of the cell."
+                ),
+            }),
+            Some(acc) => {
+                let var = &acc.reg;
+                out.push(Item {
+                    what: "ab",
+                    last: "v__: int, tid__: nat, slot__: nat".into(),
+                    ty: "u32",
+                    decreases: None,
+                    body: self.word_body(&words[..6]),
+                    doc: format!(
+                        " Word `slot__` of what thread `tid__` supplies as A and B to the multiply-accumulate at line {line} of the kernel, in the iteration in which the loop variable is `v__`: registers 0 to 3 of A, 4 and 5 of B. A buffer is a function of the cell."
+                    ),
+                });
+                let mut init = String::new();
+                for (e, f) in acc.init.iter().enumerate() {
+                    let t = self.text(f);
+                    if e + 1 < acc.init.len() {
+                        init.push_str(&format!("if e__ == {} {{ {} }} else ", e, t));
+                    } else {
+                        init.push_str(&format!("{{ {} }}", t));
+                    }
+                }
+                out.push(Item {
+                    what: "init",
+                    last: "tid__: nat, e__: nat".into(),
+                    ty: "f32",
+                    decreases: None,
+                    body: init,
+                    doc: format!(
+                        " Element `e__` of what the register `{var}` of thread `tid__` holds before the loop."
+                    ),
+                });
+                out.push(Item {
+                    what: "acc",
+                    last: "v__: int, tid__: nat, e__: nat".into(),
+                    ty: "f32",
+                    decreases: Some(format!("v__ - {lo}, 0int")),
+                    body: format!(
+                        "if v__ <= {lo} {{ Self::{init}({p}tid__, e__) }} else {{ Self::{d}({p}v__ - 1, tid__ / 32, mma_row(tid__ % 32, e__), mma_col(tid__ % 32, e__)) }}",
+                        init = self.item("init"),
+                        d = self.item("d"),
+                    ),
+                    doc: format!(
+                        " Element `e__` of what the register `{var}` of thread `tid__` holds at the head of the iteration in which the loop variable is `v__` (and after the loop, with the value the variable has then): what it held before the loop, then the thread's fragment of what the multiply-accumulate at line {line} computed in the iteration before."
+                    ),
+                });
+                out.push(Item {
+                    what: "word",
+                    last: "v__: int, tid__: nat, slot__: nat".into(),
+                    ty: "u32",
+                    decreases: None,
+                    body: format!(
+                        "if slot__ < 6 {{ Self::{ab}({p}v__, tid__, slot__) }} else {{ f32_to_bits(Self::{acc}({p}v__, tid__, (slot__ - 6) as nat)) }}",
+                        ab = self.item("ab"),
+                        acc = self.item("acc"),
+                    ),
+                    doc: " Word `slot__` of what thread `tid__` supplies to it in that iteration: in 6 to 9 the bits of the register.".into(),
+                });
+            }
+        }
+        let v = if self.looped { "v__: int, " } else { "" };
+        for (what, last, ty, body) in self.layout() {
+            let doc = match what {
+                "d" => {
+                    " Element (r__, j__) of what that multiply-accumulate computes in warp `warp__`: the device's function of row r__ of A, column j__ of B and C[r__][j__], each taken from the lane and the register that hold it (PTX's layout of the fragments)."
+                }
+                "a" => " Element (r__, k__) of its A: one half of a register of a lane.",
+                "b" => " Element (k__, j__) of its B: one half of a register of a lane.",
+                _ if self.looped => {
+                    " Element (r__, j__) of its C: an element of the register of a lane."
+                }
+                _ => " Element (r__, j__) of its C: the float whose bits a lane supplies.",
+            };
+            let rank = match what {
+                "d" => Some(2),
+                "c" => Some(1),
+                _ => None,
+            };
+            out.push(Item {
+                what,
+                last: format!("{v}warp__: nat, {last}"),
+                ty,
+                decreases: rank.filter(|_| self.looped).map(|k| format!("v__ - {lo}, {k}int")),
+                body,
+                doc: doc.into(),
+            });
+        }
+        out
+    }
+
     /// The proof of `mma_K_kept(&self, l, warp, r, j)`: `prefix` is the arguments of the
-    /// instruction's functions in the kernel (`Sig::prefix`, printed for the launch `l`),
-    /// `pos` its position in the schedule of the warp.
+    /// instruction's functions in the kernel (`Sig::prefix`, printed for the launch `l`; of
+    /// an accumulator with the loop variable after them), `pos` its position in the
+    /// schedule of the warp.
     pub fn kept_proof(&self, prefix: &str, pos: &str) -> String {
         let (a, b) = (self.item("a"), self.item("b"));
+        // (an accumulator: the lane supplied the bits of its register, and C is the register)
+        let of_bits = if self.looped {
+            format!(
+                "lemma_f32_of_its_bits(Self::{}({prefix}warp * 32 + ((r % 8) * 4 + j / 2) as nat, ((if r >= 8 {{ 2int }} else {{ 0 }}) + j % 2) as nat));",
+                self.item("acc")
+            )
+        } else {
+            String::new()
+        };
         let operand = |lane: &str, slot: &str| {
             format!(
                 "assert(self.mma_inv(l, warp, {pos}, {lane}, {slot}, l.run.mma_operand(warp, {pos}, {lane}, {slot})));"
@@ -320,7 +629,7 @@ impl Sig {
         format!(
             "{{ assert forall|k__: int| 0 <= k__ < 16 implies mma_a(l.run, warp, {pos}, r, k__) == Self::{a}({prefix}warp, r, k__) by {{ let lane__ = ((r % 8) * 4 + (k__ % 8) / 2) as nat; let i__ = ((if k__ >= 8 {{ 4int }} else {{ 0 }}) + (if r >= 8 {{ 2int }} else {{ 0 }}) + k__ % 2) as nat; {in_a} }} \
              assert forall|k__: int| 0 <= k__ < 16 implies mma_b(l.run, warp, {pos}, k__, j) == Self::{b}({prefix}warp, k__, j) by {{ let lane__ = (j * 4 + (k__ % 8) / 2) as nat; let i__ = ((if k__ >= 8 {{ 2int }} else {{ 0 }}) + k__ % 2) as nat; {in_b} }} \
-             {in_c} \
+             {in_c} {of_bits} \
              assert(Seq::new(16, |k__: int| mma_a(l.run, warp, {pos}, r, k__)) =~= Seq::new(16, |k__: int| Self::{a}({prefix}warp, r, k__))); \
              assert(Seq::new(16, |k__: int| mma_b(l.run, warp, {pos}, k__, j)) =~= Seq::new(16, |k__: int| Self::{b}({prefix}warp, k__, j))); }}",
             in_a = operand("lane__", "i__ / 2"),
@@ -405,10 +714,100 @@ mod tests {
 
     #[test]
     fn what_another_lane_cannot_state_is_not_a_word() {
-        let at = Sym::At("s".into(), Box::new(Sym::Tid), Box::new(sym::int(0)));
-        assert!(!expressible(&at));
-        assert!(!expressible(&sym::add(Sym::Var(0), sym::int(1))));
+        let at = |bp: i128| Sym::At("s".into(), Box::new(Sym::Tid), Box::new(sym::int(bp)));
+        // a cell in a block phase after the first: what it holds then depends on the stores
+        assert!(!expressible(&at(1)));
+        // a cell when the block starts is a function of the launch
+        assert!(expressible(&at(0)));
         assert!(!expressible(&Sym::Spec("hole__0 + 1".into(), vec![Sym::Tid])));
         assert!(expressible(&load("q", sym::mul(Sym::Tid, Sym::Gdim))));
+        // a loop variable: only in a word that is stated for every iteration of that loop
+        let in_loop = load("q", sym::add(Sym::Var(0), Sym::Tid));
+        assert!(!expressible(&in_loop));
+        assert!(expressible_in(&in_loop, Some(0)));
+        assert!(!expressible_in(&in_loop, Some(1)));
+    }
+
+    #[test]
+    fn a_buffer_the_kernel_stores_to_is_a_function_of_the_cell_as_the_others() {
+        let k = kernel();
+        let at = Sym::At("s".into(), Box::new(Sym::Tid), Box::new(sym::int(0)));
+        let words = vec![load("q", Sym::Tid), sym::bits(sym::of_bits(at))];
+        let sig = Sig::of(&k, 0, &words);
+        assert_eq!(sig.passed(), "q, s, ");
+        // inside the functions it is read like any other
+        assert!(sig.word_body(&words).contains("s((tid__ as int))"), "{}", sig.word_body(&words));
+        // in the kernel it is the cell when the block starts, and the host has the device's
+        let (prefix, _) = sig.prefix();
+        assert_eq!(prefix, "|i__: int| (stable__q(i__)), |i__: int| (at__s(i__, 0, 0)), ");
+        let (in_kernel, on_host) = entry_closures("s");
+        assert!(prefix.contains(&in_kernel));
+        assert_eq!(on_host, "|i__: int| (mem__s(i__))");
+        // as a word of a later instruction, the result brings the buffer with it
+        let later = Sig::of(&k, 1, &[sym::bits(sig.result(0))]);
+        assert_eq!(later.passed(), "q, s, ");
+        let text = later.word_text(&sym::bits(sig.result(0)));
+        assert!(text.starts_with("f32_to_bits((Self::mma_0_d(q, s, "), "{}", text);
+    }
+
+    #[test]
+    fn the_functions_of_an_accumulator_take_the_iteration() {
+        let k = kernel();
+        let ab: Vec<Sym> = (0..6)
+            .map(|r| load("q", sym::add(sym::mul(Sym::Var(2), sym::int(8)), sym::int(r))))
+            .collect();
+        let acc = Acc {
+            reg: "d".into(),
+            binder: 2,
+            lo: Sym::Param("n".into()),
+            end: sym::add(Sym::Param("n".into()), sym::int(4)),
+            init: (0..4).map(|e| sym::of_bits(load("c", sym::int(e)))).collect(),
+        };
+        let sig = Sig::looped(&k, 5, &ab, &acc);
+        // what A and B, the register before the loop and the first value of the variable mention
+        assert_eq!(sig.passed(), "q, c, n, ");
+        let words = sig.acc_words(&ab, &acc);
+        assert_eq!(words.len(), 10);
+        let var = |v: usize| format!("v{}", v);
+        let names = Names { launch: "l", tid: "tid", warp: None, var: &var, param_prefix: "self." };
+        // the C of an iteration is the register at its head, the result is of that iteration
+        assert_eq!(
+            sym::verus(&words[6], &names),
+            "(f32_to_bits((Self::mma_5_acc(|i__: int| (l.run.grid().stable(self.q.id(), i__)), |i__: int| (l.run.grid().stable(self.c.id(), i__)), (((self.n as int)) as u32), (v2 as int), (((tid as int)) as nat), 0))) as int)"
+        );
+        assert!(
+            sym::verus(&sig.result_at(1, Some(&Sym::Var(2))), &names)
+                .contains("(v2 as int), (((tid as int)) as nat) / 32, mma_row("),
+        );
+        let items = sig.items(&words, Some(&acc), 7);
+        let names: Vec<&str> = items.iter().map(|i| i.what).collect();
+        assert_eq!(names, ["ab", "init", "acc", "word", "d", "a", "b", "c"]);
+        let item = |what: &str| items.iter().find(|i| i.what == what).unwrap();
+        // the recursion: the register is what it was, or the result of the iteration before
+        assert_eq!(
+            item("acc").body,
+            "if v__ <= (n as int) { Self::mma_5_init(q, c, n, tid__, e__) } else { Self::mma_5_d(q, c, n, v__ - 1, tid__ / 32, mma_row(tid__ % 32, e__), mma_col(tid__ % 32, e__)) }"
+        );
+        assert_eq!(item("acc").decreases.as_deref(), Some("v__ - (n as int), 0int"));
+        assert_eq!(item("c").decreases.as_deref(), Some("v__ - (n as int), 1int"));
+        assert_eq!(item("d").decreases.as_deref(), Some("v__ - (n as int), 2int"));
+        // A and B are read from the six words, which are not in the recursion
+        assert!(item("a").decreases.is_none() && item("ab").decreases.is_none());
+        assert!(
+            item("a").body.contains("Self::mma_5_ab(q, c, n, v__, warp__ * 32 + lane__, reg__)")
+        );
+        assert!(
+            item("c").body.contains("Self::mma_5_acc(q, c, n, v__, warp__ * 32 + lane__, i__)")
+        );
+        assert!(
+            item("ab").body.contains("q(((8int * (v__ as int)) + 1int))"),
+            "{}",
+            item("ab").body
+        );
+        assert!(item("init").body.contains("f32_of_bits(c(1int))"), "{}", item("init").body);
+        // an instruction outside every loop has the five it had
+        let plain = Sig::of(&k, 0, &ab[..1]);
+        let names: Vec<&str> = plain.items(&words, None, 7).iter().map(|i| i.what).collect();
+        assert_eq!(names, ["word", "d", "a", "b", "c"]);
     }
 }

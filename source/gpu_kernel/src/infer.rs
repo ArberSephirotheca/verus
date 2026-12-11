@@ -574,6 +574,64 @@ impl<'ast> Visit<'ast> for CountAssign<'_> {
     }
 }
 
+/// How often a piece of code changes one local or an element of it (a register).
+struct Changes<'a> {
+    name: &'a str,
+    n: usize,
+}
+
+impl<'ast> Visit<'ast> for Changes<'_> {
+    fn visit_expr_assign(&mut self, a: &'ast verus_syn::ExprAssign) {
+        if assigned_name(&a.left).as_deref() == Some(self.name) {
+            self.n += 1;
+        }
+        visit::visit_expr_assign(self, a);
+    }
+
+    fn visit_expr_binary(&mut self, b: &'ast ExprBinary) {
+        if is_assign_op(&b.op) && assigned_name(&b.left).as_deref() == Some(self.name) {
+            self.n += 1;
+        }
+        visit::visit_expr_binary(self, b);
+    }
+
+    fn visit_expr_method_call(&mut self, m: &'ast verus_syn::ExprMethodCall) {
+        if m.method == "set" && local_name(&m.receiver).as_deref() == Some(self.name) {
+            self.n += 1;
+        }
+        visit::visit_expr_method_call(self, m);
+    }
+
+    fn visit_expr_reference(&mut self, r: &'ast verus_syn::ExprReference) {
+        if r.mutability.is_some() && local_name(&r.expr).as_deref() == Some(self.name) {
+            self.n += 1;
+        }
+        visit::visit_expr_reference(self, r);
+    }
+}
+
+/// How many multiply-accumulates a piece of code has.
+struct MmaCalls(usize);
+
+impl<'ast> Visit<'ast> for MmaCalls {
+    fn visit_expr_call(&mut self, c: &'ast verus_syn::ExprCall) {
+        if call_name(&c.func).as_deref() == Some(mma::CALL) {
+            self.0 += 1;
+        }
+        visit::visit_expr_call(self, c);
+    }
+}
+
+/// An accumulator that the walk for values has found (`Walker::accumulators`).
+#[derive(Clone)]
+struct Accum {
+    /// The number of its instruction.
+    id: usize,
+    /// The six words of A and B, which may mention the loop variable.
+    ab: Vec<Sym>,
+    acc: mma::Acc,
+}
+
 /// A local that a counted loop advances by the same amount in every iteration:
 /// `x += step;` once, at the top level of the body.
 #[derive(Clone)]
@@ -600,6 +658,9 @@ struct Counted {
     kept: Vec<Kept>,
     /// An invariant of the loop names a cell of memory.
     cells: bool,
+    /// The registers of four floats that the loop assigns, as they are before it: each may
+    /// be an accumulator (`Walker::accumulators`).
+    regs: Vec<(String, Reg)>,
 }
 
 /// The names a pattern binds.
@@ -1202,6 +1263,10 @@ struct Walker<'k> {
     /// How many of the enclosing loops have such an invariant, or one that names a cell of
     /// memory: a load in them comes with what its cell held a phase back (`step_back`).
     kept_depth: usize,
+    /// Walk for values: the accumulators found so far (gpu/rfcs/0012), by instruction.
+    accs: Vec<Accum>,
+    /// From `counted` to the caller that writes the loop: the accumulators of that loop.
+    accs_out: Vec<Accum>,
 }
 
 /// The interval for which the value of a load is named, when the cell is one that the kernel
@@ -3013,6 +3078,147 @@ impl<'k> Walker<'k> {
         }
     }
 
+    /// The accumulators of a loop (gpu/rfcs/0012), asked in the walk for values where the
+    /// body of the loop is about to be walked: the loop variable `b` is in scope and the
+    /// counters are those of the head of an iteration. `regs` are the registers of four
+    /// floats that the loop assigns, as they were before it.
+    ///
+    /// A register is one if `r = mma_bf16(r, a, b);` is a statement of the body, nothing
+    /// else in the body changes or rebinds `r`, the loop is a `for v in lo..hi` outside
+    /// every other loop, at one place of the schedule of its warp under conditions the warp
+    /// agrees on, with bounds that are the same for the block, and what the lanes supply as
+    /// A and B can be stated of every lane in every iteration. From the head of the first
+    /// iteration on the register then holds `mma_K_acc`, a function of the iteration.
+    fn accumulators(
+        &mut self,
+        body: &Block,
+        regs: &[(String, Reg)],
+        b: usize,
+        plain: bool,
+        lo: &Sym,
+        hi: &Sym,
+    ) -> Vec<Accum> {
+        let stated = self.value_mode
+            && self.capture
+            && plain
+            && self.active.len() == 1
+            && self.in_while == 0
+            && self.maybe.is_empty()
+            && self.path.iter().all(|g| named(g) && uniform(g, Level::Warp) && g.vars().is_empty())
+            && [lo, hi].iter().all(|s| uniform(s, Level::Block) && self.word(s, None));
+        if !stated || regs.is_empty() {
+            return Vec::new();
+        }
+        let (trips, _) = self.trips(lo, hi);
+        let end = add(lo.clone(), trips);
+        // By the syntax: the statements `r = mma_bf16(r, .., ..);` of the body, each with
+        // the number its instruction will have.
+        let mut rebound = Bound::default();
+        rebound.visit_block(body);
+        let mut candidates: Vec<(String, Vec<Sym>, usize)> = Vec::new();
+        let mut seen = 0;
+        for stmt in &body.stmts {
+            let before = seen;
+            let mut calls = MmaCalls(0);
+            calls.visit_stmt(stmt);
+            seen += calls.0;
+            let Stmt::Expr(Expr::Assign(a), Some(_)) = stmt else { continue };
+            let (Some(name), Expr::Call(c)) = (local_name(&a.left), &*a.right) else { continue };
+            if call_name(&c.func).as_deref() != Some(mma::CALL)
+                || c.args.len() != 3
+                || local_name(&c.args[0]).as_ref() != Some(&name)
+                || calls.0 != 1
+                || rebound.0.contains(&name)
+            {
+                continue;
+            }
+            let mut changes = Changes { name: &name, n: 0 };
+            changes.visit_block(body);
+            let Some((_, init)) = regs.iter().find(|(n, _)| *n == name) else { continue };
+            let init: Vec<Sym> = init.elems.iter().flatten().map(|v| v.sym.clone()).collect();
+            if changes.n == 1 && init.len() == 4 && init.iter().all(|w| self.word(w, None)) {
+                candidates.push((name, init, self.proto.mmas.len() + before));
+            }
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        // What each supplies as A and B, and where it is in the schedule: from a walk of the
+        // body on a copy, in which the registers hold what the inference does not know.
+        let mut probe = self.clone();
+        probe.block(&mut body.clone());
+        let mut out = Vec::new();
+        for (name, init, id) in candidates {
+            let Some(m) = probe.proto.mmas.get(id) else { continue };
+            let Some(ab) = m.ab.clone() else { continue };
+            let advances = sym::var_coeff(&m.pos, b).is_some_and(|c| c > 0);
+            if m.guards == self.path
+                && m.pos.vars() == [b]
+                && advances
+                && ab.iter().all(|w| self.word(w, Some(b)))
+            {
+                let acc = mma::Acc { reg: name, binder: b, lo: lo.clone(), end: end.clone(), init };
+                out.push(Accum { id, ab, acc });
+            }
+        }
+        out
+    }
+
+    /// Can the word of a multiply-accumulate be stated of every lane (`mma::expressible`; in
+    /// the loop of variable `var`, for every iteration)? A cell as it is when the block
+    /// starts is then one of a buffer argument: a shared array holds nothing known there.
+    fn word(&self, w: &Sym, var: Option<usize>) -> bool {
+        mma::expressible_in(w, var)
+            && !w.mentions(&|x| matches!(x, Sym::At(b, ..) if !self.kernel.params.iter().any(|p| p.kind == ParamKind::Buf && p.name == b.as_str())))
+    }
+
+    /// Walk for values: the word `w` of a multiply-accumulate, with every cell in it that
+    /// the thread loaded in a block phase after the first followed back to the store of the
+    /// block phase before that the cell has its value from, if that is found: the one store
+    /// to the buffer in that phase, outside every loop, at an index `e + thread_idx()`. The
+    /// cell is then what the thread with that index stored, which a lane can state of
+    /// another lane where it cannot state what the other lane found in memory. A cell
+    /// whose store is not found stays as it is, and the word is then not one that is
+    /// stated. `origins`: the cells followed back.
+    fn through_stores(&self, w: &Sym, origins: &RefCell<Vec<mma::Origin>>) -> Sym {
+        w.replace(&|x| match x {
+            Sym::At(buf, i, bp) => self.origin(buf, i, bp, origins),
+            _ => None,
+        })
+    }
+
+    fn origin(
+        &self,
+        buf: &str,
+        i: &Sym,
+        bp: &Sym,
+        origins: &RefCell<Vec<mma::Origin>>,
+    ) -> Option<Sym> {
+        let p = bp.as_int().filter(|p| *p >= 1)?;
+        let mut source: Vec<&Site> = Vec::new();
+        for s in self.proto.sites.iter().filter(|s| s.mode == Mode::Write && s.buf == buf) {
+            // (a store in a phase that is not a constant, a copy: not followed)
+            let at = s.bp.as_int().filter(|_| s.until.is_none())?;
+            if at == p - 1 {
+                source.push(s);
+            }
+        }
+        let [s] = source.as_slice() else { return None };
+        if !s.binders.is_empty() || s.maybe.is_some() {
+            return None;
+        }
+        let thread = sym::thread_of(s.index.as_ref()?, i)?;
+        let stored = self.value_log.iter().find(|(site, _)| *site == s.id)?.1.as_ref()?;
+        let value = values::at_thread(&stored.sym, &thread);
+        let origin =
+            mma::Origin { buf: buf.to_string(), index: i.clone(), bp: p - 1, site: s.id, thread };
+        if !origins.borrow().contains(&origin) {
+            origins.borrow_mut().push(origin);
+        }
+        // (what that thread stored may be a cell that it loaded)
+        Some(self.through_stores(&value, origins))
+    }
+
     /// `mma_bf16(c, a, b)`: an event of the warp schedule, and the thread's fragment of the
     /// result.
     ///
@@ -3022,6 +3228,9 @@ impl<'k> Walker<'k> {
     /// walk the call comes with what the model asks of a lane when the kernel says what
     /// the lanes supply (`mma_inv`): that its own ten words are that, and afterwards the
     /// lemma that the device computed `mma_K_d` from the words of the warp.
+    ///
+    /// An instruction in a loop is one of these if it is an accumulator that `accumulators`
+    /// found at the head of the loop: its words are then stated for every iteration.
     fn mma(&mut self, e: &mut Expr, span: Span) -> Reg {
         let unknown = Reg { float: true, elems: vec![None; 4] };
         let Expr::Call(c) = e else { return unknown };
@@ -3045,23 +3254,26 @@ impl<'k> Walker<'k> {
             operands.push(reg);
         }
         // the ten words: registers 0 to 3 of A, 4 and 5 of B, the bits of the four of C
-        let mut words: Option<Vec<Sym>> = Some(Vec::new());
+        let mut each: Vec<Option<Sym>> = Vec::new();
         for (which, float, len) in [(1usize, false, 4usize), (2, false, 2), (0, true, 4)] {
             let reg = operands[which].as_ref().filter(|r| r.float == float && r.elems.len() == len);
             for k in 0..len {
-                let word = reg
-                    .and_then(|r| r.elems[k].as_ref())
-                    .map(|v| if float { bits(v.sym.clone()) } else { v.sym.clone() });
-                match word {
-                    Some(w) => {
-                        if let Some(ws) = words.as_mut() {
-                            ws.push(w);
-                        }
-                    }
-                    None => words = None,
-                }
+                each.push(
+                    reg.and_then(|r| r.elems[k].as_ref())
+                        .map(|v| if float { bits(v.sym.clone()) } else { v.sym.clone() }),
+                );
             }
         }
+        // (a word loaded from a cell that another thread stored in the block phase before)
+        let origins: RefCell<Vec<mma::Origin>> = RefCell::new(Vec::new());
+        if self.value_mode {
+            for w in each.iter_mut().flatten() {
+                *w = self.through_stores(w, &origins);
+            }
+        }
+        let origins = origins.into_inner();
+        let ab: Option<Vec<Sym>> = each[..6].iter().cloned().collect();
+        let words: Option<Vec<Sym>> = each.into_iter().collect();
         let id = self.proto.mmas.len();
         let pos = self.c.wpc.clone();
         let guards = self.path.clone();
@@ -3074,28 +3286,55 @@ impl<'k> Walker<'k> {
             && self.maybe.is_empty()
             && pos.vars().is_empty()
             && guards.iter().all(|g| named(g) && uniform(g, Level::Warp) && g.vars().is_empty());
-        let words = words.filter(|ws| stated && ws.iter().all(mma::expressible));
+        // Or an accumulator of the loop it is in: found at the head of the loop, from where
+        // the register holds `mma_K_acc`. Here it has to be the instruction that was meant.
+        let (words, acc) = match self.accs.iter().find(|a| a.id == id).cloned() {
+            Some(a) => {
+                let sig = mma::Sig::looped(self.kernel, id, &a.ab, &a.acc);
+                if words.as_ref() == Some(&sig.acc_words(&a.ab, &a.acc)) && guards == self.path {
+                    (words, Some(a.acc))
+                } else {
+                    self.err(
+                        span,
+                        "internal error: this multiply-accumulate is not the accumulator of its loop that the kernel inference took it for",
+                    );
+                    (None, None)
+                }
+            }
+            None => (words.filter(|ws| stated && ws.iter().all(|w| self.word(w, None))), None),
+        };
         self.event(Ev::Mma, span);
-        let result = match &words {
-            Some(ws) => {
+        let result = match (&words, &acc) {
+            (Some(ws), Some(acc)) => {
+                let sig = mma::Sig::looped(self.kernel, id, &ws[..6], acc);
+                let at = Sym::Var(acc.binder);
+                let elems = (0..4)
+                    .map(|k| Some(Val { sym: sig.result_at(k, Some(&at)), ty: Ty::F32 }))
+                    .collect();
+                Reg { float: true, elems }
+            }
+            (Some(ws), None) => {
                 let sig = mma::Sig::of(self.kernel, id, ws);
                 let elems = (0..4).map(|k| Some(Val { sym: sig.result(k), ty: Ty::F32 })).collect();
                 Reg { float: true, elems }
             }
-            None => unknown,
+            _ => unknown,
         };
-        self.proto.mmas.push(Mma { id, span, pos, guards, words });
+        let origins = if words.is_some() { origins } else { Vec::new() };
+        self.proto.mmas.push(Mma { id, span, pos, guards, words, acc, ab, origins });
 
         let th = Ident::new(TH, span);
         let Expr::Call(c) = e else { return result };
         let args: Vec<Expr> = c.args.iter().cloned().collect();
         // what the kernel says of the lanes, from the walk for values
-        let (said, any) = match &self.plan {
+        let (said, looped, origins, any) = match &self.plan {
             Some(plan) => (
                 plan.mmas.get(id).and_then(|m| m.words.clone()),
+                plan.mmas.get(id).and_then(|m| m.acc.clone()),
+                plan.mmas.get(id).map(|m| m.origins.clone()).unwrap_or_default(),
                 plan.mmas.iter().any(|m| m.words.is_some()),
             ),
-            None => (None, false),
+            None => (None, None, Vec::new(), false),
         };
         if !any {
             *e = parse_quote_spanned! {span=> #th.mma_bf16(#(#args),*) };
@@ -3104,9 +3343,49 @@ impl<'k> Walker<'k> {
         let n = self.fresh;
         self.fresh += 1;
         let name = |what: &str| Ident::new(&format!("mma_{}__{}", what, n), span);
-        let (mc, ma, mb, md, l, t) =
-            (name("c"), name("a"), name("b"), name("d"), name("l"), name("t"));
+        let (mc, ma, mb, md, l, t, p) =
+            (name("c"), name("a"), name("b"), name("d"), name("l"), name("t"), name("p"));
         let (c_arg, a_arg, b_arg) = (&args[0], &args[1], &args[2]);
+        // (an accumulator: the lemma is about one iteration, and is given where the warp is)
+        let (iteration, place) = match &looped {
+            Some(acc) => {
+                let v = self.proto.binders[acc.binder].exec.clone();
+                (
+                    quote::quote_spanned! {span=> (#v as int), #p, },
+                    quote::quote_spanned! {span=> let ghost #p = #th@.wpc; },
+                )
+            }
+            None => (proc_macro2::TokenStream::new(), proc_macro2::TokenStream::new()),
+        };
+        // A cell that a word was loaded from holds what the thread of the store of the block
+        // phase before stored: that phase is over (`left_phase`), the thread executes the
+        // store, and it is the only one that may store to the cell (the kernel's race proof).
+        let (mut left, mut stored) =
+            (proc_macro2::TokenStream::new(), proc_macro2::TokenStream::new());
+        for o in &origins {
+            let b = Ident::new(&o.buf, span);
+            let (wr, alone) = (
+                Ident::new(&format!("wr_{}", o.site), span),
+                Ident::new(&format!("alone_{}", o.site), span),
+            );
+            let cell = parse_expr(&self.body_text(&o.index), span, &mut self.errors);
+            let thread = parse_expr(&self.body_text(&o.thread), span, &mut self.errors);
+            let bp = proc_macro2::Literal::i128_unsuffixed(o.bp);
+            let msg = format!(
+                "the kernel inference takes what the thread loaded from `{}` for this multiply-accumulate to be what a thread of the block stored there in the block phase before (the store at line {}); that there is such a thread and that it executes that store could not be shown",
+                o.buf,
+                self.proto.sites[o.site].span.start().line
+            );
+            left.extend(quote::quote_spanned! {span=>
+                #th.left_phase(Ghost(#bp as nat), Ghost(self.#b.id()), Ghost(#cell));
+            });
+            stored.extend(quote::quote_spanned! {span=>
+                #[verifier::custom_err(#msg)]
+                assert(0 <= #thread && self.#wr(#l, 0, #bp as nat, 0, (#thread) as nat, self.#b.id(), #cell));
+                assert(self.wr(#l, 0, #bp as nat, 0, (#thread) as nat, self.#b.id(), #cell));
+                self.#alone(#l, (#thread) as nat, #bp as nat, #cell);
+            });
+        }
         let (hints, kept) = match &said {
             Some(ws) => {
                 let lemma = Ident::new(&format!("mma_{}_kept", id), span);
@@ -3115,7 +3394,7 @@ impl<'k> Walker<'k> {
                     .map(|k| {
                         let k = proc_macro2::Literal::usize_unsuffixed(k);
                         quote::quote_spanned! {span=>
-                            self.#lemma(#l, #t / 32, mma_row(#t % 32, #k), mma_col(#t % 32, #k));
+                            self.#lemma(#l, #iteration #t / 32, mma_row(#t % 32, #k), mma_col(#t % 32, #k));
                         }
                     })
                     .collect();
@@ -3129,8 +3408,11 @@ impl<'k> Walker<'k> {
             let #mb = #b_arg;
             let ghost #l = #th@.launch;
             let ghost #t = #th@.tid;
+            #place
+            #left
             proof {
                 assert(#t == (#t / 32) * 32 + #t % 32);
+                #stored
                 #hints
                 assert forall|s__: nat| s__ < 10 implies #th@.mma_ok(#th@.lane(), s__, #[trigger] mma_word(#mc, #ma, #mb, s__)) by {}
             }
@@ -4208,6 +4490,7 @@ impl<'k> Walker<'k> {
             (Some(lo), Some(hi)) => Some((lo.clone(), hi.clone())),
             _ => None,
         };
+        let (plain, for_accs) = (c.binder.plain, bounds.clone());
         if crossing && !(c.binder.plain && self.active.is_empty() && bounds.is_some()) {
             self.unsupported(
                 span,
@@ -4304,6 +4587,19 @@ impl<'k> Walker<'k> {
         if levels.block {
             self.phase_at_loop_edge(span);
         }
+        // The registers the loop accumulates into: at the head of an iteration each holds
+        // what the iterations before computed.
+        let accs = match &for_accs {
+            Some((lo, hi)) => self.accumulators(body, &c.regs, b, plain, lo, hi),
+            None => Vec::new(),
+        };
+        for a in &accs {
+            let sig = mma::Sig::looped(self.kernel, a.id, &a.ab, &a.acc);
+            let elems =
+                (0..4).map(|e| Some(Val { sym: sig.acc(e, &Sym::Var(b)), ty: Ty::F32 })).collect();
+            self.set_reg(&a.acc.reg, Some(Reg { float: true, elems }));
+        }
+        self.accs.extend(accs.iter().cloned());
         self.block(body);
         if levels.block {
             self.phase_at_loop_edge(span);
@@ -4395,6 +4691,7 @@ impl<'k> Walker<'k> {
                 Some(LoopFlights { invariants, before: before_fact, at_end, after: after_fact });
         }
         self.kept_out = kept;
+        self.accs_out = accs;
         Some(Some(at_head))
     }
 
@@ -4512,6 +4809,20 @@ impl<'k> Walker<'k> {
                 kept.push(Kept { name, ty: v.ty, rhs: (*b.right).clone(), at });
             }
         }
+        // The registers of four floats the loop assigns, as they are before it.
+        let mut regs: Vec<(String, Reg)> = assigned
+            .0
+            .iter()
+            .filter_map(|n| match self.lookup(n) {
+                Some(Slot::Reg(r))
+                    if r.float && r.elems.len() == 4 && r.elems.iter().all(|x| x.is_some()) =>
+                {
+                    Some((n.clone(), r.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        regs.sort_by(|a, b| a.0.cmp(&b.0));
         self.kill(&assigned.0);
 
         // a name for the variable in specification functions, distinct from their parameters
@@ -4593,11 +4904,21 @@ impl<'k> Walker<'k> {
                 }
                 names.0
             },
+            regs,
         };
         let Some(head) = self.counted(&mut f.body, counted, levels, span) else { return };
         let crossing = self.loop_flights.take();
         let kept = std::mem::take(&mut self.kept_out);
+        let accs = std::mem::take(&mut self.accs_out);
         self.kill(&assigned.0);
+        // After the loop an accumulator holds what `mma_K_acc` says of the value that the
+        // variable has then.
+        for a in &accs {
+            let sig = mma::Sig::looped(self.kernel, a.id, &a.ab, &a.acc);
+            let elems =
+                (0..4).map(|e| Some(Val { sym: sig.acc(e, &a.acc.end), ty: Ty::F32 })).collect();
+            self.set_reg(&a.acc.reg, Some(Reg { float: true, elems }));
+        }
         // After the loop the local holds what its invariant says of the variable's last
         // value.
         if let (true, Some(lo_s), Some(hi_s)) = (self.value_mode, &lo_sym, &hi_sym) {
@@ -4666,6 +4987,22 @@ impl<'k> Walker<'k> {
         let h = head.clone().unwrap_or_else(|| self.c.clone());
         invariants.push(self.state_invariant(&h, span));
         invariants.append(&mut induction_invariants);
+        // An accumulator of this loop (gpu/rfcs/0012): what its register holds at the head
+        // of an iteration.
+        if let Some(plan) = self.plan.clone() {
+            for m in &plan.mmas {
+                let (Some(acc), Some(ws)) = (&m.acc, &m.words) else { continue };
+                if acc.binder != this_loop {
+                    continue;
+                }
+                let sig = mma::Sig::looped(self.kernel, m.id, &ws[..6], acc);
+                for e in 0..4 {
+                    let holds = self.body_text(&sig.acc(e, &Sym::Var(this_loop)));
+                    let text = format!("{}@[{}] == {}", acc.reg, e, holds);
+                    invariants.push(parse_expr(&text, span, &mut self.errors));
+                }
+            }
+        }
         // A kernel with values and stores in this loop: what the loop keeps true of the
         // thread's stores of the block phase.
         if self.plan.is_some() && levels.block {
@@ -5154,6 +5491,7 @@ impl<'k> Walker<'k> {
                 }
                 names.0
             },
+            regs: Vec::new(),
         };
         let Some(head) = self.counted(&mut w.body, counted, levels, span) else { return true };
         self.kill(&assigned.0);
@@ -5417,6 +5755,8 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         capture: true,
         kept_out: Vec::new(),
         kept_depth: 0,
+        accs: Vec::new(),
+        accs_out: Vec::new(),
     };
     // Walk 1, on a copy: of the loads from cells the kernel may store to, which does a
     // barrier or a collective depend on, and for which interval is each of those named?

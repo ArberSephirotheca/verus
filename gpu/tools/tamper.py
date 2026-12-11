@@ -29,6 +29,16 @@ REPO = harness.REPO
 KERNELS = os.path.join(REPO, "gpu", "tests", "kernels")
 GPU_KERNEL = os.environ.get("GPU_KERNEL", os.path.join(REPO, "source", "target-verus", "release", "gpu-kernel"))
 
+# tensor/looped.rs: what the loop keeps of element %d of the register of its accumulator.
+INV = ("d@ [%d] == (Self::mma_0_acc(| i__: int | (th__@.launch.run.grid().stable(self.q.id(), i__)), "
+       "| i__: int | (th__@.launch.run.grid().stable(self.kt.id(), i__)), (i as int), (((th__@.tid as int)) as nat), %d)), ")
+# tensor/looped.rs: the proof in the body that the thread leaves, in the cells it stores to, the values the
+# kernel promises.
+LEAVES = ("assert forall | buf__: nat, i__: int, q__: nat | #[trigger] self.wr(l__, 0, 0, q__, t__, buf__, i__) implies "
+          "self.next(l__, 0, 0, buf__, i__, th__.leaves(buf__, i__),) by { assert forall | t2__: nat, q2__: nat | t2__ < "
+          "l__.bdim && #[trigger] self.wr(l__, 0, 0, q2__, t2__, buf__, i__) implies self.mine(l__, t2__, 0, buf__, i__, "
+          "th__.leaves(buf__, i__),) by { if t2__ != t__ { self.race_free(l__, t__, 0, 0, q__, t2__, 0, 0, q2__, buf__, i__); } } }")
+
 # (name, case, what the lie is, [(old, new, how many occurrences or None for all)], obligation that must reject it)
 EXPERIMENTS = [
     (
@@ -320,6 +330,69 @@ EXPERIMENTS = [
             ("if k < 1int { WarpEv::Mma } else { WarpEv::Sync }", "WarpEv::Sync", 1),
         ],
         "participation",
+    ),
+    (
+        "mma-register-misplaced",
+        "tensor/looped.rs",
+        "the register of an accumulator in a loop is declared to hold, after an iteration, the lane's "
+        "elements of the result in the reverse order: the kernel's function of the register says so, and "
+        "with it what every lane supplies as C in the next iteration and what the launch stores; the "
+        "invariant of the loop on the register and the proofs in the body are left out, and the host "
+        "claims nothing",
+        [
+            ("mma_row(tid__ % 32, e__), mma_col(tid__ % 32, e__))",
+             "mma_row(tid__ % 32, (3 - e__) as nat), mma_col(tid__ % 32, (3 - e__) as nat))", 1),
+            (INV % (0, 0), "", 1),
+            (INV % (1, 1), "", 1),
+            (INV % (2, 2), "", 1),
+            (INV % (3, 3), "", 1),
+            ("assert forall | s__: nat | s__ < 10 implies th__@.mma_ok(th__@.lane(), s__, #[trigger] "
+             "mma_word(mma_c__7, mma_a__7, mma_b__7, s__)) by {}", "", 1),
+            (LEAVES, "", 1),
+            ("ensures rounds::mma_0_acc(qm, km, n as int, 5, 3) == after(qm, km, n),", "ensures true,", 1),
+            ("assert (r == after(qm, km, 4));", "assert (true);", 1),
+        ],
+        "operand-inv",
+    ),
+    (
+        "mma-rounds-miscounted",
+        "tensor/looped.rs",
+        "a loop of four multiply-accumulates is followed as one of five: what the launch stores, its "
+        "lemmas and its postcondition are the register after five rounds, and the host claims five; the "
+        "body no longer claims that the thread leaves the promised values",
+        [
+            ("4int, (((", "5int, (((", 20),
+            ("implies self.next(l__, 0, 0, buf__, i__, th__.leaves(buf__, i__),) by {", "implies true by {", 1),
+            ("element_9_3(qm, km, 4);", "element_9_3(qm, km, 5);", 1),
+            ("assert (r == after(qm, km, 4));", "assert (r == after(qm, km, 5));", 1),
+        ],
+        "values",
+    ),
+    (
+        "mma-staged-by-another",
+        "tensor/staged.rs",
+        "the register that a lane loads from shared memory is declared as what the lane itself stored "
+        "there in the phase before, not what the thread of that cell stored: the kernel's function of "
+        "the lanes' words says so, and with it the condition on every lane's words, the lemma of the "
+        "launch and its postcondition; the proofs in the body (that the cell has its value from that "
+        "store, that the lane's words are the declared ones) are left out, and the host claims nothing",
+        [
+            ("if slot__ == 0 { ((q(((8int * ((tid__ as int) / 4int)) + ((tid__ as int) % 4int))) as int)) as u32 }",
+             "if slot__ == 0 { ((q(((8int * ((31int - (tid__ as int)) / 4int)) + ((31int - (tid__ as int)) % 4int))) "
+             "as int)) as u32 }", 1),
+            ("assert (0 <= (31int - (th__@.tid as int)) && self.wr_1(mma_l__12, 0, 0 as nat, 0, ((31int - (th__@.tid "
+             "as int))) as nat, self.sq.id(), (31int - (th__@.tid as int))));", "assert (true);", 1),
+            ("assert (self.wr(mma_l__12, 0, 0 as nat, 0, ((31int - (th__@.tid as int))) as nat, self.sq.id(), (31int - "
+             "(th__@.tid as int)))); self.alone_1(mma_l__12, ((31int - (th__@.tid as int))) as nat, 0 as nat, (31int - "
+             "(th__@.tid as int)));", "", 1),
+            ("assert forall | s__: nat | s__ < 10 implies th__@.mma_ok(th__@.lane(), s__, #[trigger] "
+             "mma_word(mma_c__12, mma_a__12, mma_b__12, s__)) by {}", "", 1),
+            ("ensures staged::mma_0_d(qm, km, cm, 0, 1, 3) == mma_bf16_elem(1, 3, row(qm, 0, 1), row(km, 0, 3), "
+             "f32_of_bits(cm((1 * 8 + 3) as int)),), {", "ensures true, {", 1),
+            ("assert (Seq::new(16, | k: int | staged::mma_0_a(qm, km, cm, 0, 1, k)) =~= row(qm, 0, 1));", "", 1),
+            ("assert (r == mma_bf16_elem(1, 3, row(qm, 0, 1), row(km, 0, 3), 3.0f32));", "assert (true);", 1),
+        ],
+        "operand-inv",
     ),
 ]
 

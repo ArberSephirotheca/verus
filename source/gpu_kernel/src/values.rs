@@ -243,7 +243,7 @@ fn loaded(s: &Sym) -> bool {
 }
 
 /// The value `v` of thread `Sym::Tid`, for the thread `thread`.
-fn at_thread(v: &Sym, thread: &Sym) -> Sym {
+pub(crate) fn at_thread(v: &Sym, thread: &Sym) -> Sym {
     v.replace(&|x| match x {
         Sym::Tid => Some(thread.clone()),
         Sym::Warp => Some(simp(Sym::Div(Box::new(thread.clone()), Box::new(int(32))))),
@@ -388,7 +388,15 @@ impl Resolver<'_> {
             Sym::Spec(template, args) => {
                 // What the invariant of a loop says a local holds. A cell before the launch
                 // is the device's; a cell at the entry of a block phase is not followed
-                // back from here.
+                // back from here. Not so the cells of a buffer argument when the block
+                // starts, as the result of a multiply-accumulate has them (a function of
+                // the cell, `mma::Sig::prefix`): they are the device's before the launch.
+                let mut template = template.clone();
+                for s in self.stores.iter().filter(|s| (self.is_param)(&s.buf)) {
+                    let (in_kernel, on_host) = crate::mma::entry_closures(&s.buf);
+                    template = template.replace(&in_kernel, &on_host);
+                }
+                let template = &template;
                 if sym::template_has(template, sym::AT) {
                     return Err(NotFollowed::new(
                         Kind::LoadOrigin,
@@ -780,6 +788,16 @@ pub fn plan(
                 loads.insert(x.clone());
             }
         });
+    }
+    // (of an accumulator also what its register holds before the loop, and the bounds)
+    for a in mmas.iter().filter_map(|m| m.acc.as_ref()) {
+        for w in a.init.iter().chain([&a.lo, &a.end]) {
+            w.walk(&mut |x| {
+                if let Sym::Load(..) = x {
+                    loads.insert(x.clone());
+                }
+            });
+        }
     }
     // What the device holds after the launch in the cell of a store to a buffer argument.
     // A kernel without a loop with barriers is followed only if that is derived for every
