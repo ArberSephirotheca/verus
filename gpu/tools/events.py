@@ -97,6 +97,10 @@ nothing to compare it with, so a document with such a site is an error here.
       "op" (and `op`, the operation's name in the model; its arguments are floats), or an `if`
       between two of them. This tool does not compute with floats, as for the other format: a
       comparison is a condition that may hold and the bits are an unknown value, by the rules above.
+    - 16-bit floats. {"kind": "float-bf16", "arg": f} is the BF16 pattern of a float value, an
+      integer that is unknown here like its bits, and the float form "of-bf16" (one argument, an
+      integer) is the float that a pattern stands for. {"kind": "pack16", "lhs": a, "rhs": b} is
+      the word with two 16-bit elements, `a` in the lower half: it is computed.
 
 The memory image. Both formats can name a value loaded from an array the kernel never writes
 (`read`, `load`), and their indices, conditions and loop bounds may depend on it. To compare them
@@ -936,9 +940,15 @@ class _Port(object):
                 return max(a, b)
             value = a + b if name == "wrapping_add" else (a - b if name == "wrapping_sub" else a * b)
             return value % (1 << bits)
-        if kind == "float-bits":
-            self._float(_field(e, "arg", "float-bits"), env)
+        if kind in ("float-bits", "float-bf16"):
+            self._float(_field(e, "arg", kind), env)
             return UNKNOWN
+        if kind == "pack16":
+            self._plain(e)
+            lo, hi = self._num(_field(e, "lhs", "pack16"), env), self._num(_field(e, "rhs", "pack16"), env)
+            if lo is UNKNOWN or hi is UNKNOWN:
+                return UNKNOWN
+            return (lo & 0xffff) | ((hi & 0xffff) << 16)
         raise EventsError("%s: expression kind '%s' is not part of %s" % (self.where, kind, PORT_FORMAT))
 
     def _float(self, e, env):
@@ -952,13 +962,13 @@ class _Port(object):
         if kind != "float":
             raise EventsError("%s: '%s' where a float value is expected" % (self.where, kind))
         form, args = _field(e, "form", "float"), _field(e, "args", "float")
-        arity = {"literal": 0, "parameter": 0, "of-bits": 1}.get(form)
-        if form not in ("literal", "parameter", "of-bits", "op") or not isinstance(args, list) \
+        arity = {"literal": 0, "parameter": 0, "of-bits": 1, "of-bf16": 1}.get(form)
+        if form not in ("literal", "parameter", "of-bits", "of-bf16", "op") or not isinstance(args, list) \
                 or (arity is not None and len(args) != arity):
             raise EventsError("%s: float of form %r with %s" % (self.where, form, json.dumps(args)[:60]))
         _field(e, {"literal": "text", "parameter": "name", "op": "op"}.get(form, "form"), "float")
         for a in args:
-            if form == "of-bits":
+            if form in ("of-bits", "of-bf16"):
                 self._num(a, env)
             else:
                 self._float(a, env)
@@ -1865,6 +1875,17 @@ def _test_port(t):
         {"kind": "float-bits", "arg": pfloat("sqrt", cell)}))
     t.error("the integer inside a float is evaluated: a parameter without a value", "has no value", lambda: _pvalue(
         {"kind": "float-bits", "arg": pfloat("of-bits", _tv("n"))}))
+    # 16-bit floats: a pattern is an unknown value, two packed elements are computed
+    pattern = {"kind": "float-bf16", "arg": scaled}
+    t.equal("the BF16 pattern of a float is an unknown index", _pvalue(pattern), ["?"])
+    t.equal("also of the float that a pattern stands for",
+            _pvalue({"kind": "float-bf16", "arg": pfloat("of-bf16", _tn(0x3f80))}), ["?"])
+    t.equal("two elements in one word, the first in the lower half",
+            _pvalue({"kind": "pack16", "lhs": _tn(3), "rhs": _tn(1)}), [0x10003])
+    t.equal("each cut to 16 bits", _pvalue({"kind": "pack16", "lhs": _tn(0x10003), "rhs": _tn(0x20001)}), [0x10003])
+    t.equal("a word with a pattern in it is unknown", _pvalue({"kind": "pack16", "lhs": pattern, "rhs": _tn(1)}), ["?"])
+    t.error("a float where the pattern is expected", "'float'", lambda: _pvalue(
+        {"kind": "float-bf16", "arg": pfloat("of-bf16", scaled)}))
     bounded = _psite("write", "A", _tv("i", "loop-variable"), binders=[("i", _tn(0), scoped)])
     t.equal("a binder bounded by it: the site once, its variable unknown",
             port_events(_pport([bounded, _psite("read", "B", _tn(7))]), Config(1)),

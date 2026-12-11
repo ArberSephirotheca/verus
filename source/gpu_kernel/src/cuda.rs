@@ -25,6 +25,8 @@ struct Printer<'k> {
     kernel: &'k Kernel,
     errors: Vec<Error>,
     uses_reduce: bool,
+    /// Does the body convert between a float and its BF16 pattern?
+    uses_bf16: bool,
     /// The parameters and locals that are floats.
     floats: Vec<String>,
 }
@@ -135,6 +137,7 @@ impl Printer<'_> {
             }
             Expr::Call(c) => ident_of(&c.func).is_some_and(|n| {
                 n == "uint_as_float"
+                    || n == "bf16_to_f"
                     || crate::sym::FOp::from_exec(&n).is_some()
                     // a shuffle gives what a lane sent
                     || (matches!(n.as_str(), "shfl" | "shfl_xor")
@@ -210,6 +213,15 @@ impl Printer<'_> {
                     }
                     Some("float_as_uint") if args.len() == 1 => {
                         self.helper("__float_as_uint", &args)
+                    }
+                    // the conversions to and from BF16: functions of their operand, declared
+                    Some("f_to_bf16") if args.len() == 1 => {
+                        self.uses_bf16 = true;
+                        self.helper("f_to_bf16", &args)
+                    }
+                    Some("bf16_to_f") if args.len() == 1 => {
+                        self.uses_bf16 = true;
+                        self.helper("bf16_to_f", &args)
                     }
                     // an operation of the model, written by its name
                     Some("f_add") if args.len() == 2 => format!("({} + {})", args[0], args[1]),
@@ -542,7 +554,13 @@ pub fn emit(kernel: &Kernel) -> Result<String, Vec<Error>> {
                 .to_string(),
         )]);
     }
-    let mut p = Printer { kernel, errors: Vec::new(), uses_reduce: false, floats: Vec::new() };
+    let mut p = Printer {
+        kernel,
+        errors: Vec::new(),
+        uses_reduce: false,
+        uses_bf16: false,
+        floats: Vec::new(),
+    };
     let cell = |c: Cell| match c {
         Cell::U32 => "unsigned int",
         Cell::F32 => "float",
@@ -591,6 +609,12 @@ pub fn emit(kernel: &Kernel) -> Result<String, Vec<Error>> {
     let mut out = String::new();
     if p.uses_reduce {
         out.push_str("__device__ unsigned int warp_reduce_sum(unsigned int value);\n\n");
+    }
+    if p.uses_bf16 {
+        // CUDA's `__float2bfloat16` and `__bfloat162float` on the pattern of 16 bits, which
+        // the kernel keeps in an `unsigned int`: what they compute is nothing to the reference
+        out.push_str("__device__ unsigned int f_to_bf16(float x);\n");
+        out.push_str("__device__ float bf16_to_f(unsigned int h);\n\n");
     }
     out.push_str(&format!("__global__ void {}({}) {{\n", kernel.name, params.join(", ")));
     out.push_str(&body);

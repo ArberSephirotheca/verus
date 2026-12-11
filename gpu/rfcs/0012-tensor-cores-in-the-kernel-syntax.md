@@ -4,14 +4,15 @@ Status: accepted by the maintainer (2026-12-10), with all six choices as propose
 is a fixed-size array, the instruction is `mma_bf16(c, a, b)`, `launch` states an element of
 a result as `NAME::mma_K_d(..)`, several stores of one thread to one buffer are followed
 when the cells differ, the conversions between `f32` and BF16 enter the trusted model as
-proposed and without a law, and BF16 is the only 16-bit format. Stages 1 and 2 are in the
-expansion (`source/gpu_kernel`); the cases are `gpu/tests/kernels/tensor` and
-`gpu/tests/kernels/values/two_cells.rs`, and the target that was written by hand for stage 1
-is an item of the model with its two rejected variants (`TS1`, `TSN1`, `TSN2`). The
-conversions are in the model (`gpu/lib/gpu.rs`, `gpu/ASSUMPTIONS.md`), with their items in
-`gpu/tests/model/bf16`. The maintainer confirmed the four points where stage 1 differs from
+proposed and without a law, and BF16 is the only 16-bit format. The three stages are in the
+expansion (`source/gpu_kernel`); the cases are `gpu/tests/kernels/tensor`,
+`gpu/tests/kernels/bf16`, and `two_cells.rs` and `split_word.rs` of
+`gpu/tests/kernels/values`, and the target that was written by hand for stage 1 is an item
+of the model with its two rejected variants (`TS1`, `TSN1`, `TSN2`). The conversions are in
+the model (`gpu/lib/gpu.rs`, `gpu/ASSUMPTIONS.md`), with their items in
+`gpu/tests/model/bf16`. The maintainer confirmed the points where stages 1 and 2 differ from
 the accepted text (2026-12-10); they are part of the description below. This file keeps what
-is not built, and the points where stage 2 differs from the accepted text, which are the
+is not built, and the points of stage 3 that the accepted text did not settle, which are the
 maintainer's to confirm.
 
 ## What is built
@@ -228,7 +229,9 @@ A register is such an accumulator when
 - the registers of A and B are, in every iteration, values that a lane can state of another
   lane, in terms of the loop variable.
 
-Any other instruction in a loop is checked for safety only.
+Several accumulators in one loop are each followed (`tensor/looped_two.rs`). An operand
+computed from the result of an instruction of the same loop is not, and any other
+instruction in a loop is checked for safety only.
 
 The host unfolds the recursion one iteration at a time. For two tiles, lane 5 and its second
 element, which is element (1, 3):
@@ -288,18 +291,119 @@ a message that says so (`tensor/staged_by_half.rs`).
 A cell is followed back when the buffer has one store in the block phase before the one of
 the load, that store is outside every loop and not an asynchronous copy, its index is
 `e + thread_idx()` with `e` the same for the block, its value is one the inference knows,
-and the phases are constants. What that thread stored may again be such a cell.
+and the phases are constants. What that thread stored may again be such a cell. The array
+may be a buffer argument instead of a shared one, which no case of the suite has.
 
 ### A lie of the generator
 
 A lie of the generator about these is rejected by the model, not by a generated lemma
-(`gpu/tools/tamper.py`, the experiments whose names begin with `mma-`): registers 1 and 2 of
+(`gpu/tools/tamper.py`, experiments whose names begin with `mma-`): registers 1 and 2 of
 A exchanged in `mma_0_word` and in everything derived from it (`operand-inv`); a schedule of
 the warp that has a barrier where the body has the instruction (`participation`); the
 register of an accumulator declared to hold, after an iteration, the lane's elements of the
 result in the reverse order (`operand-inv`); a loop of four rounds followed as one of five
 (`values`); and a staged register declared as what the lane itself stored, not the thread
 of the cell (`operand-inv`).
+
+### Floats of 16 bits in a body
+
+The result of a multiply-accumulate is `f32`; the multiplicand of the next one is BF16, and
+so is the output of a kernel that writes 16-bit floats. Two products with a conversion in
+between are the skeleton of attention on the tensor cores (`tensor/two_products.rs`):
+
+```rust
+kernel fn attend(q: &Buf, kt: &Buf, vt: &Buf, o: &Buf)
+    requires grid_dim() == 1, block_dim() == 32,
+        q.len() == 128, kt.len() == 128, vt.len() == 64, o.len() == 64,
+{
+    let g = thread_idx() / 4;
+    let t = thread_idx() % 4;
+    let a = [q[g * 8 + t], q[(g + 8) * 8 + t], q[g * 8 + t + 4], q[(g + 8) * 8 + t + 4]];
+    // the scores of 16 queries against keys 0 to 7, and against keys 8 to 15
+    let k0 = [kt[g * 8 + t], kt[g * 8 + t + 4]];
+    let k1 = [kt[(g + 8) * 8 + t], kt[(g + 8) * 8 + t + 4]];
+    let s0 = mma_bf16([0.0; 4], a, k0);
+    let s1 = mma_bf16([0.0; 4], a, k1);
+    // the weights of the lane's two queries: its fragment of a 16 x 16 matrix of BF16
+    let p = [
+        f_to_bf16(s0[0].exp2()) | (f_to_bf16(s0[1].exp2()) << 16),
+        f_to_bf16(s0[2].exp2()) | (f_to_bf16(s0[3].exp2()) << 16),
+        f_to_bf16(s1[0].exp2()) | (f_to_bf16(s1[1].exp2()) << 16),
+        f_to_bf16(s1[2].exp2()) | (f_to_bf16(s1[3].exp2()) << 16),
+    ];
+    let v = [vt[g * 8 + t], vt[g * 8 + t + 4]];
+    let d = mma_bf16([0.0; 4], p, v);    // the weights times the values
+    o[g * 4 + t] = f_to_bf16(d[0]) | (f_to_bf16(d[1]) << 16);
+    o[(g + 8) * 4 + t] = f_to_bf16(d[2]) | (f_to_bf16(d[3]) << 16);
+}
+```
+
+Nothing is loaded between the products. What a lane supplies to the third instruction, two
+weights to a word, is a function of what the lanes loaded at the start, so every lane can
+state it of every other lane, and the host learns an element of the output in terms of what
+it uploaded:
+
+```rust
+/// The score of query `r` against key `k`: keys 0 to 7 are the first 64 cells of `km`.
+pub open spec fn score(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, r: int, k: int) -> f32 {
+    mma_bf16_elem(r, k % 8, row(qm, 0, r), row(km, (k / 8) * 64, k % 8), 0.0f32)
+}
+
+/// The weights of query `r`: sixteen BF16 elements.
+pub open spec fn weights(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, r: int) -> Seq<u32> {
+    Seq::new(16, |k: int| bf16_of_f32(fexp2(score(qm, km, r, k))))
+}
+
+// in the host, after `attend::launch(&mut dev, 1, 32, &q, &kt, &vt, &o)`:
+let w = dev.download(&o, 9 * 4 + 1);    // elements (9, 2) and (9, 3) of the output
+assert(half(w, 1) == bf16_of_f32(mma_bf16_elem(9, 3, weights(qm, km, 9), row(vm, 0, 3), 0.0f32)));
+```
+
+The upper half of the cell is the BF16 pattern of row 9 of the weights times column 3 of the
+values; a weight is the pattern of `exp2` of a score, and a score is a row of `q` times a
+key. The host's lemma is three steps (the two rows of the scores, the row of the weights,
+the column of the values), and it uses the model's lemmas about `half` and `pack16`. The
+weights of this case are not normalised. The same kernel with each pair of weights packed
+the other way round is as safe and computes another product; `launch` says so, and the
+host's claim is refused (`tensor/two_products_swapped.rs`).
+
+What the author writes:
+
+- **The conversions**, by the names of the model: `f_to_bf16(x)`, a `u32` below 2^16, and
+  `bf16_to_f(h)`. The inference names their results (`bf16_of_f32`, `f32_of_bf16`) and
+  computes nothing, as the model has no law between them (`bf16/no_round_trip.rs`).
+- **Two elements in a word**, with Rust's own operators: `lo | (hi << 16)`, in either order.
+  Where `lo` is a value that the inference knows to be below 2^16 (the result of
+  `f_to_bf16`, a half of a word, a value masked to 16 bits or fewer, a literal), the word is
+  the model's `pack16(lo, hi)`, and `launch` states the cell so (`bf16/packed_output.rs`;
+  the host that claims the other half is `bf16/other_half.rs`). `hi` may be any word:
+  `pack16` keeps its lower half.
+- **A half of a word**, likewise: `w & 0xffff` or `w % 65536`, and `w >> 16` or `w / 65536`.
+  As the pattern that `bf16_to_f` takes it is stated as the model's `half(w, 0)` and
+  `half(w, 1)`, also when a condition chooses the half (`bf16/input.rs`). The pattern has
+  to have 16 bits: a whole cell is refused at the call (`bf16-pattern`,
+  `bf16/whole_word.rs`).
+
+To the inference a mask is a remainder and a shift right is a quotient, and Verus does not
+know that of Rust's operators by itself. The body shows it at each operation, by Verus's
+bit-vector solver: of `x & m` for a mask `2^k - 1`, of `x >> k`, and of `lo | (hi << 16)`
+that it is `pack16(lo, hi)` when `lo` is below 2^16; a call of `bf16_to_f` comes with what
+the two halves of a word are. Two things about these proofs were wrong before this stage and
+are not specific to BF16:
+
+- A shift right had none. A kernel that stores `x[i] >> 3` was followed and then refused by
+  Verus at the promise of its thread. No case had a shift; `values/split_word.rs` is one
+  now.
+- A proof was written only where the pass that writes the body knew the operands. That pass
+  knows less than the pass that follows the values: not what a multiply-accumulate returns,
+  and not what a local holds after a loop. The pass for values now records where it
+  recognised such an operation, and the body gets the proof there too. Without it the
+  kernel above was refused at its third instruction.
+
+A lie of the generator is rejected by the model (`gpu/tools/tamper.py`): a stored word
+declared with its two elements exchanged (`values`), the converted half declared as the
+other one (`values`), and the pairs of weights that the lanes hand to the second product
+declared the other way round (`operand-inv`).
 
 ### Several stores of one thread to one buffer
 
@@ -325,33 +429,25 @@ lemma of their own every case passes with less than half of it. An author who wa
 every host the lemma states the matrix view once, in an `ensures` of the kernel with its
 proof (RFC 0007, kind B).
 
-## Where stage 2 differs from the accepted text
+## What the accepted text did not settle for stage 3
 
-1. **No invariant is written for an accumulator.** Accepted: the result of an earlier
-   multiply-accumulate in a loop, "with an invariant on the register as in RFC 0007, kind
-   C". Built: the expansion defines the register as a function of the iteration and writes
-   the invariant itself. An invariant `local == e` of the author needs an expression for the
-   register in the kernel's terms, and the register is the device's function applied once
-   per iteration to what all the lanes supply: the only expression for it is the function
-   that the expansion generates.
-2. **Which loops.** The accepted text says "in a loop". Built: the accumulator as described
-   above (a statement of the body of a `for` loop that is in no other loop, the register
-   changed by nothing else). Several accumulators in one loop are each followed
-   (`tensor/looped_two.rs`); an operand computed from the result of an instruction of the
-   same loop is not.
-3. **Which cells of shared memory.** Accepted: "a cell of shared memory that another thread
-   stored in an earlier phase". Built: the phase before, through one store at an index
-   `e + thread_idx()`, as described above. A thread that stores several cells of the array,
-   a store in a loop, a copy, and staging inside the loop of an accumulator are not
-   followed. The same is done for a buffer argument that is stored to in the phase before,
-   which no case of the suite has.
-4. **A cell of the buffer that the kernel stores to.** Built for a load in the first block
-   phase, where the cell is what the launch found, and after a barrier by point 3.
-5. **The names in the expansion.** New: `mma_K_ab`, `mma_K_init`, `mma_K_acc`. The functions
-   of an accumulator take the iteration (`v__`) after the buffers and the parameters, and
-   its `mma_K_kept` takes the iteration and the place in the schedule of the warp. The
-   launch of a generated quantifier is `l__`: a kernel with a parameter named `l` did not
-   expand to something Verus accepts before.
+The accepted text names the stage (the conversions in a body, 16-bit output) and the
+model's functions. The rest is as built, and is the maintainer's to confirm:
+
+1. **Operators, not names, for the pair and the halves.** A kernel writes
+   `lo | (hi << 16)`, `w & 0xffff` and `w >> 16`, and the kernel says `pack16` and `half`.
+   The alternative is `pack16(lo, hi)` and `half(w, e)` as operations of the kernel syntax,
+   which the model would have to get as executable functions. The operators need nothing in
+   the model and are what CUDA code has; the price is point 2.
+2. **The pair is recognised by its shape.** `|` of an operand and an operand shifted left by
+   the literal 16, with a lower operand that the inference knows to be below 2^16. Written
+   with `+`, as a multiplication by 65536, or with a lower operand of which nothing is
+   known, the word is a value that the inference does not know: the kernel is checked for
+   safety, and `gpu/x followed` says `store-value`. (With `+` Verus also asks, as for any
+   sum in Rust, that it does not overflow.)
+3. **The twin.** A kernel with a conversion and no multiply-accumulate has a twin, which
+   declares the two conversions as device functions without a body. The reference accepts
+   such a twin, and it agrees on the five cases of `bf16/`.
 
 ## Not built
 
@@ -361,8 +457,8 @@ proof (RFC 0007, kind B).
    from one store `e + thread_idx()` of the phase before. The second is the shape of a
    kernel that fetches its tiles into shared memory in a loop, and belongs with the fetch
    of a tile (RFC 0010, stage 3). Such kernels are checked for safety.
-3. The conversions in a body (`f_to_bf16`, `bf16_to_f` are in the model and not in the
-   kernel syntax), and 16-bit output.
+3. Of stage 3: a pair or a half that is not written as above (point 2 of the section
+   before).
 
 One cost that showed: a kernel of two warps with the four stores of every lane
 (`w = thread_idx() / 32`, `g = thread_idx() % 32 / 4`, `t = thread_idx() % 4`) has ten race
@@ -424,5 +520,6 @@ interface (`mma_sync`, with `load_matrix_sync` and `store_matrix_sync`), and req
 operands to be `nvcuda::wmma::fragment`s. A kernel of this RFC fills its registers itself,
 for which the reference has no form. So a kernel with `mma_bf16` has no twin: the printer of
 twins says so, and the conformance tool records the case as one without a twin, as for the
-asynchronous copies (RFC 0010). The two cases of several stores without the instruction
-(`values/two_cells.rs` and its rejected variant) have twins, and the reference agrees.
+asynchronous copies (RFC 0010). The cases without the instruction have twins, and the
+reference agrees: the two of several stores (`values/two_cells.rs` and its rejected
+variant), `values/split_word.rs`, and the five of `bf16/`.

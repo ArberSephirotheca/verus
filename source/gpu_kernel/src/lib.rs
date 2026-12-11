@@ -2350,4 +2350,174 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
             cuda::emit(&k).err().expect("no twin").into_iter().map(|e| e.msg).collect();
         assert!(why.len() == 1 && why[0].contains("has no CUDA twin"), "{:?}", why);
     }
+
+    // ---- 16-bit floats in a body (gpu/rfcs/0012) ----------------------------------------------
+
+    /// Does the inference follow the values of the kernel?
+    fn follows(src: &str) -> bool {
+        analysed(src).inferred.values.is_ok()
+    }
+
+    #[test]
+    fn two_bf16_elements_in_a_word_are_the_pair_of_the_model() {
+        let k = |e: &str| {
+            format!(
+                "kernel fn k(a: f32, b: f32, raw: &Buf, y: &Buf) {{
+                    let lo = f_to_bf16(a);
+                    let hi = f_to_bf16(b);
+                    y[thread_idx()] = {};
+                }}",
+                e
+            )
+        };
+        let pair = "(pack16(bf16_of_f32(a), bf16_of_f32(b)) as int)";
+        assert_eq!(stored(&k("lo | (hi << 16)")), pair);
+        assert_eq!(stored(&k("(hi << 16) | lo")), pair);
+        // one conversion is the model's function of the float, and nothing is computed
+        assert_eq!(stored(&k("lo")), "(bf16_of_f32(a) as int)");
+        assert_eq!(
+            stored(&k("f_to_bf16(bf16_to_f(raw[0] & 0xffff))")),
+            "(bf16_of_f32(f32_of_bf16(half(l.run.grid().stable(raw.id(), 0int), 0))) as int)"
+        );
+        // the upper element may be any word (the model keeps its lower half) ...
+        assert_eq!(
+            stored(&k("lo | (raw[0] << 16)")),
+            "(pack16(bf16_of_f32(a), l.run.grid().stable(raw.id(), 0int)) as int)"
+        );
+        // (a cell as an operand of the pair is the device before the launch for the host)
+        let (text, errors) = expansion(&k("lo | (raw[0] << 16)"));
+        assert!(errors.is_empty(), "{:?}", errors);
+        assert!(
+            squeezed(&text).contains(
+                "final(dev).mem(y.id(),(t__asint))==pack16(bf16_of_f32(a),(*old(dev)).mem(raw.id(),0int))"
+            ),
+            "{}",
+            text
+        );
+        // ... the lower one has to be below 2^16 for the word to be the pair
+        assert!(!follows(&k("raw[0] | (hi << 16)")));
+        assert!(follows(&k("(raw[0] & 0xffff) | (hi << 16)")));
+        assert!(follows(&k("(raw[0] >> 16) | (hi << 16)")));
+        // other shapes are not the pair
+        for e in ["lo | (hi << 8)", "lo | hi", "(lo << 16) | (hi << 16)"] {
+            assert!(!follows(&k(e)), "{}", e);
+        }
+    }
+
+    #[test]
+    fn a_bf16_pattern_taken_from_a_word_is_the_half_of_the_model() {
+        let k = |e: &str| {
+            format!(
+                "kernel fn k(raw: &Buf, y: &Buf<f32>) {{
+                    let w = raw[thread_idx()];
+                    y[thread_idx()] = bf16_to_f({});
+                }}",
+                e
+            )
+        };
+        let cell = "l.run.grid().stable(raw.id(), (tid as int))";
+        let half = |e: u8| format!("(f32_to_bits(f32_of_bf16(half({}, {}))) as int)", cell, e);
+        // either spelling of a half
+        assert_eq!(stored(&k("w >> 16")), half(1));
+        assert_eq!(stored(&k("w / 65536")), half(1));
+        assert_eq!(stored(&k("w & 0xffff")), half(0));
+        assert_eq!(stored(&k("w % 65536")), half(0));
+        // the half that a condition chooses
+        assert_eq!(
+            stored(&k("if thread_idx() % 2 == 0 { w & 0xffff } else { w >> 16 }")),
+            format!(
+                "(f32_to_bits(f32_of_bf16((if (((tid as int) % 2int) == 0int) {{ half({c}, 0) }} else {{ half({c}, 1) }}))) as int)",
+                c = cell
+            )
+        );
+        // a pattern that is no half of a word: as it is
+        assert_eq!(stored(&k("w")), format!("(f32_to_bits(f32_of_bf16({})) as int)", cell));
+    }
+
+    #[test]
+    fn the_body_shows_what_the_bit_operations_are() {
+        let body = |src: &str| {
+            let (text, errors) = expansion(src);
+            assert!(errors.is_empty(), "{:?}", errors);
+            squeezed(&text)
+        };
+        // a shift right is the quotient that the inference works with
+        let text =
+            body("kernel fn k(x: &Buf, y: &Buf) { y[thread_idx()] = x[thread_idx()] >> 3; }");
+        assert!(text.contains("/8)by(bit_vector)requiresshifted__"), "{}", text);
+        // a word of two elements is the pair when the lower one is below 2^16
+        let text = body(
+            "kernel fn k(a: f32, b: f32, y: &Buf) {
+                y[thread_idx()] = f_to_bf16(a) | (f_to_bf16(b) << 16);
+            }",
+        );
+        assert!(text.contains(">0xffff||packed__"), "{}", text);
+        assert!(text.contains("by(bit_vector)requirespacked__"), "{}", text);
+        // a conversion from BF16 comes with what the halves of a word are, whatever the
+        // inference knows of the pattern: the body has to show that it is below 2^16
+        for arg in ["x[thread_idx()] >> 16", "x[thread_idx()]"] {
+            let text = body(&format!(
+                "kernel fn k(x: &Buf, y: &Buf<f32>) {{ y[thread_idx()] = bf16_to_f({}); }}",
+                arg
+            ));
+            for fact in [
+                "assert(forall|w__:u32|#[trigger](w__>>16)==w__/65536)by(bit_vector);",
+                "assert(forall|w__:u32|#[trigger](w__&0xffff)==w__%65536)by(bit_vector);",
+            ] {
+                assert!(text.contains(fact), "{}: {}", arg, text);
+            }
+        }
+    }
+
+    #[test]
+    fn a_proof_is_written_where_only_the_walk_for_values_knows_the_operands() {
+        // What a multiply-accumulate returns is known to the walk for values, not to the
+        // walk that writes the body. The kernel says that the word is the pair, so the body
+        // has to come with the proof of it.
+        let src = tile(
+            ", o: &Buf",
+            "let d = mma_bf16(acc, a, b);
+             o[thread_idx()] = f_to_bf16(d[0]) | (f_to_bf16(d[1]) << 16);",
+        );
+        assert!(stored(&src).starts_with("(pack16(bf16_of_f32("), "{}", stored(&src));
+        let (text, errors) = expansion(&src);
+        assert!(errors.is_empty(), "{:?}", errors);
+        assert!(squeezed(&text).contains("by(bit_vector)requirespacked__"), "{}", text);
+        // the same of a mask and of a shift
+        let src = tile(
+            ", o: &Buf",
+            "let d = mma_bf16(acc, a, b);
+             o[thread_idx()] = (f_to_bf16(d[0]) & 0xff) + (f_to_bf16(d[1]) >> 8);",
+        );
+        assert!(follows(&src));
+        let (text, errors) = expansion(&src);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text = squeezed(&text);
+        assert!(text.contains("%256)by(bit_vector)requiresmasked__"), "{}", text);
+        assert!(text.contains("/256)by(bit_vector)requiresshifted__"), "{}", text);
+    }
+
+    #[test]
+    fn the_twin_declares_the_two_conversions() {
+        let tokens = preprocess(
+            "kernel fn k(a: f32, x: &Buf, y: &Buf)
+                requires grid_dim() == 1, block_dim() <= x.len(), block_dim() <= y.len(),
+            {
+                y[thread_idx()] = f_to_bf16(a * bf16_to_f(x[thread_idx()] >> 16));
+            }"
+            .parse()
+            .unwrap(),
+        );
+        let items = verus_syn::parse2::<Items>(tokens).unwrap().0;
+        let k = parse_items(&items).remove(0).ok().unwrap();
+        let twin = cuda::emit(&k).ok().unwrap();
+        assert!(
+            twin.contains(
+                "__device__ unsigned int f_to_bf16(float x);\n__device__ float bf16_to_f(unsigned int h);\n"
+            ),
+            "{}",
+            twin
+        );
+        assert!(twin.contains("f_to_bf16(a * bf16_to_f(x[threadIdx.x] >> 16))"), "{}", twin);
+    }
 }
