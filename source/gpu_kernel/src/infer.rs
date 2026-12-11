@@ -779,6 +779,101 @@ fn cell_query(ix: &verus_syn::ExprIndex) -> Option<(String, &Expr)> {
     }
 }
 
+/// A clause of the launch contract (`requires`) as the expansion states it.
+pub struct Clause {
+    /// The clause, with every cell of a buffer that it names as the value of the model.
+    pub expr: Expr,
+    /// It names a cell of a buffer (gpu/rfcs/0013): it is a fact about what the device holds
+    /// when the kernel is launched, and the host is asked for it of that.
+    pub contents: bool,
+}
+
+/// Rewrites the cells of buffers that a clause of the launch contract names (gpu/rfcs/0013):
+/// `buf[i]`, cell `i` of a buffer argument that the kernel never stores to, as the launch
+/// finds it. Nobody stores to such a cell, so it has one value for the whole launch, and that
+/// is what every load of it by any thread of any block returns (`GridRun::stable`). A cell of
+/// a buffer of `f32` cells is the float with the bits that the model has for it.
+struct ContractCells<'a> {
+    kernel: &'a Kernel,
+    stored: &'a HashSet<String>,
+    /// The buffers of which the clauses name a cell.
+    named: HashSet<String>,
+    /// Did the clause that is being rewritten name one?
+    found: bool,
+    errors: Vec<Error>,
+}
+
+impl VisitMut for ContractCells<'_> {
+    fn visit_expr_mut(&mut self, e: &mut Expr) {
+        visit_mut::visit_expr_mut(self, e);
+        let Expr::Index(ix) = e else { return };
+        if let Some((query, buf)) = cell_query(ix) {
+            if let Some(b) = local_name(buf).filter(|b| self.kernel.is_buffer(b)) {
+                self.errors.push(Error::new(
+                    ix.span(),
+                    format!(
+                        "`{query}({b})[..]` in `requires`: a cell is written `{b}[..]` there, the cell as the launch finds it; a launch contract has no other moment to speak of"
+                    ),
+                ));
+            }
+            return;
+        }
+        let Some(buf) = local_name(&ix.expr).filter(|b| self.kernel.is_buffer(b)) else { return };
+        let span = ix.span();
+        if self.kernel.shared.iter().any(|s| s.name == buf) {
+            self.errors.push(Error::new(
+                span,
+                format!(
+                    "`{buf}[..]` in `requires`: `{buf}` is a shared array of the kernel, which every block gets when it starts; it holds nothing at the launch that a contract could speak of"
+                ),
+            ));
+            return;
+        }
+        if self.stored.contains(&buf) {
+            self.errors.push(Error::unsupported(
+                span,
+                Missing::StoredContents,
+                &format!(
+                    "`{buf}[..]` in `requires` is a cell of a buffer argument that the kernel never stores to, as the launch finds it; the kernel stores to `{buf}`"
+                ),
+            ));
+            return;
+        }
+        self.found = true;
+        self.named.insert(buf.clone());
+        let b = Ident::new(&buf, span);
+        // (an attribute of the cell, `#[trigger]`, stays on what the cell becomes)
+        let (idx, attrs) = (&ix.index, &ix.attrs);
+        *e = if self.kernel.is_float_buf(&buf) {
+            parse_quote_spanned! {span=>
+                #(#attrs)* f32_of_bits(launch.run.grid().stable(#b.id(), (#idx) as int))
+            }
+        } else {
+            parse_quote_spanned! {span=>
+                #(#attrs)* (launch.run.grid().stable(#b.id(), (#idx) as int))
+            }
+        };
+    }
+}
+
+/// The clauses of the launch contract with their cells of buffers rewritten, and the buffers
+/// of which they name a cell. The launch queries are left to the expansion (`SpecQueries`).
+fn contract_of(
+    kernel: &Kernel,
+    stored: &HashSet<String>,
+) -> (Vec<Clause>, HashSet<String>, Vec<Error>) {
+    let mut cells =
+        ContractCells { kernel, stored, named: HashSet::new(), found: false, errors: Vec::new() };
+    let mut clauses = Vec::new();
+    for r in &kernel.requires {
+        let mut expr = r.clone();
+        cells.found = false;
+        cells.visit_expr_mut(&mut expr);
+        clauses.push(Clause { expr, contents: cells.found });
+    }
+    (clauses, cells.named, cells.errors)
+}
+
 /// Rewrites the cells of memory that a specification of the body names (an invariant, an
 /// assertion): `old(buf)[i]`, cell `i` of a buffer argument that the kernel never stores to,
 /// as it was before the launch (every thread of the launch loads that value); `entry(buf)[i]`,
@@ -1247,6 +1342,10 @@ struct Walker<'k> {
     /// The names the body stores through. A load from a buffer parameter that is not among
     /// them is a value with a name (`Sym::Load`).
     stored: Rc<HashSet<String>>,
+    /// The buffer arguments of which the launch contract names a cell (gpu/rfcs/0013). What
+    /// the contract says of a cell is a fact about every load of it, so every load of such a
+    /// buffer comes with the proof that it returns the value of the contract.
+    contents: Rc<HashSet<String>>,
     /// The loaded values that the protocol or a proof in the body mentions. `None` during
     /// the walks that find them out; in the last walk a load of one of them comes with the
     /// proof that it is that value.
@@ -2872,6 +2971,20 @@ impl<'k> Walker<'k> {
                         Some(quote::quote_spanned! {span=>
                             #[verifier::custom_err(#msg)]
                             assert(#th@.quiescent(self.#b.id(), #idx as int));
+                        })
+                    }
+                    // What the launch contract says of the cell is a fact about this load.
+                    _ if self.contents.contains(&buf) => {
+                        self.proto.quiet.insert(buf.clone());
+                        let quiet = Ident::new(&format!("quiet__{}", buf), span);
+                        let msg = format!(
+                            "the launch contract of the kernel says what `{}` holds; a load of it returns that only if no thread stores to `{}`, which could not be shown",
+                            buf, buf
+                        );
+                        Some(quote::quote_spanned! {span=>
+                            self.#quiet();
+                            #[verifier::custom_err(#msg)]
+                            assert(#th@.grid_quiescent(self.#b.id(), #idx as int));
                         })
                     }
                     _ => None,
@@ -5900,6 +6013,8 @@ pub struct Inferred {
     pub values: Result<Plan, NotFollowed>,
     /// The block phase in which every thread ends: the number of block barriers it executes.
     pub last_bp: Sym,
+    /// The clauses of the launch contract, in the order written.
+    pub contract: Vec<Clause>,
 }
 
 pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
@@ -5929,6 +6044,8 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     let mut stored = Stored::default();
     stored.visit_block(&body);
     let stored = Rc::new(stored.0);
+    let (contract, contents, contract_errors) = contract_of(kernel, &stored);
+    let contents = Rc::new(contents);
     let copies = CopyOps::of_block(&body).any();
     let walker = |scopes: Option<Rc<Vec<(String, Option<Scope>)>>>,
                   used: Option<Rc<BTreeSet<Sym>>>| Walker {
@@ -5945,6 +6062,7 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         in_while: 0,
         fresh: 0,
         stored: stored.clone(),
+        contents: contents.clone(),
         used,
         printed: Rc::new(RefCell::new(BTreeSet::new())),
         scoped_seq: 0,
@@ -6077,11 +6195,12 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         body.stmts.push(parse_quote_spanned! {span=> #keeps });
     }
     let _ = w.kernel;
+    w.errors.extend(contract_errors);
     if !w.errors.is_empty() {
         return Err(w.errors);
     }
     w.proto.block = std::mem::take(&mut w.block_sched);
     w.proto.warp = std::mem::take(&mut w.warp_sched);
     let last_bp = w.c.bp.clone();
-    Ok(Inferred { protocol: w.proto, body, values: plan, last_bp })
+    Ok(Inferred { protocol: w.proto, body, values: plan, last_bp, contract })
 }

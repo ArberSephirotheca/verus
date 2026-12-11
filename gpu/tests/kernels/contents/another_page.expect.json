@@ -1,0 +1,5 @@
+{
+ "case": "contents/another_page.rs",
+ "twin": null,
+ "no_twin": "a kernel with a tensor-core multiply-accumulate has no CUDA twin: the reference reads `mma_sync` on `wmma` fragments, not registers that the kernel fills itself"
+}

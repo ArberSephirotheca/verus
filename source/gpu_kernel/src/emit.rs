@@ -197,7 +197,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
     }
 
     // ---- the launch contract ---------------------------------------------------------
-    let mut requires: Vec<Expr> = kernel.requires.clone();
+    let mut requires: Vec<Expr> = inferred.contract.iter().map(|c| c.expr.clone()).collect();
     {
         let mut q = SpecQueries { launch: "launch", tid: None, errors: Vec::new() };
         for r in requires.iter_mut() {
@@ -273,6 +273,17 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
     let mut contract_fns = Vec::new();
     let mut contract_calls = Vec::new();
     for (i, (clause, written)) in requires.iter().zip(kernel.requires.iter()).enumerate() {
+        // A clause about what a buffer holds is a fact about the device's memory at the
+        // launch: the model asks for the precondition of a kernel only of the runs that start
+        // from it (`launch_grid_v`), and so does the launch of the host (gpu/rfcs/0013).
+        let block = quote! {
+            l__.gdim == grid_dim && l__.bidx < grid_dim && l__.bdim == block_dim && l__.cdim == 1
+        };
+        let asked_of = if inferred.contract[i].contents {
+            quote!(#block && starts_from(l__, *old(dev)))
+        } else {
+            block
+        };
         let f = format_ident!("contract_{}", i);
         let shown: String = crate::fmt::pretty(quote::ToTokens::to_token_stream(written))
             .split_whitespace()
@@ -293,8 +304,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
         launch_requires.push(quote! {
             #![verifier::custom_err(#msg)]
             forall|l__: Launch| #![trigger Self::#f(l__ #(, #param_names)*)]
-                !(l__.gdim == grid_dim && l__.bidx < grid_dim && l__.bdim == block_dim && l__.cdim == 1)
-                    || Self::#f(l__ #(, #param_names)*),
+                !(#asked_of) || Self::#f(l__ #(, #param_names)*),
         });
     }
 

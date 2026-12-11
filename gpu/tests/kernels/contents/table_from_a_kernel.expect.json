@@ -1,0 +1,48 @@
+{
+ "case": "contents/table_from_a_kernel.rs",
+ "reference": {
+  "commit": "3b41f9c13b88cb878ef7d1a1b76820eb87797494",
+  "flags": [
+   "--all-dims",
+   "--all-levels"
+  ],
+  "class": "drf",
+  "kernels": [
+   {
+    "name": "assign",
+    "status": "drf"
+   },
+   {
+    "name": "gather",
+    "status": "drf"
+   }
+  ],
+  "barrier_divergence": "attended"
+ },
+ "launches": [
+  {
+   "launch": {
+    "block_dim": 4,
+    "grid_dim": 2,
+    "params": {}
+   },
+   "error": "the faial-protocol document has several kernels ('assign', 'gather'): choose one with --kernel"
+  },
+  {
+   "launch": {
+    "block_dim": 3,
+    "grid_dim": 1,
+    "params": {}
+   },
+   "error": "the faial-protocol document has several kernels ('assign', 'gather'): choose one with --kernel"
+  },
+  {
+   "launch": {
+    "block_dim": 34,
+    "grid_dim": 1,
+    "params": {}
+   },
+   "error": "the faial-protocol document has several kernels ('assign', 'gather'): choose one with --kernel"
+  }
+ ]
+}

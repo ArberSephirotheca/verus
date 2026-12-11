@@ -6,8 +6,8 @@
 //   }
 // Inside a block every thread loads the same entry, so the threads of a block stay apart.
 // Two blocks load two entries, and nothing says the entries differ: race free only for a
-// table without repeated entries, which is a fact about the contents of memory that a
-// kernel has no way to require yet.
+// table without repeated entries, which is a fact about the contents of memory. With a
+// contract that says so the kernel is accepted: ../contents/distinct_pages.rs.
 use crate::gpu::*;
 use vstd::prelude::*;
 
