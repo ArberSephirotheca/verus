@@ -9,6 +9,8 @@
 // The host uploads nothing to the table. The launch of `assign` tells it what every cell of
 // `pt` holds afterwards, from that it shows the clause of `gather`, and the launch of
 // `gather` is accepted: the two kernels and the host are checked as one program.
+// So is the result. Thread 13 of a block of `gather` has row 1, `assign` put row 1 in page 3,
+// and the host reads from the cell of that thread the 77 that it put in cell 5 of page 3.
 use crate::gpu::*;
 use vstd::prelude::*;
 
@@ -48,7 +50,12 @@ pub fn host() {
     assert forall|i: int| 0 <= i < 8 implies #[trigger] dev.mem(pt.id(), i) < 4 by {
         assert(assign::pt_cell(0, i as nat));
     }
+    dev.upload(&kv, 3 * 8 + 5, 77);
     gather::launch(&mut dev, 2, 64, &pt, &kv, &out);
+    assert(assign::pt_cell(0, 1));
+    assert(gather::out_cell(1, 13));
+    let v = dev.download(&out, 64 + 13);
+    assert(v == 77);
 }
 
 } // verus!

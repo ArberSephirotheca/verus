@@ -75,8 +75,15 @@ pub struct Output {
     pub store: usize,
     /// When the clause applies, for the storing thread `Sym::Tid`: the conditions of the
     /// store, and that the cells it loaded from were stored to by a thread of the block.
+    /// Over the device before the launch, as `index`, `guards` and `value` are: a cell of a
+    /// buffer nobody stores to that the kernel names by the launch (`Sym::Load`) is that cell
+    /// of the device (`Sym::Mem`).
     pub stored: Vec<Sym>,
-    /// The value, over the device before the launch (`Sym::Mem`).
+    /// The index of the cell.
+    pub index: Sym,
+    /// The conditions of the store.
+    pub guards: Vec<Sym>,
+    /// The value.
     pub value: Sym,
     pub steps: Vec<Step>,
     /// The expressions of loop invariants in the value (`Sym::Spec`), each as the kernel
@@ -242,6 +249,18 @@ fn loaded(s: &Sym) -> bool {
     })
 }
 
+/// Does the value depend on memory in another way than through cells of buffers that the
+/// kernel never stores to (`Sym::Load`, also one at an index that is such a load)? Such a cell
+/// has one value for the whole launch, the one the device held before it.
+fn beyond_the_launch(s: &Sym) -> bool {
+    s.mentions(&|x| {
+        matches!(
+            x,
+            Sym::BlockLoad(..) | Sym::WarpLoad(..) | Sym::At(..) | Sym::Mem(..) | Sym::Spec(..)
+        )
+    })
+}
+
 /// The value `v` of thread `Sym::Tid`, for the thread `thread`.
 pub(crate) fn at_thread(v: &Sym, thread: &Sym) -> Sym {
     v.replace(&|x| match x {
@@ -368,7 +387,8 @@ impl Resolver<'_> {
                         self.cond(cmp(CmpOp::Le, int(0), w.clone()));
                         self.cond(cmp(CmpOp::Lt, w.clone(), Sym::Bdim));
                         for g in &s.guards {
-                            self.cond(at_thread(g, &w));
+                            let g = self.host(&at_thread(g, &w))?;
+                            self.cond(g);
                         }
                         self.step(Step::Stored {
                             site: s.site,
@@ -681,11 +701,16 @@ pub fn plan(
                 format!("a store to `{}` under a condition on the variable of another loop", s.buf),
             ));
         }
-        if loaded(&index) || s.guards.iter().any(loaded) {
+        // A value loaded from a buffer nobody stores to is the same for the whole launch, and
+        // the host knows it: the cell of the device before the launch (gpu/rfcs/0013). The
+        // other loaded values that the place of an access can mention are those of a buffer
+        // the kernel stores to that a barrier or a collective depends on (above): what the
+        // host knows of such a cell is not worked out here.
+        if beyond_the_launch(&index) || s.guards.iter().any(beyond_the_launch) {
             return Err(NotFollowed::new(
                 Kind::MemoryDependentAccess,
                 format!(
-                    "a store to `{}` whose index or condition depends on a loaded value",
+                    "a store to `{}` whose index or condition depends on a loaded value that a barrier or a collective depends on",
                     s.buf
                 ),
             ));
@@ -719,8 +744,17 @@ pub fn plan(
             Sym::BlockLoad(..) | Sym::WarpLoad(..) => {
                 bad = Some("a loaded value that a barrier or a collective depends on".into())
             }
-            Sym::Load(_, i) if loaded(i) => bad = Some("a load at a loaded index".into()),
-            Sym::At(_, i, _) if loaded(i) => bad = Some("a load at a loaded index".into()),
+            // (an index loaded through a table that nobody stores to is a cell of the device
+            // before the launch, as the load itself is)
+            Sym::Load(_, i) if beyond_the_launch(i) => {
+                bad = Some("a load at an index loaded from a buffer the kernel stores to".into())
+            }
+            Sym::At(_, i, _) if loaded(i) => {
+                bad = Some(
+                    "a load at a loaded index from a buffer the kernel stores to or from a shared array"
+                        .into(),
+                )
+            }
             _ => {}
         });
         if let Some(what) = bad {
@@ -841,13 +875,18 @@ pub fn plan(
         for b in &s.binders {
             let binder = &proto.binders[*b];
             if let (Some(lo), Some(hi)) = (&binder.lo, &binder.hi) {
-                r.cond(cmp(CmpOp::Le, lo.clone(), Sym::Var(*b)));
-                r.cond(cmp(CmpOp::Lt, Sym::Var(*b), hi.clone()));
+                let (lo, hi) = (r.host(lo)?, r.host(hi)?);
+                r.cond(cmp(CmpOp::Le, lo, Sym::Var(*b)));
+                r.cond(cmp(CmpOp::Lt, Sym::Var(*b), hi));
             }
         }
+        let mut guards = Vec::new();
         for g in &s.guards {
+            let g = r.host(g)?;
             r.cond(g.clone());
+            guards.push(g);
         }
+        let index = r.host(&s.index)?;
         r.step(Step::Stored {
             site: s.site,
             buf: s.buf.clone(),
@@ -865,6 +904,8 @@ pub fn plan(
         Ok(Output {
             store: k,
             stored: r.conds,
+            index,
+            guards,
             value,
             steps: r.steps,
             same: r.same,
@@ -1071,11 +1112,16 @@ mod tests {
                 }",
             ),
             (
+                // (a value loaded from a buffer nobody stores to is followed there,
+                // gpu/rfcs/0013; this one is loaded from a buffer the kernel stores to)
                 "memory-dependent-access",
-                "a store to `out` whose index or condition depends on a loaded value",
-                "kernel fn k(a: &Buf, out: &Buf) {
-                    let base = a[thread_idx() / 32];
-                    if base < 1000 { out[base + thread_idx()] = 1; }
+                "a store to `y` whose index or condition depends on a loaded value that a barrier or a collective depends on",
+                "kernel fn k(g: &Buf, y: &Buf) {
+                    let r = g[0];
+                    let mut v = thread_idx();
+                    if r == 0 { v = shfl_xor(v, 1); }
+                    if r < 4 { y[thread_idx()] = 1; }
+                    if thread_idx() == 0 { g[1] = v; }
                 }",
             ),
             (
@@ -1178,9 +1224,16 @@ mod tests {
                 }",
             ),
             (
+                // (`x[idx[thread_idx()]]`, of two buffers nobody stores to, is followed:
+                // gpu/rfcs/0013)
                 "store-value",
-                "a store to `y` whose value mentions a load at a loaded index",
-                "kernel fn k(x: &Buf, idx: &Buf, y: &Buf) { y[thread_idx()] = x[idx[thread_idx()]]; }",
+                "a store to `y` whose value mentions a load at a loaded index from a buffer the kernel stores to or from a shared array",
+                "kernel fn k(idx: &Buf, x: &Buf, y: &Buf) {
+                    let s = shared_buf(64);
+                    s[thread_idx()] = x[thread_idx()];
+                    sync_threads();
+                    y[thread_idx()] = s[idx[thread_idx()]];
+                }",
             ),
             (
                 "several-stores",

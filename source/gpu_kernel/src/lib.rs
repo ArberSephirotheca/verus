@@ -1758,7 +1758,8 @@ __global__ void k(unsigned int n, unsigned int *a) {
         let store = store.expect("the store");
         assert_eq!(store.guards.iter().map(|g| text(&a, g)).collect::<Vec<_>>(), ["flt(a, b)"]);
         assert!(a.inferred.values.is_ok());
-        // of a float that was loaded, they are not, as under any condition on memory
+        // of a float that was loaded from a buffer nobody stores to, they are too: for the
+        // host the condition is one of the device before the launch (gpu/rfcs/0013)
         let a = analysed(
             "kernel fn k(a: f32, x: &Buf<f32>, y: &Buf<f32>) {
                 if x[thread_idx()] < a { y[thread_idx()] = a; }
@@ -1766,7 +1767,11 @@ __global__ void k(unsigned int n, unsigned int *a) {
         );
         let store = a.inferred.protocol.sites.iter().find(|s| s.mode == infer::Mode::Write);
         assert_eq!(text(&a, &store.expect("the store").guards[0]), format!("flt({}, a)", cell));
-        assert_eq!(a.inferred.values.as_ref().unwrap_err().code(), "memory-dependent-access");
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        assert_eq!(
+            plan.outputs[0].guards.iter().map(|g| text(&a, g)).collect::<Vec<_>>(),
+            ["flt(f32_of_bits(mem0__.mem(x.id(), (tid as int))), a)"]
+        );
         // the exported protocol has the comparison with its operands
         let json = export::kernel(&a.kernel, &a.inferred.protocol);
         assert!(
@@ -2699,5 +2704,107 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
             twin
         );
         assert!(!twin.contains("__assume(pt"), "{}", twin);
+    }
+
+    #[test]
+    fn what_is_loaded_through_a_table_is_a_cell_of_the_device_before_the_launch() {
+        // the value of a gather: for the kernel the cells are the ones every thread of the
+        // launch loads, for the host the ones of the device before the launch
+        let a = analysed(GATHER);
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        assert_eq!(plan.outputs.len(), 1);
+        let o = &plan.outputs[0];
+        assert_eq!(
+            text(&a, &plan.stores[o.store].value),
+            "(l.run.grid().stable(kv.id(), ((8int * (l.run.grid().stable(pt.id(), ((tid as int) / 8int)) as int)) + ((tid as int) % 8int))) as int)"
+        );
+        assert_eq!(
+            text(&a, &o.value),
+            "(mem0__.mem(kv.id(), ((8int * (mem0__.mem(pt.id(), ((tid as int) / 8int)) as int)) + ((tid as int) % 8int))) as int)"
+        );
+        assert_eq!(text(&a, &o.index), "(tid as int)");
+        assert!(o.guards.is_empty());
+        let (out, errors) = expansion(GATHER);
+        assert!(errors.is_empty(), "{:?}", errors);
+        assert!(dense(&out).contains(&dense("final(dev).mem(out.id(), (t__ as int)) == (*old(dev)).mem(kv.id(), ((8int * ((*old(dev)).mem(pt.id(), ((t__ as int) / 8int)) as int)) + ((t__ as int) % 8int)))")), "{}", out);
+
+        // the index and the condition of a store: the cell that the launch speaks of, and
+        // the cells that it says are as they were
+        let paged = "kernel fn paged(n: u32, table: &Buf, out: &Buf)
+            requires
+                block_dim() <= 16,
+                grid_dim() <= table.len(),
+                16 * n <= out.len(),
+                forall|i: int, j: int| 0 <= i < j < table.len() ==> table[i] != table[j],
+            {
+                let page = table[block_idx()];
+                if page < n { out[page * 16 + thread_idx()] = thread_idx(); }
+            }";
+        let a = analysed(paged);
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let o = &plan.outputs[0];
+        assert_eq!(
+            text(&a, &plan.stores[o.store].index),
+            "((tid as int) + (16int * (l.run.grid().stable(table.id(), (l.bidx as int)) as int)))"
+        );
+        assert_eq!(
+            text(&a, &o.index),
+            "((tid as int) + (16int * (mem0__.mem(table.id(), (l.bidx as int)) as int)))"
+        );
+        assert_eq!(
+            o.guards.iter().map(|g| text(&a, g)).collect::<Vec<_>>(),
+            ["((mem0__.mem(table.id(), (l.bidx as int)) as int) < (n as int))"]
+        );
+        let (out, errors) = expansion(paged);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let out = dense(&out);
+        assert!(out.contains(&dense("Self::out_cell(b__, t__) && b__ < grid_dim && t__ < block_dim && ((((*old(dev)).mem(table.id(), (b__ as int)) as int) < (n as int))) ==> final(dev).mem(out.id(), ((t__ as int) + (16int * ((*old(dev)).mem(table.id(), (b__ as int)) as int)))) == ((t__ as int)) as u32")), "{}", out);
+        assert!(out.contains(&dense("Self::out_cell(b__, t__) && b__ < grid_dim && t__ < block_dim && ((((*old(dev)).mem(table.id(), (b__ as int)) as int) < (n as int))) ==> ((t__ as int) + (16int * ((*old(dev)).mem(table.id(), (b__ as int)) as int))) != i__) ==> final(dev).mem(out.id(), i__) == old(dev).mem(out.id(), i__)")), "{}", out);
+    }
+
+    #[test]
+    fn a_loaded_value_is_followed_only_if_nobody_stores_to_its_buffer() {
+        let code = |src: &str| analysed(src).inferred.values.as_ref().err().map(|w| w.code());
+        // an index loaded through two tables, a trip count, a stride
+        assert_eq!(
+            code(
+                "kernel fn k(x: &Buf, i1: &Buf, i2: &Buf, y: &Buf) {
+                    y[thread_idx()] = x[i1[i2[thread_idx()]]];
+                }"
+            ),
+            None
+        );
+        assert_eq!(
+            code(
+                "kernel fn k(w: &Buf, m: &Buf) {
+                    let stride = w[0];
+                    for j in 0..stride { m[thread_idx() * stride + j] = j; }
+                }"
+            ),
+            None
+        );
+        // the table is stored to by the kernel: what the host knows of the cell that a
+        // thread loaded is not the device before the launch
+        assert_eq!(
+            code(
+                "kernel fn k(a: &Buf, out: &Buf) {
+                    out[a[thread_idx()]] = 1;
+                    if thread_idx() == 0 { a[0] = 2; }
+                }"
+            ),
+            Some("memory-dependent-access")
+        );
+        // a table staged in shared memory
+        assert_eq!(
+            code(
+                "kernel fn k(idx: &Buf, x: &Buf, y: &Buf) {
+                    let s = shared_buf(64);
+                    s[thread_idx()] = idx[thread_idx()];
+                    sync_threads();
+                    y[thread_idx()] = x[s[thread_idx()]];
+                }"
+            ),
+            Some("memory-dependent-access")
+        );
     }
 }

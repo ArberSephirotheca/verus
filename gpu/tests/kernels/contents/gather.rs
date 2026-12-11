@@ -8,6 +8,9 @@
 // That the load of `kv` is in bounds is the last clause of the contract, a fact about what
 // `pt` holds: nothing checks a page at run time. The host fills the table in a loop, and the
 // launch asks it for the clause, of what the device holds at that moment.
+// The launch then says what every thread stored, of the device before the launch, the table
+// included. Thread 13 of block 1 has row 1 and column 5; the host put row 1 in page 3 and the
+// value 77 in cell 5 of that page, and it reads 77 from the cell of that thread.
 use crate::gpu::*;
 use vstd::prelude::*;
 
@@ -37,18 +40,23 @@ pub fn host() {
     while r < 8
         invariant
             r <= 8,
-            pt.len() == 8,
+            pt.len() == 8 && kv.len() == 32 && out.len() == 128,
             !pt.shared() && !kv.shared() && !out.shared(),
             dev.allocated().contains(pt.id()),
             dev.allocated().contains(kv.id()),
             dev.allocated().contains(out.id()),
-            forall|i: int| 0 <= i < r ==> dev.mem(pt.id(), i) < 4,
+            forall|i: int| 0 <= i < r ==> dev.mem(pt.id(), i) == (3 * i) % 4,
         decreases 8 - r,
     {
         dev.upload(&pt, r, (3 * r) % 4);
         r += 1;
     }
+    dev.upload(&kv, 1 * 8 + 5, 55);
+    dev.upload(&kv, 3 * 8 + 5, 77);
     gather::launch(&mut dev, 2, 64, &pt, &kv, &out);
+    assert(gather::out_cell(1, 13));
+    let v = dev.download(&out, 64 + 13);
+    assert(v == 77);
 }
 
 } // verus!

@@ -182,7 +182,7 @@ KBF2     rejected bf16/other_half.rs
 KBF3     verifies bf16/input.rs
 KBF4     rejected bf16/whole_word.rs
 KBF5     rejected bf16/no_round_trip.rs
-# ---- contents: what a buffer holds, in the launch contract (RFC 0013). A clause of `requires` names a cell of a buffer argument that the kernel never stores to (`pt[i]`): a fact about every load of it, and the host is asked for it at every launch, of what the device holds then. The bound of a load through a page table; a table without a page twice, by which two blocks do not race (the reference reports a race: DISAGREEMENTS.md); row pointers that stay inside the buffer a loop reads; the keys of a product on the tensor cores, with what the host learns; a table that one kernel writes and the next one requires a fact about
+# ---- contents: what a buffer holds, in the launch contract (RFC 0013). A clause of `requires` names a cell of a buffer argument that the kernel never stores to (`pt[i]`): a fact about every load of it, and the host is asked for it at every launch, of what the device holds then. The bound of a load through a page table; a table without a page twice, by which two blocks do not race (the reference reports a race: DISAGREEMENTS.md); row pointers that stay inside the buffer a loop reads; the keys of a product on the tensor cores, with what the host learns; a table that one kernel writes and the next one requires a fact about. What a kernel loads through such a buffer is, for the host, a cell of the device before the launch: the launch of a gather says what every thread stored, a store at a loaded index or under a loaded condition says where, and which cells are as they were
 KR1      verifies contents/gather.rs
 KR2      rejected contents/entry_out_of_range.rs
 KR3      rejected contents/clause_too_weak.rs
@@ -193,6 +193,10 @@ KR7      verifies contents/paged_keys.rs
 KR8      rejected contents/another_page.rs
 KR9      verifies contents/table_from_a_kernel.rs
 KR10     verifies contents/fact_at_every_load.rs
+KR11     rejected contents/gather_from_another_page.rs
+KR12     rejected contents/page_claimed_untouched.rs
+KR13     verifies contents/masked_gather.rs
+KR14     rejected contents/masked_out_claimed.rs
 # ---- unsupported: rejected by name (gpu/x capabilities)
 KU1      rejected unsupported/while_barrier.rs
 KU2      rejected unsupported/early_return.rs

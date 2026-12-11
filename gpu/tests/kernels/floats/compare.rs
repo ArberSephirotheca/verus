@@ -1,9 +1,9 @@
 // A comparison of floats (`<`, the model's `f_lt`) decides which of two stores happens. The
 // kernel is memory safe and race free whichever way it goes: both stores are to the thread's
-// own cell. The inference knows the condition (`flt(x[t], lo)`), and it depends on memory:
-// what a store under such a condition leaves is not followed, for floats as for integers, so
-// the launch says nothing about `out`. (clamp.rs chooses the value first and stores once:
-// that is followed.)
+// own cell. The inference knows the condition (`flt(x[t], lo)`). Which of two stores of a
+// thread to one cell in one block phase leaves its value is not followed, for floats as for
+// integers (`gpu/x followed`: `several-stores`), so the launch says nothing about `out`.
+// (clamp.rs chooses the value first and stores once: that is followed.)
 // CUDA:
 //   float v = x[threadIdx.x];
 //   if (v < lo) { out[threadIdx.x] = lo; } else { out[threadIdx.x] = v; }
