@@ -3627,14 +3627,15 @@ impl<'k> Walker<'k> {
         let Expr::Call(c) = e else { return result };
         let args: Vec<Expr> = c.args.iter().cloned().collect();
         // what the kernel says of the lanes, from the walk for values
-        let (said, looped, origins, any) = match &self.plan {
+        let (said, looped, origins, any, planned_pos) = match &self.plan {
             Some(plan) => (
                 plan.mmas.get(id).and_then(|m| m.words.clone()),
                 plan.mmas.get(id).and_then(|m| m.acc.clone()),
                 plan.mmas.get(id).map(|m| m.origins.clone()).unwrap_or_default(),
                 plan.mmas.iter().any(|m| m.words.is_some()),
+                plan.mmas.get(id).map(|m| m.pos.clone()),
             ),
-            None => (None, None, Vec::new(), false),
+            None => (None, None, Vec::new(), false, None),
         };
         if !any {
             *e = parse_quote_spanned! {span=> #th.mma_bf16(#(#args),*) };
@@ -3643,8 +3644,16 @@ impl<'k> Walker<'k> {
         let n = self.fresh;
         self.fresh += 1;
         let name = |what: &str| Ident::new(&format!("mma_{}__{}", what, n), span);
-        let (mc, ma, mb, md, l, t, p) =
-            (name("c"), name("a"), name("b"), name("d"), name("l"), name("t"), name("p"));
+        let (mc, ma, mb, md, l, t, p, s) = (
+            name("c"),
+            name("a"),
+            name("b"),
+            name("d"),
+            name("l"),
+            name("t"),
+            name("p"),
+            name("s"),
+        );
         let (c_arg, a_arg, b_arg) = (&args[0], &args[1], &args[2]);
         // (an accumulator: the lemma is about one iteration, and is given where the warp is)
         let (iteration, place) = match &looped {
@@ -3698,7 +3707,35 @@ impl<'k> Walker<'k> {
                         }
                     })
                     .collect();
-                (self.product_hints(ws, span), quote::quote_spanned! {span=> proof { #(#calls)* } })
+                // The hypothesis of the lemma, from what the model gives a lane after the
+                // instruction. The model states it at `warp()` and `wpc` of the thread's state,
+                // the lemma at `tid / 32` and at the position as the kernel's footprint has it:
+                // the step is written out here, one instance of the model's fact for each lane
+                // and register, so that no solver has to find it.
+                let at: Expr = match (&looped, planned_pos.as_ref().and_then(|x| x.as_int())) {
+                    (Some(_), _) => parse_quote_spanned! {span=> #p },
+                    (None, Some(k)) => {
+                        let k = proc_macro2::Literal::i128_unsuffixed(k);
+                        parse_quote_spanned! {span=> #k }
+                    }
+                    (None, None) => {
+                        let text =
+                            planned_pos.as_ref().map(|x| self.body_text(x)).unwrap_or_default();
+                        parse_expr(&format!("(({}) as nat)", text), span, &mut self.errors)
+                    }
+                };
+                let supplied = quote::quote_spanned! {span=>
+                    assert forall|lane__: nat, slot__: nat| lane__ < 32 && slot__ < 10 implies
+                        self.mma_inv(#l, #t / 32, #at, lane__, slot__, #[trigger] #l.run.mma_operand(#t / 32, #at, lane__, slot__)) by {
+                        assert(#s.wpc == #at);
+                        assert(#s.warp() == #t / 32);
+                        assert(#s.mma_ok(lane__, slot__, #s.launch.run.mma_operand(#s.warp(), #s.wpc, lane__, slot__)));
+                    }
+                };
+                (
+                    self.product_hints(ws, span),
+                    quote::quote_spanned! {span=> proof { #supplied #(#calls)* } },
+                )
             }
             None => (proc_macro2::TokenStream::new(), proc_macro2::TokenStream::new()),
         };
@@ -3710,6 +3747,7 @@ impl<'k> Walker<'k> {
             let ghost #t = #th@.tid;
             #place
             #left
+            let ghost #s = #th@;
             proof {
                 assert(#t == (#t / 32) * 32 + #t % 32);
                 #stored
