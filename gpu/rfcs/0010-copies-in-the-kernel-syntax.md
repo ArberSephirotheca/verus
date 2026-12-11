@@ -9,7 +9,7 @@ built.
 ## What is built
 
 ```rust
-cp_async(&s[i], &x[j]);   // cp.async.cg.shared.global [s + i], [x + j], 4
+cp_async(&s[i], &x[j]);   // cp.async.ca.shared.global [s + i], [x + j], 4
 cp_async_commit();        // cp.async.commit_group
 cp_async_wait(1);         // cp.async.wait_group 1
 ```

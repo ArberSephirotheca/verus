@@ -18,9 +18,10 @@ the comparison is made again whenever the model changes, also where there is no 
                place). So that many different lines, each proved, are all the pairs the
                model has, and the pairs that gave nothing but zeros on the device are the
                pairs for which the model has no product either.
-  zero_fill    A copy with a source size leaves what its source held, or zero when the size
-               is zero; the device allocations and the shared array start at a multiple of
-               16 bytes.
+  zero_fill    `Thread::carries` of the model: a copy with a source size leaves what its
+               source held, or zero when the size is zero; and the assumption behind
+               `Buf::cp_async16`: the device allocations and the shared array start at a
+               multiple of 16 bytes.
   bf16         Each conversion is a function of its operand: two passes that give the
                operands to different threads agree. The rest of the record says which
                function it is; the model does not say that.
