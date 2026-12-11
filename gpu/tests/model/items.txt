@@ -250,5 +250,18 @@ BN2      rejected bf16/bn2_not_a_pattern.rs
 BN3      rejected bf16/bn3_whole_register.rs
 # ---- probes: the new contracts are not contradictory and do not prove too much
 BV1      rejected bf16/bv1_vacuity_of_the_new_contracts.rs
+# ---- what a buffer holds, in the launch contract (RFC 0013): the targets written by hand, what the expansion is to write for a kernel whose `requires` has a clause about the contents of a buffer argument. A page table whose entries are pages that exist (the bound of a load through it; the keys of a product on the tensor cores, with what the host learns); a table without a page twice (two blocks that store into their pages do not race); row pointers that stay inside the buffer a loop reads; for a buffer that the kernel stores to, what it holds at the launch; and a table that one kernel writes and the next one requires a fact about, with the host between them
+CT1      verifies contents/ct1_expansion_target_gather.rs
+CT2      verifies contents/ct2_expansion_target_scores.rs
+CT3      verifies contents/ct3_expansion_target_distinct_pages.rs
+CT4      verifies contents/ct4_expansion_target_row_pointers.rs
+CT5      verifies contents/ct5_expansion_target_in_place.rs
+CT6      verifies contents/ct6_expansion_target_table_from_a_kernel.rs
+# ---- rejected: a host whose table has an entry out of range, or a page twice (the launch is refused); a clause one page too weak; a kernel that stores to the table it loads through (the clause is about the launch, not about the load after the store); a host that claims the key of another page
+CTN1     rejected contents/ctn1_entry_out_of_range.rs
+CTN2     rejected contents/ctn2_clause_too_weak.rs
+CTN3     rejected contents/ctn3_table_stored.rs
+CTN4     rejected contents/ctn4_host_claims_another_page.rs
+CTN5     rejected contents/ctn5_page_repeated.rs
 # ---- the template for a new kernel written against the model: commented step by step, and checked like every item so that it stays true
 TPL      verifies template/kernel_template.rs
