@@ -1,0 +1,12 @@
+# what gpu/probes/bf16.cu printed on 2026-12-11
+# compute capability 11.0, CUDA runtime 13030
+to-operands 4294967296
+to-sum 290114043d7fff82
+to-sum-again 290114043d7fff82
+to-not-the-rule 0
+from-patterns 65536
+from-sum aaaa2aaa80000000
+from-sum-again aaaa2aaa80000000
+from-not-the-pattern 0
+round-trip-not-given-back 253
+round-trip-not-given-back-other 0
