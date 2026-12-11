@@ -1,6 +1,6 @@
 // The sum of floats across the lanes of a warp: the model's `reduce_sum` is the wrapping sum
 // of integers. In which order a device adds 32 floats is for a rule of the model to say
-// (gpu/rfcs/0011).
+// (RFC 0011).
 use crate::gpu::*;
 use vstd::prelude::*;
 

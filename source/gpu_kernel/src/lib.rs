@@ -1630,7 +1630,7 @@ __global__ void k(unsigned int n, unsigned int *a) {
         assert_eq!(twin, expected);
     }
 
-    // ---- floats (gpu/rfcs/0011) ---------------------------------------------------------------
+    // ---- floats (RFC 0011) ---------------------------------------------------------------
 
     /// What the one store of a kernel stores.
     fn stored(src: &str) -> String {
@@ -1759,7 +1759,7 @@ __global__ void k(unsigned int n, unsigned int *a) {
         assert_eq!(store.guards.iter().map(|g| text(&a, g)).collect::<Vec<_>>(), ["flt(a, b)"]);
         assert!(a.inferred.values.is_ok());
         // of a float that was loaded from a buffer nobody stores to, they are too: for the
-        // host the condition is one of the device before the launch (gpu/rfcs/0013)
+        // host the condition is one of the device before the launch (RFC 0013)
         let a = analysed(
             "kernel fn k(a: f32, x: &Buf<f32>, y: &Buf<f32>) {
                 if x[thread_idx()] < a { y[thread_idx()] = a; }
@@ -1936,7 +1936,7 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         assert_eq!(twin, expected);
     }
 
-    // ---- the tensor cores (gpu/rfcs/0012) -----------------------------------------------------
+    // ---- the tensor cores (RFC 0012) -----------------------------------------------------
 
     /// A kernel whose body loads the registers of one tile and then is `rest`.
     fn tile(params: &str, rest: &str) -> String {
@@ -2363,7 +2363,7 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         assert!(why.len() == 1 && why[0].contains("has no CUDA twin"), "{:?}", why);
     }
 
-    // ---- 16-bit floats in a body (gpu/rfcs/0012) ----------------------------------------------
+    // ---- 16-bit floats in a body (RFC 0012) ----------------------------------------------
 
     /// Does the inference follow the values of the kernel?
     fn follows(src: &str) -> bool {
@@ -2533,7 +2533,7 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         assert!(twin.contains("f_to_bf16(a * bf16_to_f(x[threadIdx.x] >> 16))"), "{}", twin);
     }
 
-    // ---- what a buffer holds, in the launch contract (gpu/rfcs/0013) ----------------------
+    // ---- what a buffer holds, in the launch contract (RFC 0013) ----------------------
 
     const GATHER: &str = "kernel fn gather(pt: &Buf, kv: &Buf, out: &Buf)
         requires

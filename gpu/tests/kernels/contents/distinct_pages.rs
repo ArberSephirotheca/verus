@@ -1,5 +1,5 @@
 // Block b stores into the page that table[b] names, and the table has no page twice
-// (gpu/rfcs/0013).
+// (RFC 0013).
 // CUDA:
 //   __global__ void k(unsigned *table, unsigned *out) {
 //     unsigned page = table[blockIdx.x];

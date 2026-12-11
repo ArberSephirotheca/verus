@@ -1,4 +1,4 @@
-// What the contract says of a buffer is a fact about every load of it (gpu/rfcs/0013).
+// What the contract says of a buffer is a fact about every load of it (RFC 0013).
 // CUDA:
 //   __global__ void k(unsigned n, unsigned *x, unsigned *y) {
 //     unsigned acc = 0;

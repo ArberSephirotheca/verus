@@ -10,7 +10,7 @@
 //! the executable expression and the same expression read over `int` have the same value.
 //! The operations that do wrap (`wrapping_add` ...) are explicit nodes.
 //!
-//! Floats (gpu/rfcs/0011) are not computed with: a float value is a literal, a parameter, the
+//! Floats (RFC 0011) are not computed with: a float value is a literal, a parameter, the
 //! bits of a cell read as a float, or an operation of the device applied to float values, by
 //! its name in the model (`Sym::F`). Two float values are the same when they are the same
 //! operations on the same values. A comparison of two floats is a condition with the name it
@@ -147,7 +147,7 @@ impl WrapOp {
     }
 }
 
-/// The operations of the device on floats that the model names (gpu/rfcs/0011).
+/// The operations of the device on floats that the model names (RFC 0011).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 pub enum FOp {
     Add,
@@ -265,7 +265,7 @@ pub enum Sym {
     /// VALUES ONLY, on the host's side. The value of cell `index` of the global buffer
     /// `name` on the device before the launch (printed as `MEM0.mem(..)`).
     Mem(String, Box<Sym>),
-    /// VALUES ONLY. What a loop invariant `local == e` says the local holds (gpu/rfcs/0007,
+    /// VALUES ONLY. What a loop invariant `local == e` says the local holds (RFC 0007,
     /// a value kept in a local): the author's expression `e` as a template, with the values
     /// of the kernel that it mentions as arguments. In the template the word `hole__K`
     /// stands for argument `K`; `stable__BUF(i)` for cell `i` of the buffer argument `BUF`,
@@ -274,7 +274,7 @@ pub enum Sym {
     /// `at__BUF(i, cp, bp)` for a cell in the block's view of memory at the entry of a
     /// phase. The value is the template's, as an integer.
     Spec(String, Vec<Sym>),
-    /// A float value (gpu/rfcs/0011), of the form and with the arguments that `F` says. It
+    /// A float value (RFC 0011), of the form and with the arguments that `F` says. It
     /// is printed as an `f32`, not as an `int`. A protocol has one only under a comparison
     /// (`Flt`) or as bits (`Bits`).
     F(F, Vec<Sym>),

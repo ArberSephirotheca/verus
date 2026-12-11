@@ -1,4 +1,4 @@
-// A gather through a page table (gpu/rfcs/0013): row r of a block is in the page of `kv`
+// A gather through a page table (RFC 0013): row r of a block is in the page of `kv`
 // that `pt[r]` names, and every thread copies one cell of its row.
 // CUDA:
 //   __global__ void k(unsigned *pt, unsigned *kv, unsigned *out) {

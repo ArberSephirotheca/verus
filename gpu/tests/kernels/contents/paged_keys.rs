@@ -1,5 +1,5 @@
-// The keys of a product on the tensor cores, read through a page table (gpu/rfcs/0013): one
-// warp scores 16 queries against 8 keys (gpu/rfcs/0012), and key j is in page `pt[j]` of
+// The keys of a product on the tensor cores, read through a page table (RFC 0013): one
+// warp scores 16 queries against 8 keys (RFC 0012), and key j is in page `pt[j]` of
 // `kv`. That the loads of `kv` are in bounds is the last clause of the contract, a fact about
 // what `pt` holds. The host puts key j in page 3 * j mod 4 and learns a score as the device's
 // function of a row of `q` and of the key in the page that the table names: key 3 is in

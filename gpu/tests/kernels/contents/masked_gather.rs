@@ -1,4 +1,4 @@
-// A gather under a test of the loaded index (gpu/rfcs/0013): the condition of the store is a
+// A gather under a test of the loaded index (RFC 0013): the condition of the store is a
 // fact about what `idx` holds, and the launch states it of the device before the launch.
 // CUDA:
 //   __global__ void k(unsigned n, unsigned *idx, unsigned *x, unsigned *out) {

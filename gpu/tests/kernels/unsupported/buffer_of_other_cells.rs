@@ -1,5 +1,5 @@
 // A buffer of cells that are neither `u32` nor `f32`: a cell of the model holds 32 bits, and
-// 16-bit data is kept as packed pairs in `u32` cells (gpu/rfcs/0011).
+// 16-bit data is kept as packed pairs in `u32` cells (RFC 0011).
 use crate::gpu::*;
 use vstd::prelude::*;
 

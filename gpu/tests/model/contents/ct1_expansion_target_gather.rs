@@ -1,4 +1,4 @@
-// CT1  a target for the kernel syntax, written by hand (gpu/rfcs/0013): a clause of the
+// CT1  a target for the kernel syntax, written by hand (RFC 0013): a clause of the
 // launch contract about what a buffer holds. It is checked against the model as it is.
 //
 //   kernel fn gather(pt: &Buf, kv: &Buf, out: &Buf)

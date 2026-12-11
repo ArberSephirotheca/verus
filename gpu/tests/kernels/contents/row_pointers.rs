@@ -1,5 +1,5 @@
 // Sums of the rows of a matrix in compressed sparse rows (CSR), with row pointers that the
-// contract keeps inside `val` (gpu/rfcs/0013).
+// contract keeps inside `val` (RFC 0013).
 // CUDA:
 //   __global__ void k(unsigned n, unsigned nnz, unsigned *row, unsigned *val, unsigned *y) {
 //     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;

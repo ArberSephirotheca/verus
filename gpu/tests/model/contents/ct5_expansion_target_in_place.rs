@@ -1,4 +1,4 @@
-// CT5  a target for the kernel syntax, written by hand (gpu/rfcs/0013), for the second
+// CT5  a target for the kernel syntax, written by hand (RFC 0013), for the second
 // answer to its choice 2: a clause about what a buffer holds at the launch, for a buffer that
 // the kernel stores to. It is checked against the model as it is.
 //

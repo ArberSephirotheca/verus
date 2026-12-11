@@ -1,0 +1,53 @@
+# Verus for GPU: the fast tier (`gpu/x fast`) on every push to the branch `gpu`.
+#
+# The tier needs no GPU and no other repository: the results of the reference are recorded
+# next to the cases. A standard runner of a public repository is enough. The same command
+# runs on a developer's machine before a push; this job is the second opinion, on another
+# machine and from a clean checkout.
+name: gpu
+
+on:
+  workflow_dispatch:
+
+  push:
+    branches: [gpu]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fast:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: checkout
+        uses: actions/checkout@v6
+        with:
+          # the lint finds in the history the commit of upstream Verus that the branch sits on
+          fetch-depth: 0
+
+      - name: get z3
+        working-directory: ./source
+        run: |
+          ./tools/get-z3.sh
+          echo z3 version `./z3 --version`
+
+      - name: setup rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - name: build Verus and the gpu-kernel tool
+        run: python3 gpu/x build
+
+      - name: the fast tier
+        run: python3 gpu/x fast

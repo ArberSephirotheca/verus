@@ -1,5 +1,5 @@
 // One kernel writes the page table, and the next one requires a fact about it
-// (gpu/rfcs/0013).
+// (RFC 0013).
 // CUDA:
 //   __global__ void assign(unsigned *pt) { pt[threadIdx.x] = (3 * threadIdx.x) % 4; }
 //   __global__ void gather(unsigned *pt, unsigned *kv, unsigned *out) {

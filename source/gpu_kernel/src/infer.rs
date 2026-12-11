@@ -41,7 +41,7 @@
 //! that no access of the thread touches a cell of a copy in flight and that the thread ends
 //! with none.
 //!
-//! Floats (gpu/rfcs/0011; `Walker::float`). A cell of a buffer of `f32` cells is loaded
+//! Floats (RFC 0011; `Walker::float`). A cell of a buffer of `f32` cells is loaded
 //! through `uint_as_float` and stored through `float_as_uint`; an operation on floats is
 //! rewritten to the model's function of its name (`a + b` to `f_add(a, b)`), whose result
 //! the model names (`fadd(a, b)`). A float value is that name applied to the values of its
@@ -98,7 +98,7 @@ pub enum Ev {
     Shfl,
     ShflXor,
     Reduce,
-    /// `mma_bf16(c, a, b)`: the multiply-accumulate of the tensor cores (gpu/rfcs/0012)
+    /// `mma_bf16(c, a, b)`: the multiply-accumulate of the tensor cores (RFC 0012)
     Mma,
 }
 
@@ -496,7 +496,7 @@ fn local_name(e: &Expr) -> Option<String> {
 }
 
 /// The local that an assignment to `e` changes: `e` itself, or the register (a local array,
-/// gpu/rfcs/0012) that `e` is an element of. (For a store, that is the name of the buffer,
+/// RFC 0012) that `e` is an element of. (For a store, that is the name of the buffer,
 /// which is no local: nothing is kept for it that an assignment would change.)
 fn assigned_name(e: &Expr) -> Option<String> {
     match e {
@@ -783,12 +783,12 @@ fn cell_query(ix: &verus_syn::ExprIndex) -> Option<(String, &Expr)> {
 pub struct Clause {
     /// The clause, with every cell of a buffer that it names as the value of the model.
     pub expr: Expr,
-    /// It names a cell of a buffer (gpu/rfcs/0013): it is a fact about what the device holds
+    /// It names a cell of a buffer (RFC 0013): it is a fact about what the device holds
     /// when the kernel is launched, and the host is asked for it of that.
     pub contents: bool,
 }
 
-/// Rewrites the cells of buffers that a clause of the launch contract names (gpu/rfcs/0013):
+/// Rewrites the cells of buffers that a clause of the launch contract names (RFC 0013):
 /// `buf[i]`, cell `i` of a buffer argument that the kernel never stores to, as the launch
 /// finds it. Nobody stores to such a cell, so it has one value for the whole launch, and that
 /// is what every load of it by any thread of any block returns (`GridRun::stable`). A cell of
@@ -1174,7 +1174,7 @@ enum Slot {
     /// A local or a parameter of type `f32`; `None` when its value is not known. (Its type
     /// is known all the same: an operation on it is one on floats.)
     Float(Option<Val>),
-    /// A register of several words (gpu/rfcs/0012): a local array.
+    /// A register of several words (RFC 0012): a local array.
     Reg(Reg),
 }
 
@@ -1342,7 +1342,7 @@ struct Walker<'k> {
     /// The names the body stores through. A load from a buffer parameter that is not among
     /// them is a value with a name (`Sym::Load`).
     stored: Rc<HashSet<String>>,
-    /// The buffer arguments of which the launch contract names a cell (gpu/rfcs/0013). What
+    /// The buffer arguments of which the launch contract names a cell (RFC 0013). What
     /// the contract says of a cell is a fact about every load of it, so every load of such a
     /// buffer comes with the proof that it returns the value of the contract.
     contents: Rc<HashSet<String>>,
@@ -1404,7 +1404,7 @@ struct Walker<'k> {
     /// How many of the enclosing loops have such an invariant, or one that names a cell of
     /// memory: a load in them comes with what its cell held a phase back (`step_back`).
     kept_depth: usize,
-    /// Walk for values: the accumulators found so far (gpu/rfcs/0012), by instruction.
+    /// Walk for values: the accumulators found so far (RFC 0012), by instruction.
     accs: Vec<Accum>,
     /// From `counted` to the caller that writes the loop: the accumulators of that loop.
     accs_out: Vec<Accum>,
@@ -2809,7 +2809,7 @@ impl<'k> Walker<'k> {
                 value.map(|v| Val { sym: quotient(v), ty })
             }
             // `lo | (hi << 16)`, in either order, with a `lo` that is one element of 16 bits:
-            // the word with the two elements (the model's `pack16`, gpu/rfcs/0012). The
+            // the word with the two elements (the model's `pack16`, RFC 0012). The
             // kernel keeps its operators; Verus is shown, by its bit-vector solver, that the
             // word is the model's.
             Expr::Binary(b) if matches!(b.op, BinOp::BitOr(_)) => {
@@ -3268,7 +3268,7 @@ impl<'k> Walker<'k> {
         }
     }
 
-    // ---- registers and the multiply-accumulate of the tensor cores (gpu/rfcs/0012) -------
+    // ---- registers and the multiply-accumulate of the tensor cores (RFC 0012) -------
 
     /// The local `e`, if it is a register: its name and what it holds.
     fn reg_of(&self, e: &Expr) -> Option<(String, Reg)> {
@@ -3378,7 +3378,7 @@ impl<'k> Walker<'k> {
         }
     }
 
-    /// The accumulators of a loop (gpu/rfcs/0012), asked in the walk for values where the
+    /// The accumulators of a loop (RFC 0012), asked in the walk for values where the
     /// body of the loop is about to be walked: the loop variable `b` is in scope and the
     /// counters are those of the head of an iteration. `regs` are the registers of four
     /// floats that the loop assigns, as they were before it.
@@ -3723,7 +3723,7 @@ impl<'k> Walker<'k> {
         result
     }
 
-    // ---- floats (gpu/rfcs/0011) -----------------------------------------------------------
+    // ---- floats (RFC 0011) -----------------------------------------------------------
 
     /// Is `e`, as the author wrote it, a float? Asked of an expression before it is lowered:
     /// the walk keeps no type for a value that it does not know. `inner`: the names that the
@@ -4345,7 +4345,7 @@ impl<'k> Walker<'k> {
                 let x = self.expr(&mut c.args[0]).filter(|x| x.ty == Ty::F32)?;
                 Some(Val { sym: bits(x.sym), ty: Ty::U32 })
             }
-            // The two conversions between a float and its BF16 pattern (gpu/rfcs/0012).
+            // The two conversions between a float and its BF16 pattern (RFC 0012).
             Some("f_to_bf16") => {
                 if !arity(1, c, &mut self.errors) {
                     return None;
@@ -4381,7 +4381,7 @@ impl<'k> Walker<'k> {
         }
     }
 
-    /// `bf16_to_f(h)`: the float that a BF16 pattern stands for (gpu/rfcs/0012). Where `h`
+    /// `bf16_to_f(h)`: the float that a BF16 pattern stands for (RFC 0012). Where `h`
     /// is one half of a word, the value is stated with the model's `half`, and Verus is
     /// shown what the halves are in the arithmetic that the inference works with.
     fn of_bf16(&mut self, e: &mut Expr, span: Span) -> Option<Val> {
@@ -5109,7 +5109,7 @@ impl<'k> Walker<'k> {
         assigned.visit_block(&f.body);
         let inductions: Vec<Induction> =
             if lo_sym.is_some() { self.inductions(&f.body, &assigned.0) } else { Vec::new() };
-        // The invariants `local == e` about a local the loop assigns (gpu/rfcs/0007, a value
+        // The invariants `local == e` about a local the loop assigns (RFC 0007, a value
         // kept in a local): what the local holds at the head of an iteration.
         let mut kept: Vec<Kept> = Vec::new();
         if let (Some(inv), true) = (&f.invariant, lo_sym.is_some() && hi_sym.is_some()) {
@@ -5312,7 +5312,7 @@ impl<'k> Walker<'k> {
         let h = head.clone().unwrap_or_else(|| self.c.clone());
         invariants.push(self.state_invariant(&h, span));
         invariants.append(&mut induction_invariants);
-        // An accumulator of this loop (gpu/rfcs/0012): what its register holds at the head
+        // An accumulator of this loop (RFC 0012): what its register holds at the head
         // of an iteration.
         if let Some(plan) = self.plan.clone() {
             for m in &plan.mmas {

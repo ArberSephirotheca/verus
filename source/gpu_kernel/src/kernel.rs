@@ -128,7 +128,7 @@ pub enum ParamKind {
     Scalar(Option<Ty>),
 }
 
-/// What the kernel takes the cells of a buffer to hold (gpu/rfcs/0011). It is a view that
+/// What the kernel takes the cells of a buffer to hold (RFC 0011). It is a view that
 /// the kernel declares: a cell of the model is 32 bits, and a float is kept as its bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cell {

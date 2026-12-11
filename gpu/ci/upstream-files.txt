@@ -21,3 +21,5 @@ changes source/builtin_macros/Cargo.toml
 changes source/Cargo.toml
 changes source/Cargo.lock
 adds source/gpu_kernel
+# the fast tier on every push to the branch
+adds .github/workflows/gpu.yml
