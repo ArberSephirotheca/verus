@@ -566,7 +566,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             text.replace("(l__.bdim as int)", "(block_dim as int)")
                 .replace("(l__.bidx as int)", "(b__ as int)")
                 .replace("(l__.gdim as int)", "(grid_dim as int)")
-                .replace(&format!("({}.mem(", sym::MEM0), &format!("({}.mem(", mem))
+                .replace(&format!("{}.mem(", sym::MEM0), &format!("{}.mem(", mem))
         };
         for o in &plan.outputs {
             let s = &plan.stores[o.store];

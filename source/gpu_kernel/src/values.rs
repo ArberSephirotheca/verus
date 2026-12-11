@@ -428,6 +428,8 @@ impl Resolver<'_> {
                 Sym::F(kind.clone(), on_host)
             }
             Sym::Bits(a) => Sym::Bits(r(a, self)?),
+            Sym::Bf16(a) => Sym::Bf16(r(a, self)?),
+            Sym::Pack16(a, b) => Sym::Pack16(r(a, self)?, r(b, self)?),
             Sym::Add(a, b) => Sym::Add(r(a, self)?, r(b, self)?),
             Sym::Sub(a, b) => Sym::Sub(r(a, self)?, r(b, self)?),
             Sym::Mul(a, b) => Sym::Mul(r(a, self)?, r(b, self)?),

@@ -211,6 +211,9 @@ pub enum F {
     /// The float with the bits of the one argument, an integer (the model's `f32_of_bits`):
     /// a cell of a float buffer as it is loaded, `uint_as_float(u)`.
     OfBits,
+    /// The float that the BF16 pattern in the one argument, an integer below 2^16, stands for
+    /// (the model's `f32_of_bf16`, `cvt.f32.bf16`): `bf16_to_f(h)`.
+    OfBf16,
     /// An operation of the device on its arguments, which are floats.
     Op(FOp),
     /// VALUES ONLY. What a loop invariant says a float local holds: the one argument is a
@@ -278,6 +281,12 @@ pub enum Sym {
     /// The bits of a float value, an integer (the model's `f32_to_bits`): what a store to a
     /// float buffer stores, `float_as_uint(x)`.
     Bits(Box<Sym>),
+    /// The BF16 pattern of a float value, an integer below 2^16 (the model's `bf16_of_f32`,
+    /// `cvt.rn.bf16.f32`): `f_to_bf16(x)`.
+    Bf16(Box<Sym>),
+    /// Two 16-bit elements in one word, the first in the lower half (the model's `pack16`):
+    /// `lo | (hi << 16)` for a `lo` below 2^16.
+    Pack16(Box<Sym>, Box<Sym>),
     /// The device's comparison `a < b` of two float values, a condition (the model's `flt`,
     /// `setp.lt.f32`).
     Flt(Box<Sym>, Box<Sym>),
@@ -334,6 +343,62 @@ pub fn bits(f: Sym) -> Sym {
     simp(Sym::Bits(Box::new(f)))
 }
 
+/// The BF16 pattern of the float `f`.
+pub fn bf16(f: Sym) -> Sym {
+    simp(Sym::Bf16(Box::new(f)))
+}
+
+/// The float that the BF16 pattern `h` stands for.
+pub fn of_bf16(h: Sym) -> Sym {
+    simp(Sym::F(F::OfBf16, vec![h]))
+}
+
+/// The word with the 16-bit elements `lo` and `hi`.
+pub fn pack16(lo: Sym, hi: Sym) -> Sym {
+    simp(Sym::Pack16(Box::new(lo), Box::new(hi)))
+}
+
+/// Is the integer known to be a `u32` by its form (a cell, the bits of a float, a word that
+/// the model names, and what a remainder or a quotient leaves of one)?
+pub fn fits_u32(s: &Sym) -> bool {
+    match s {
+        Sym::Int(k) => (0..=u32::MAX as i128).contains(k),
+        Sym::Load(..) | Sym::BlockLoad(..) | Sym::WarpLoad(..) | Sym::At(..) | Sym::Mem(..) => true,
+        Sym::Bits(_) | Sym::Bf16(_) | Sym::Pack16(..) => true,
+        Sym::Mod(a, m) => m.as_int().is_some_and(|m| 0 < m && m <= 1 << 32) && fits_u32_or_more(a),
+        Sym::Div(a, d) => d.as_int().is_some_and(|d| d > 0) && fits_u32(a),
+        Sym::Ite(_, a, b) => fits_u32(a) && fits_u32(b),
+        _ => false,
+    }
+}
+
+/// (the operand of a remainder: any integer that is not negative by its form)
+fn fits_u32_or_more(s: &Sym) -> bool {
+    nonneg(s, &|_| None)
+}
+
+/// Is the integer known to be below 2^16 by its form: one 16-bit element?
+pub fn is16(s: &Sym) -> bool {
+    match s {
+        Sym::Int(k) => (0..=0xffff).contains(k),
+        Sym::Bf16(_) => true,
+        Sym::Mod(a, m) => m.as_int().is_some_and(|m| 0 < m && m <= 1 << 16) && fits_u32_or_more(a),
+        Sym::Div(a, d) => d.as_int().is_some_and(|d| d >= 1 << 16) && fits_u32(a),
+        Sym::Ite(_, a, b) => is16(a) && is16(b),
+        _ => false,
+    }
+}
+
+/// If `h` is one half of a word that is known to be a `u32`, the word and which half (0 the
+/// lower): the model's `half(w, e)`, which the inference has as a remainder or a quotient.
+pub fn half_of(h: &Sym) -> Option<(&Sym, u8)> {
+    match h {
+        Sym::Mod(w, m) if m.as_int() == Some(1 << 16) && fits_u32(w) => Some((w, 0)),
+        Sym::Div(w, d) if d.as_int() == Some(1 << 16) && fits_u32(w) => Some((w, 1)),
+        _ => None,
+    }
+}
+
 /// The device's `a < b` on two floats.
 pub fn flt(a: Sym, b: Sym) -> Sym {
     simp(Sym::Flt(Box::new(a), Box::new(b)))
@@ -382,6 +447,7 @@ impl Sym {
             | Sym::Wrap(_, _, a, b)
             | Sym::Cmp(_, a, b)
             | Sym::Flt(a, b)
+            | Sym::Pack16(a, b)
             | Sym::And(a, b)
             | Sym::Or(a, b) => {
                 a.walk(f);
@@ -392,7 +458,9 @@ impl Sym {
                 a.walk(f);
                 b.walk(f);
             }
-            Sym::Not(a) | Sym::Load(_, a) | Sym::Mem(_, a) | Sym::Bits(a) => a.walk(f),
+            Sym::Not(a) | Sym::Load(_, a) | Sym::Mem(_, a) | Sym::Bits(a) | Sym::Bf16(a) => {
+                a.walk(f)
+            }
             Sym::BlockLoad(_, a, bp) | Sym::At(_, a, bp) => {
                 a.walk(f);
                 bp.walk(f);
@@ -467,6 +535,8 @@ impl Sym {
             }
             Sym::F(k, args) => Sym::F(k.clone(), args.iter().map(|a| a.subst(v, by)).collect()),
             Sym::Bits(a) => Sym::Bits(r(a)),
+            Sym::Bf16(a) => Sym::Bf16(r(a)),
+            Sym::Pack16(a, b) => Sym::Pack16(r(a), r(b)),
             Sym::Ite(c, a, b) => Sym::Ite(r(c), r(a), r(b)),
             other => other.clone(),
         };
@@ -500,6 +570,8 @@ impl Sym {
             Sym::Spec(t, args) => Sym::Spec(t.clone(), args.iter().map(|a| a.replace(f)).collect()),
             Sym::F(k, args) => Sym::F(k.clone(), args.iter().map(|a| a.replace(f)).collect()),
             Sym::Bits(a) => Sym::Bits(r(a)),
+            Sym::Bf16(a) => Sym::Bf16(r(a)),
+            Sym::Pack16(a, b) => Sym::Pack16(r(a), r(b)),
             Sym::Ite(c, a, b) => Sym::Ite(r(c), r(a), r(b)),
             other => other.clone(),
         };
@@ -637,8 +709,8 @@ pub fn nonneg(s: &Sym, lower_of: &dyn Fn(usize) -> Option<Sym>) -> bool {
         }
         Sym::Mod(a, _) => nonneg(a, lower_of),
         Sym::Wrap(..) => true,
-        // the bits of a float are a `u32`
-        Sym::Bits(_) => true,
+        // the bits of a float are a `u32`, and so are a BF16 pattern and a packed word
+        Sym::Bits(_) | Sym::Bf16(_) | Sym::Pack16(..) => true,
         Sym::Ite(_, a, b) => nonneg(a, lower_of) && nonneg(b, lower_of),
         _ => false,
     }
@@ -689,6 +761,10 @@ pub fn simp(s: Sym) -> Sym {
             Sym::F(F::OfBits, mut args) if args.len() == 1 => args.remove(0),
             a => Sym::Bits(Box::new(a)),
         },
+        // (the model has no law between the two conversions to and from BF16, and the
+        // halves of a packed word are the host's to take: nothing is simplified here)
+        Sym::Bf16(a) => Sym::Bf16(Box::new(simp(*a))),
+        Sym::Pack16(a, b) => Sym::Pack16(Box::new(simp(*a)), Box::new(simp(*b))),
         // (a comparison of floats is not decided, not even of two literals: the model does
         // not say what it is)
         Sym::Flt(a, b) => Sym::Flt(Box::new(simp(*a)), Box::new(simp(*b))),
@@ -989,9 +1065,62 @@ pub fn verus(s: &Sym, n: &Names) -> String {
 /// of a float are printed as they are (`f32_to_bits(f)`), not by way of `int`: Verus has no
 /// bound for them from which it could undo the two casts.
 pub fn verus_u32(s: &Sym, n: &Names) -> String {
+    let mut out = String::new();
+    put_u32(s, n, &mut out);
+    out
+}
+
+/// The same into `out`. A cell and a word that the model names (the bits of a float, a BF16
+/// pattern, two packed elements) are printed as the `u32` they are.
+fn put_u32(s: &Sym, n: &Names, out: &mut String) {
     match s {
-        Sym::Bits(f) => format!("f32_to_bits({})", verus(f, n)),
-        _ => format!("({}) as u32", verus(s, n)),
+        Sym::Bits(f) => {
+            out.push_str("f32_to_bits(");
+            put(f, n, out);
+            out.push(')');
+        }
+        Sym::Bf16(f) => {
+            out.push_str("bf16_of_f32(");
+            put(f, n, out);
+            out.push(')');
+        }
+        Sym::Pack16(lo, hi) => {
+            out.push_str("pack16(");
+            put_u32(lo, n, out);
+            out.push_str(", ");
+            put_u32(hi, n, out);
+            out.push(')');
+        }
+        _ => {
+            if !put_cell(s, n, out) {
+                out.push('(');
+                put(s, n, out);
+                out.push_str(") as u32");
+            }
+        }
+    }
+}
+
+/// An element of 16 bits as a `u32`. One half of a word is printed as the model's `half`,
+/// which is what a host has for an element of 16 bits; also where a condition chooses
+/// between the halves.
+fn put_elem16(h: &Sym, n: &Names, out: &mut String) {
+    match (half_of(h), h) {
+        (Some((w, e)), _) => {
+            out.push_str("half(");
+            put_u32(w, n, out);
+            let _ = write!(out, ", {})", e);
+        }
+        (None, Sym::Ite(c, a, b)) => {
+            out.push_str("(if ");
+            put(c, n, out);
+            out.push_str(" { ");
+            put_elem16(a, n, out);
+            out.push_str(" } else { ");
+            put_elem16(b, n, out);
+            out.push_str(" })");
+        }
+        _ => put_u32(h, n, out),
     }
 }
 
@@ -1109,11 +1238,12 @@ fn put(s: &Sym, n: &Names, out: &mut String) {
             }
             (F::OfBits, [u]) => {
                 out.push_str("f32_of_bits(");
-                if !put_cell(u, n, out) {
-                    out.push('(');
-                    put(u, n, out);
-                    out.push_str(") as u32");
-                }
+                put_u32(u, n, out);
+                out.push(')');
+            }
+            (F::OfBf16, [h]) => {
+                out.push_str("f32_of_bf16(");
+                put_elem16(h, n, out);
                 out.push(')');
             }
             (F::Kept, [Sym::Spec(template, inner)]) => {
@@ -1132,13 +1262,13 @@ fn put(s: &Sym, n: &Names, out: &mut String) {
                 }
                 out.push(')');
             }
-            // (not built: `OfBits` and `Kept` have one argument)
+            // (not built: `OfBits`, `OfBf16` and `Kept` have one argument)
             _ => out.push_str("arbitrary::<f32>()"),
         },
-        Sym::Bits(f) => {
-            out.push_str("(f32_to_bits(");
-            put(f, n, out);
-            out.push_str(") as int)");
+        Sym::Bits(_) | Sym::Bf16(_) | Sym::Pack16(..) => {
+            out.push('(');
+            put_u32(s, n, out);
+            out.push_str(" as int)");
         }
         Sym::Add(a, b) => bin("+", a, b, out),
         Sym::Sub(a, b) => bin("-", a, b, out),
@@ -1183,8 +1313,9 @@ fn put(s: &Sym, n: &Names, out: &mut String) {
 /// The value in the node shapes of faial-subgroup's protocol export, over mathematical
 /// integers (no `signed` field, no `convert` node). `var_name` names a loop variable.
 /// Floats have nodes of their own, which that export does not have: a float value is
-/// `{"kind": "float", "form": ..}`, its bits are `float-bits` and a comparison of two is
-/// `float-rel`.
+/// `{"kind": "float", "form": ..}`, its bits are `float-bits`, its BF16 pattern is
+/// `float-bf16` and a comparison of two is `float-rel`; two 16-bit elements in a word are
+/// `pack16`.
 pub fn json(s: &Sym, var_name: &dyn Fn(usize) -> String) -> String {
     let mut out = String::new();
     put_json(s, var_name, &mut out);
@@ -1269,6 +1400,7 @@ fn put_json(s: &Sym, vn: &dyn Fn(usize) -> String, out: &mut String) {
                     let _ = write!(out, "\"form\": \"parameter\", \"name\": \"{}\"", p);
                 }
                 F::OfBits => out.push_str("\"form\": \"of-bits\""),
+                F::OfBf16 => out.push_str("\"form\": \"of-bf16\""),
                 F::Op(op) => {
                     let _ = write!(out, "\"form\": \"op\", \"op\": \"{}\"", op.spec());
                 }
@@ -1288,6 +1420,12 @@ fn put_json(s: &Sym, vn: &dyn Fn(usize) -> String, out: &mut String) {
             put_json(f, vn, out);
             out.push('}');
         }
+        Sym::Bf16(f) => {
+            out.push_str("{\"kind\": \"float-bf16\", \"arg\": ");
+            put_json(f, vn, out);
+            out.push('}');
+        }
+        Sym::Pack16(lo, hi) => bin("pack16", None, lo, hi, out),
         Sym::Flt(a, b) => bin("float-rel", Some("lt"), a, b, out),
         Sym::Add(a, b) => bin("binary", Some("add"), a, b, out),
         Sym::Sub(a, b) => bin("binary", Some("sub"), a, b, out),
@@ -1429,6 +1567,58 @@ mod tests {
         assert_eq!(
             json(&load(int(3)), &|_| String::new()),
             "{\"kind\": \"load\", \"array\": \"a\", \"index\": {\"kind\": \"num\", \"value\": 3}}"
+        );
+    }
+
+    #[test]
+    fn sixteen_bit_elements_and_the_halves_of_a_word() {
+        let word = Sym::Load("x".into(), Box::new(Sym::Tid));
+        let f = Sym::F(F::Param("a".into()), vec![]);
+        let div = |a: &Sym, d: i128| simp(Sym::Div(Box::new(a.clone()), Box::new(int(d))));
+        let rem = |a: &Sym, m: i128| simp(Sym::Mod(Box::new(a.clone()), Box::new(int(m))));
+        let two_words = add(word.clone(), Sym::Load("y".into(), Box::new(Sym::Tid)));
+        // what is below 2^16
+        assert!(is16(&int(0xffff)) && !is16(&int(0x10000)));
+        assert!(is16(&bf16(f.clone())));
+        assert!(is16(&rem(&word, 256)) && is16(&rem(&word, 65536)) && !is16(&rem(&word, 65537)));
+        assert!(is16(&div(&word, 65536)) && !is16(&div(&word, 256)));
+        assert!(!is16(&word) && !is16(&bits(f.clone())));
+        assert!(is16(&ite(cmp(CmpOp::Lt, Sym::Tid, int(4)), rem(&word, 65536), div(&word, 65536))));
+        // (a sum of two words need not fit a word: its quotient is not known to be one)
+        assert!(is16(&rem(&two_words, 65536)) && !is16(&div(&two_words, 65536)));
+        // the halves of a word, and of nothing else
+        assert_eq!(half_of(&rem(&word, 65536)), Some((&word, 0)));
+        assert_eq!(half_of(&div(&word, 65536)), Some((&word, 1)));
+        assert_eq!(half_of(&rem(&word, 256)), None);
+        assert_eq!(half_of(&rem(&two_words, 65536)), None);
+        // as the model's functions; nothing is computed between a conversion and its
+        // inverse, or between a pair and its halves
+        let var = |_: usize| String::new();
+        let n = names(&var);
+        let cell = "l.run.grid().stable(self.x.id(), (tid as int))";
+        assert_eq!(
+            verus(&of_bf16(div(&word, 65536)), &n),
+            format!("f32_of_bf16(half({}, 1))", cell)
+        );
+        assert_eq!(verus(&of_bf16(word.clone()), &n), format!("f32_of_bf16({})", cell));
+        assert_eq!(
+            verus(&bf16(of_bf16(rem(&word, 65536))), &n),
+            format!("(bf16_of_f32(f32_of_bf16(half({}, 0))) as int)", cell)
+        );
+        let pair = pack16(bf16(f.clone()), word.clone());
+        assert_eq!(verus(&pair, &n), format!("(pack16(bf16_of_f32(self.a), {}) as int)", cell));
+        assert_eq!(
+            verus(&rem(&pair, 65536), &n),
+            format!("((pack16(bf16_of_f32(self.a), {}) as int) % 65536int)", cell)
+        );
+        // in a protocol: the pattern is an integer that is not computed, the pair is
+        let json = |s: &Sym| json(s, &var);
+        assert!(json(&bf16(f.clone())).starts_with("{\"kind\": \"float-bf16\", \"arg\": "));
+        assert!(json(&pair).contains("\"kind\": \"pack16\""), "{}", json(&pair));
+        assert!(
+            json(&bits(of_bf16(word.clone()))).contains("\"form\": \"of-bf16\""),
+            "{}",
+            json(&bits(of_bf16(word.clone())))
         );
     }
 

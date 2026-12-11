@@ -39,6 +39,11 @@ LEAVES = ("assert forall | buf__: nat, i__: int, q__: nat | #[trigger] self.wr(l
           "l__.bdim && #[trigger] self.wr(l__, 0, 0, q2__, t2__, buf__, i__) implies self.mine(l__, t2__, 0, buf__, i__, "
           "th__.leaves(buf__, i__),) by { if t2__ != t__ { self.race_free(l__, t__, 0, 0, q__, t2__, 0, 0, q2__, buf__, i__); } } }")
 
+# bf16/, tensor/two_products.rs: a pair of two 16-bit elements with its elements exchanged, defined
+# next to the host, and the element that shares a cell with element `k`.
+PACK16X = "pub open spec fn pack16x(lo: u32, hi: u32) -> u32 { pack16(hi, lo) } pub fn host() {"
+OTHER_OF_PAIR = "k + 1 - 2 * (k % 2)"
+
 # (name, case, what the lie is, [(old, new, how many occurrences or None for all)], obligation that must reject it)
 EXPERIMENTS = [
     (
@@ -148,8 +153,8 @@ EXPERIMENTS = [
         "and the postcondition of the launch all say out[i] == x[i], and the proof in the body that the thread "
         "leaves the promised value is left out",
         [
-            ("l.run.at(self.s.id(), (((tid as int) + 1int) % (l.bdim as int)), 0nat, (1int) as nat) as int)) as u32 }",
-             "l.run.at(self.s.id(), (tid as int), 0nat, (1int) as nat) as int)) as u32 }", 1),
+            ("l.run.at(self.s.id(), (((tid as int) + 1int) % (l.bdim as int)), 0nat, (1int) as nat) }",
+             "l.run.at(self.s.id(), (tid as int), 0nat, (1int) as nat) }", 1),
             ("(((t__ as int) + 1int) % (l__.bdim as int))", "(t__ as int)", None),
             ("(((t__ as int) + 1int) % (block_dim as int))", "(t__ as int)", None),
             ("implies self.next(l__, 0, 1, buf__, i__, th__.leaves(buf__, i__),) by {", "implies true by {", 1),
@@ -377,9 +382,9 @@ EXPERIMENTS = [
         "launch and its postcondition; the proofs in the body (that the cell has its value from that "
         "store, that the lane's words are the declared ones) are left out, and the host claims nothing",
         [
-            ("if slot__ == 0 { ((q(((8int * ((tid__ as int) / 4int)) + ((tid__ as int) % 4int))) as int)) as u32 }",
-             "if slot__ == 0 { ((q(((8int * ((31int - (tid__ as int)) / 4int)) + ((31int - (tid__ as int)) % 4int))) "
-             "as int)) as u32 }", 1),
+            ("if slot__ == 0 { q(((8int * ((tid__ as int) / 4int)) + ((tid__ as int) % 4int))) }",
+             "if slot__ == 0 { q(((8int * ((31int - (tid__ as int)) / 4int)) + ((31int - (tid__ as int)) % 4int))) }",
+             1),
             ("assert (0 <= (31int - (th__@.tid as int)) && self.wr_1(mma_l__12, 0, 0 as nat, 0, ((31int - (th__@.tid "
              "as int))) as nat, self.sq.id(), (31int - (th__@.tid as int))));", "assert (true);", 1),
             ("assert (self.wr(mma_l__12, 0, 0 as nat, 0, ((31int - (th__@.tid as int))) as nat, self.sq.id(), (31int - "
@@ -391,6 +396,55 @@ EXPERIMENTS = [
              "f32_of_bits(cm((1 * 8 + 3) as int)),), {", "ensures true, {", 1),
             ("assert (Seq::new(16, | k: int | staged::mma_0_a(qm, km, cm, 0, 1, k)) =~= row(qm, 0, 1));", "", 1),
             ("assert (r == mma_bf16_elem(1, 3, row(qm, 0, 1), row(km, 0, 3), 3.0f32));", "assert (true);", 1),
+        ],
+        "operand-inv",
+    ),
+    (
+        "bf16-pair-exchanged",
+        "bf16/packed_output.rs",
+        "the word that a thread stores is said to hold its two BF16 elements the other way round, in what "
+        "the store stores, the launch's postcondition and the host's claim; the body packs them as the "
+        "kernel does, and its proof that the thread leaves the promised value is left out",
+        [
+            ("pack16(bf16_of_f32(fadd(", "pack16x(bf16_of_f32(fadd(", 4),
+            ("pub fn host() {", PACK16X, 1),
+            ("lemma_bf16_is_16_bits(upper); lemma_half_of_pack16(bf16_of_f32(lower), bf16_of_f32(upper));",
+             "lemma_bf16_is_16_bits(lower); lemma_half_of_pack16(bf16_of_f32(upper), bf16_of_f32(lower));", 1),
+            ("assert (half(w, 1) == ", "assert (half(w, 0) == ", 1),
+            ("implies self.next(l__, 0, 0, buf__, i__, th__.leaves(buf__, i__),) by {", "implies true by {", 1),
+        ],
+        "values",
+    ),
+    (
+        "bf16-half-misdeclared",
+        "bf16/input.rs",
+        "the float that a thread converts is said to come from the other half of the cell, in what the "
+        "store stores, the launch's postcondition and the host's claim; the body takes the half the "
+        "kernel takes, and its proof that the thread leaves the promised value is left out",
+        [
+            ("% 2int) == 0int) { half(", "% 2int) != 0int) { half(", 5),
+            ("assert (half(0x4000_3f80u32, 1) == 0x4000) by (compute);",
+             "assert (half(0x4000_3f80u32, 0) == 0x3f80) by (compute);", 1),
+            ("f32_of_bf16(0x4000)));", "f32_of_bf16(0x3f80)));", 1),
+            ("implies self.next(l__, 0, 0, buf__, i__, th__.leaves(buf__, i__),) by {", "implies true by {", 1),
+        ],
+        "values",
+    ),
+    (
+        "mma-pair-exchanged",
+        "tensor/two_products.rs",
+        "the lanes are said to hand the second product their weights packed the other way round, in what "
+        "every lane supplies and, through it, in the launch's postcondition and the host's proof; the "
+        "body packs them as the kernel does, and its proof that its words are the declared ones is left out",
+        [
+            ("pack16(bf16_of_f32(fexp2(", "pack16x(bf16_of_f32(fexp2(", 4),
+            ("assert forall | s__: nat | s__ < 10 implies th__@.mma_ok(th__@.lane(), s__, #[trigger] "
+             "mma_word(mma_c__19, mma_a__19, mma_b__19, s__)) by {}", "", 1),
+            ("pub fn host() {", PACK16X, 1),
+            ("bf16_of_f32(fexp2(score(qm, km, r, k)))", "bf16_of_f32(fexp2(score(qm, km, r, %s)))" % OTHER_OF_PAIR, 1),
+            ("== bf16_of_f32(fexp2(score(qm, km, 9, k))) by { score_9(qm, km, k); }",
+             "== bf16_of_f32(fexp2(score(qm, km, 9, %s))) by { score_9(qm, km, %s); }"
+             % (OTHER_OF_PAIR, OTHER_OF_PAIR), 1),
         ],
         "operand-inv",
     ),

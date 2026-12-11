@@ -121,6 +121,7 @@ KV24     verifies values/relay.rs
 KV25     rejected values/old_of_shared.rs
 KV26     verifies values/two_cells.rs
 KV27     rejected values/two_cells_wrong_claim.rs
+KV28     verifies values/split_word.rs
 # ---- floats: buffers of `f32` cells and the operations on floats (RFC 0011). A host learns which operations of the device were applied to which values, in which order; a comparison of floats is a condition by its name in the model (`flt`), also of a branch with a barrier; a shuffle of a float carries its bits; a condition on a local that an invariant names chooses a value and is no condition of the protocol
 KFP1     verifies floats/saxpy.rs
 KFP2     rejected floats/saxpy_other_order.rs
@@ -155,7 +156,7 @@ KC8      rejected copies/peer_load_no_barrier.rs
 KC9      rejected copies/tiles_reuse_early.rs
 KC10     rejected copies/long_flight.rs
 KC11     rejected copies/conditional_commit.rs
-# ---- tensor: the multiply-accumulate of the tensor cores (`mma_bf16`, RFC 0012) on registers that the kernel fills. Checked: every lane of a complete warp executes it, and every lane supplies what the kernel says every lane supplies; the host learns an element of the result as the device's function of a row, a column and a cell, also when the register is an accumulator over the iterations of a loop (a function of the iteration, by recursion) and when a register was staged in shared memory by another thread in the phase before. No twin: the reference reads `mma_sync` on `wmma` fragments, not registers that a kernel fills itself
+# ---- tensor: the multiply-accumulate of the tensor cores (`mma_bf16`, RFC 0012) on registers that the kernel fills. Checked: every lane of a complete warp executes it, and every lane supplies what the kernel says every lane supplies; the host learns an element of the result as the device's function of a row, a column and a cell, also when the register is an accumulator over the iterations of a loop (a function of the iteration, by recursion) when a register was staged in shared memory by another thread in the phase before, and when the lanes make a register from the result of an earlier product (converted to BF16, two elements to a word). No twin: the reference reads `mma_sync` on `wmma` fragments, not registers that a kernel fills itself
 KM1      verifies tensor/tile.rs
 KM2      rejected tensor/tile_other_row.rs
 KM3      rejected tensor/short_warp.rs
@@ -173,6 +174,14 @@ KM14     verifies tensor/staged.rs
 KM15     rejected tensor/staged_by_half.rs
 KM16     verifies tensor/looped_scaled.rs
 KM17     verifies tensor/looped_two.rs
+KM18     verifies tensor/two_products.rs
+KM19     rejected tensor/two_products_swapped.rs
+# ---- bf16: floats of 16 bits in a body (RFC 0012). `f_to_bf16` and `bf16_to_f` are the device's conversions, named and not computed; two elements share a cell, packed and taken apart with Rust's own operators (`lo | (hi << 16)`, `w & 0xffff`, `w >> 16`) and stated to the host as the model's `pack16` and `half`. A pattern handed to `bf16_to_f` has 16 bits, or the kernel is rejected. The twin declares the two conversions
+KBF1     verifies bf16/packed_output.rs
+KBF2     rejected bf16/other_half.rs
+KBF3     verifies bf16/input.rs
+KBF4     rejected bf16/whole_word.rs
+KBF5     rejected bf16/no_round_trip.rs
 # ---- unsupported: rejected by name (gpu/x capabilities)
 KU1      rejected unsupported/while_barrier.rs
 KU2      rejected unsupported/early_return.rs

@@ -438,6 +438,34 @@ impl<'ast> Visit<'ast> for CopyOps {
     }
 }
 
+/// `e` as `X << 16`, through parentheses: `X`.
+fn shifted_by_16(e: &mut Expr) -> Option<&mut Expr> {
+    match e {
+        Expr::Paren(p) => shifted_by_16(&mut p.expr),
+        Expr::Group(g) => shifted_by_16(&mut g.expr),
+        Expr::Binary(b) if matches!(b.op, BinOp::Shl(_)) => {
+            let by = match &*b.right {
+                Expr::Lit(l) => match &l.lit {
+                    Lit::Int(i) => i.base10_parse::<u32>().ok(),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if by == Some(16) { Some(&mut b.left) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// For Verus, by its bit-vector solver: the two halves of a word (`w >> 16`, `w & 0xffff`:
+/// the model's `half`) are the quotient and the remainder that the inference works with.
+fn halves_facts(span: Span) -> proc_macro2::TokenStream {
+    quote::quote_spanned! {span=>
+        assert(forall|w__: u32| #[trigger] (w__ >> 16) == w__ / 65536) by (bit_vector);
+        assert(forall|w__: u32| #[trigger] (w__ & 0xffff) == w__ % 65536) by (bit_vector);
+    }
+}
+
 fn is_assign_op(op: &BinOp) -> bool {
     matches!(
         op,
@@ -620,6 +648,20 @@ impl<'ast> Visit<'ast> for MmaCalls {
         }
         visit::visit_expr_call(self, c);
     }
+}
+
+/// A place where the body gets a proof for Verus's bit-vector solver (`x & m`, `x >> k`,
+/// `lo | (hi << 16)`), as the walk for values found it. That walk knows values that the last
+/// walk, which writes the body, does not (what a multiply-accumulate returns, what a local
+/// holds after a loop): the last walk writes the proof where either of the two knows enough,
+/// so that the body can show what the kernel says of its values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lowered {
+    No,
+    /// `x & m` or `x >> k`, of an `x` of this type.
+    Bits(Ty),
+    /// `lo | (hi << 16)` of two words, with a `lo` below 2^16.
+    Pack,
 }
 
 /// An accumulator that the walk for values has found (`Walker::accumulators`).
@@ -1267,6 +1309,13 @@ struct Walker<'k> {
     accs: Vec<Accum>,
     /// From `counted` to the caller that writes the loop: the accumulators of that loop.
     accs_out: Vec<Accum>,
+    /// The places of `Lowered`, numbered in the order of the walk: how many there were so
+    /// far.
+    lower_seq: usize,
+    /// Walk for values: what each of them is.
+    lower_log: Vec<Lowered>,
+    /// Last walk: the same, from the walk for values.
+    lowerings: Option<Rc<Vec<Lowered>>>,
 }
 
 /// The interval for which the value of a load is named, when the cell is one that the kernel
@@ -2567,22 +2616,31 @@ impl<'k> Walker<'k> {
                 }
             },
             Expr::Binary(b) if matches!(b.op, BinOp::BitAnd(_)) => {
+                let site = self.lowering_site();
                 let l = self.expr(&mut b.left);
                 let r = self.expr(&mut b.right);
-                let (l, r) = (l?, r?);
-                let ty = Ty::unify(l.ty, r.ty)?;
-                if !ty.is_int() {
-                    return None;
-                }
-                // `x & (2^k - 1)` is `x % 2^k`: the tracked integer types are unsigned
-                let (value, mask, value_expr) = match (l.sym.as_int(), r.sym.as_int()) {
-                    (_, Some(m)) => (l.sym, m, (*b.left).clone()),
-                    (Some(m), _) => (r.sym, m, (*b.right).clone()),
+                // `x & (2^k - 1)` is `x % 2^k`: the tracked integer types are unsigned. What
+                // is masked, the mask, whether the mask is the left operand, the type: as
+                // this walk knows them, or the mask alone where the walk for values knew
+                // the rest.
+                let (value, mask, mask_left, ty) = match (l, r, self.replayed(site)) {
+                    (Some(l), Some(r), _) => {
+                        let ty = Ty::unify(l.ty, r.ty).filter(|ty| ty.is_int())?;
+                        match (l.sym.as_int(), r.sym.as_int()) {
+                            (_, Some(m)) => (Some(l.sym), m, false, ty),
+                            (Some(m), _) => (Some(r.sym), m, true, ty),
+                            _ => return None,
+                        }
+                    }
+                    (None, Some(m), Lowered::Bits(ty)) => (None, m.sym.as_int()?, false, ty),
+                    (Some(m), None, Lowered::Bits(ty)) => (None, m.sym.as_int()?, true, ty),
                     _ => return None,
                 };
                 if mask < 0 || (mask + 1) & mask != 0 || mask + 1 >= (1i128 << ty.bits()) {
                     return None;
                 }
+                self.lowered(site, Lowered::Bits(ty));
+                let value_expr = if mask_left { (*b.right).clone() } else { (*b.left).clone() };
                 // The kernel keeps its `&`; Verus is shown, by its bit-vector solver, that the
                 // result is the remainder the inference works with.
                 let n = self.fresh;
@@ -2604,7 +2662,114 @@ impl<'k> Walker<'k> {
                     }
                     #m
                 })};
+                let value = value?;
                 Some(Val { sym: simp(Sym::Mod(Box::new(value), Box::new(int(mask + 1)))), ty })
+            }
+            // `x >> k` is `x / 2^k`, in the same way.
+            Expr::Binary(b) if matches!(b.op, BinOp::Shr(_)) => {
+                let site = self.lowering_site();
+                let l = self.expr(&mut b.left);
+                let k = self.expr(&mut b.right).and_then(|r| r.sym.as_int())?;
+                let (value, ty) = match (l, self.replayed(site)) {
+                    (Some(l), _) => (Some(l.sym), l.ty),
+                    (None, Lowered::Bits(ty)) => (None, ty),
+                    _ => return None,
+                };
+                if !ty.is_int() || !(0..64).contains(&k) {
+                    return None;
+                }
+                let quotient = |v: Sym| simp(Sym::Div(Box::new(v), Box::new(int(1i128 << k))));
+                if ty == Ty::Lit {
+                    // (of a literal: nothing that the body has to show)
+                    return value.map(|v| Val { sym: quotient(v), ty });
+                }
+                if k >= ty.bits() as i128 {
+                    return None;
+                }
+                self.lowered(site, Lowered::Bits(ty));
+                let n = self.fresh;
+                self.fresh += 1;
+                let (a, q) = (
+                    Ident::new(&format!("shr__{}", n), span),
+                    Ident::new(&format!("shifted__{}", n), span),
+                );
+                let by = proc_macro2::Literal::i128_unsuffixed(k);
+                let divisor = proc_macro2::Literal::i128_unsuffixed(1i128 << k);
+                let value_expr = (*b.left).clone();
+                *e = parse_quote_spanned! {span=> ({
+                    let #a = #value_expr;
+                    let #q = #a >> #by;
+                    proof {
+                        assert(#q == #a / #divisor) by (bit_vector)
+                            requires
+                                #q == #a >> #by,
+                        ;
+                    }
+                    #q
+                })};
+                value.map(|v| Val { sym: quotient(v), ty })
+            }
+            // `lo | (hi << 16)`, in either order, with a `lo` that is one element of 16 bits:
+            // the word with the two elements (the model's `pack16`, gpu/rfcs/0012). The
+            // kernel keeps its operators; Verus is shown, by its bit-vector solver, that the
+            // word is the model's.
+            Expr::Binary(b) if matches!(b.op, BinOp::BitOr(_)) => {
+                let hi_left = shifted_by_16(&mut b.left).is_some();
+                let hi_right = shifted_by_16(&mut b.right).is_some();
+                if hi_left == hi_right {
+                    self.expr(&mut b.left);
+                    self.expr(&mut b.right);
+                    return None;
+                }
+                let site = self.lowering_site();
+                // in the order of evaluation; of the shifted operand, what is shifted
+                let (l, r) = if hi_left {
+                    let l = shifted_by_16(&mut b.left).and_then(|x| self.expr(x));
+                    (l, self.expr(&mut b.right))
+                } else {
+                    let l = self.expr(&mut b.left);
+                    (l, shifted_by_16(&mut b.right).and_then(|x| self.expr(x)))
+                };
+                let (lo, hi) = if hi_left { (r, l) } else { (l, r) };
+                // Two words, the lower one below 2^16: as this walk knows them, or as the
+                // walk for values did.
+                let word = |v: &Val| Ty::unify(v.ty, Ty::U32) == Some(Ty::U32);
+                let value = match (lo, hi) {
+                    (Some(lo), Some(hi)) if word(&lo) && word(&hi) && sym::is16(&lo.sym) => {
+                        Some(sym::pack16(lo.sym, hi.sym))
+                    }
+                    _ => None,
+                };
+                if value.is_none() && self.replayed(site) != Lowered::Pack {
+                    return None;
+                }
+                self.lowered(site, Lowered::Pack);
+                let n = self.fresh;
+                self.fresh += 1;
+                let (first, second, w) = (
+                    Ident::new(&format!("first__{}", n), span),
+                    Ident::new(&format!("second__{}", n), span),
+                    Ident::new(&format!("packed__{}", n), span),
+                );
+                let (first_expr, second_expr) = if hi_left {
+                    (shifted_by_16(&mut b.left).map(|x| x.clone())?, (*b.right).clone())
+                } else {
+                    ((*b.left).clone(), shifted_by_16(&mut b.right).map(|x| x.clone())?)
+                };
+                let (lo_id, hi_id) = if hi_left { (&second, &first) } else { (&first, &second) };
+                *e = parse_quote_spanned! {span=> ({
+                    let #first: u32 = #first_expr;
+                    let #second: u32 = #second_expr;
+                    let #w = #lo_id | (#hi_id << 16);
+                    proof {
+                        assert(#lo_id > 0xffff || #w == (#lo_id & 0xffff) | ((#hi_id & 0xffff) << 16)) by (bit_vector)
+                            requires
+                                #w == #lo_id | (#hi_id << 16),
+                        ;
+                    }
+                    #w
+                })};
+                value.map(|sym| Val { sym, ty: Ty::U32 })
             }
             Expr::Binary(b) => self.binary(b, span),
             Expr::Cast(c) => {
@@ -3035,6 +3200,28 @@ impl<'k> Walker<'k> {
         }
     }
 
+    /// The next place of `Lowered`.
+    fn lowering_site(&mut self) -> usize {
+        let site = self.lower_seq;
+        self.lower_seq += 1;
+        if self.value_mode {
+            self.lower_log.push(Lowered::No);
+        }
+        site
+    }
+
+    /// This walk gives the place `site` its proof.
+    fn lowered(&mut self, site: usize, what: Lowered) {
+        if let (true, Some(slot)) = (self.value_mode, self.lower_log.get_mut(site)) {
+            *slot = what;
+        }
+    }
+
+    /// What the walk for values made of the place `site`.
+    fn replayed(&self, site: usize) -> Lowered {
+        self.lowerings.as_ref().and_then(|l| l.get(site).copied()).unwrap_or(Lowered::No)
+    }
+
     /// A register, where one is expected: an array literal, `[e; N]` with a literal `N`, a
     /// local that is a register, the result of `mma_bf16`. `e` is lowered in place. `None`:
     /// `e` is none of these, and is not touched.
@@ -3459,6 +3646,7 @@ impl<'k> Walker<'k> {
             Expr::Call(c) => match call_name(&c.func) {
                 Some(name) if self.lookup(&name).is_none() => {
                     name == "uint_as_float"
+                        || name == "bf16_to_f"
                         || FOp::from_exec(&name).is_some()
                         // a shuffle gives what a lane sent
                         || (matches!(name.as_str(), "shfl" | "shfl_xor")
@@ -3850,19 +4038,6 @@ impl<'k> Walker<'k> {
                 };
                 Some(Val { sym: s, ty: Ty::Bool })
             }
-            BinOp::Shr(_) => {
-                let l = self.expr(&mut b.left);
-                let r = self.expr(&mut b.right);
-                let (l, r) = (l?, r?);
-                let k = r.sym.as_int()?;
-                if !l.ty.is_int() || !(0..64).contains(&k) {
-                    return None;
-                }
-                Some(Val {
-                    sym: simp(Sym::Div(Box::new(l.sym), Box::new(int(1i128 << k)))),
-                    ty: l.ty,
-                })
-            }
             op if is_assign_op(op) => {
                 if let Expr::Index(ix) = &*b.left {
                     if self.buffer_of(&ix.expr).is_some() {
@@ -4057,6 +4232,15 @@ impl<'k> Walker<'k> {
                 let x = self.expr(&mut c.args[0]).filter(|x| x.ty == Ty::F32)?;
                 Some(Val { sym: bits(x.sym), ty: Ty::U32 })
             }
+            // The two conversions between a float and its BF16 pattern (gpu/rfcs/0012).
+            Some("f_to_bf16") => {
+                if !arity(1, c, &mut self.errors) {
+                    return None;
+                }
+                let x = self.expr(&mut c.args[0]).filter(|x| x.ty == Ty::F32)?;
+                Some(Val { sym: sym::bf16(x.sym), ty: Ty::U32 })
+            }
+            Some("bf16_to_f") => self.of_bf16(e, span),
             // The comparison of the model, written by its name.
             Some("f_lt") => {
                 if !arity(2, c, &mut self.errors) {
@@ -4082,6 +4266,34 @@ impl<'k> Walker<'k> {
                 None
             }
         }
+    }
+
+    /// `bf16_to_f(h)`: the float that a BF16 pattern stands for (gpu/rfcs/0012). Where `h`
+    /// is one half of a word, the value is stated with the model's `half`, and Verus is
+    /// shown what the halves are in the arithmetic that the inference works with.
+    fn of_bf16(&mut self, e: &mut Expr, span: Span) -> Option<Val> {
+        let Expr::Call(c) = e else { return None };
+        if c.args.len() != 1 {
+            self.errors.push(Error::new(c.span(), "this takes 1 argument".to_string()));
+            return None;
+        }
+        let h = self.expr(&mut c.args[0]);
+        // The pattern is often a half of a word. Whatever the walk knows of it, the body
+        // has to show that it is below 2^16, and the kernel states it with `half`.
+        let n = self.fresh;
+        self.fresh += 1;
+        let x = Ident::new(&format!("bf16__{}", n), span);
+        let (func, arg) = (&c.func, &c.args[0]);
+        let facts = halves_facts(span);
+        *e = parse_quote_spanned! {span=> ({
+            let #x: u32 = #arg;
+            proof {
+                #facts
+            }
+            #func(#x)
+        })};
+        let h = h.filter(|h| h.ty.is_int())?;
+        Some(Val { sym: sym::of_bf16(h.sym), ty: Ty::F32 })
     }
 
     fn merge_env(a: Env, b: Env, cond: Option<&Sym>) -> Env {
@@ -5757,6 +5969,9 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         kept_depth: 0,
         accs: Vec::new(),
         accs_out: Vec::new(),
+        lower_seq: 0,
+        lower_log: Vec::new(),
+        lowerings: None,
     };
     // Walk 1, on a copy: of the loads from cells the kernel may store to, which does a
     // barrier or a collective depend on, and for which interval is each of those named?
@@ -5775,6 +5990,7 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     loads_of(&first.proto, &mut used);
     // The walk for values, on a copy: what does every store store, with every load named?
     let mut capture = true;
+    let lowerings;
     let plan = {
         let values = |capture: bool| {
             let mut v = walker(Some(scopes.clone()), None);
@@ -5806,6 +6022,7 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
             capture = false;
             v = values(false);
         }
+        lowerings = Rc::new(std::mem::take(&mut v.lower_log));
         let log: Vec<(usize, Option<(Sym, Ty)>)> = std::mem::take(&mut v.value_log)
             .into_iter()
             .map(|(site, value)| (site, value.map(|x| (x.sym, x.ty))))
@@ -5827,6 +6044,7 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     // Walk 3: the same, with the proof at each load of one of those values.
     let mut w = walker(Some(scopes), Some(Rc::new(used)));
     w.capture = capture;
+    w.lowerings = Some(lowerings);
     w.plan = plan.as_ref().ok().cloned().map(Rc::new);
     w.block(&mut body);
     w.finish_copies();
