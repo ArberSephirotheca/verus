@@ -10,10 +10,9 @@ expansion (`source/gpu_kernel`); the cases are `gpu/tests/kernels/tensor`,
 `gpu/tests/kernels/values`, and the target that was written by hand for stage 1 is an item
 of the model with its two rejected variants (`TS1`, `TSN1`, `TSN2`). The conversions are in
 the model (`gpu/lib/gpu.rs`, `gpu/ASSUMPTIONS.md`), with their items in
-`gpu/tests/model/bf16`. The maintainer confirmed the points where stages 1 and 2 differ from
-the accepted text (2026-12-10); they are part of the description below. This file keeps what
-is not built, and the points of stage 3 that the accepted text did not settle, which are the
-maintainer's to confirm.
+`gpu/tests/model/bf16`. The maintainer confirmed the points where the stages differ from
+the accepted text, and the three that it had not settled for stage 3 (2026-12-10); they are
+part of the description below. This file keeps what is not built.
 
 ## What is built
 
@@ -384,6 +383,15 @@ What the author writes:
   to have 16 bits: a whole cell is refused at the call (`bf16-pattern`,
   `bf16/whole_word.rs`).
 
+The kernel syntax has no operation of its own for the pair or for a half. The operators are
+what CUDA code has, and the model needs no executable `pack16`. The price is that the pair
+is recognised by its shape: `|` of an operand and an operand shifted left by the literal 16,
+with a lower operand that the inference knows to be below 2^16. Written with `+`, as a
+multiplication by 65536, or with a lower operand of which nothing is known, the word is a
+value that the inference does not know: the kernel is checked for safety, and
+`gpu/x followed` says `store-value`. (With `+` Verus also asks, as for any sum in Rust, that
+it does not overflow.)
+
 To the inference a mask is a remainder and a shift right is a quotient, and Verus does not
 know that of Rust's operators by itself. The body shows it at each operation, by Verus's
 bit-vector solver: of `x & m` for a mask `2^k - 1`, of `x >> k`, and of `lo | (hi << 16)`
@@ -429,26 +437,6 @@ lemma of their own every case passes with less than half of it. An author who wa
 every host the lemma states the matrix view once, in an `ensures` of the kernel with its
 proof (RFC 0007, kind B).
 
-## What the accepted text did not settle for stage 3
-
-The accepted text names the stage (the conversions in a body, 16-bit output) and the
-model's functions. The rest is as built, and is the maintainer's to confirm:
-
-1. **Operators, not names, for the pair and the halves.** A kernel writes
-   `lo | (hi << 16)`, `w & 0xffff` and `w >> 16`, and the kernel says `pack16` and `half`.
-   The alternative is `pack16(lo, hi)` and `half(w, e)` as operations of the kernel syntax,
-   which the model would have to get as executable functions. The operators need nothing in
-   the model and are what CUDA code has; the price is point 2.
-2. **The pair is recognised by its shape.** `|` of an operand and an operand shifted left by
-   the literal 16, with a lower operand that the inference knows to be below 2^16. Written
-   with `+`, as a multiplication by 65536, or with a lower operand of which nothing is
-   known, the word is a value that the inference does not know: the kernel is checked for
-   safety, and `gpu/x followed` says `store-value`. (With `+` Verus also asks, as for any
-   sum in Rust, that it does not overflow.)
-3. **The twin.** A kernel with a conversion and no multiply-accumulate has a twin, which
-   declares the two conversions as device functions without a body. The reference accepts
-   such a twin, and it agrees on the five cases of `bf16/`.
-
 ## Not built
 
 2. Of stage 2: an instruction in a loop that is not an accumulator as above (its result
@@ -457,8 +445,8 @@ model's functions. The rest is as built, and is the maintainer's to confirm:
    from one store `e + thread_idx()` of the phase before. The second is the shape of a
    kernel that fetches its tiles into shared memory in a loop, and belongs with the fetch
    of a tile (RFC 0010, stage 3). Such kernels are checked for safety.
-3. Of stage 3: a pair or a half that is not written as above (point 2 of the section
-   before).
+3. Of stage 3: a pair that is not written as `lo | (hi << 16)` with a lower element known
+   to be below 2^16.
 
 One cost that showed: a kernel of two warps with the four stores of every lane
 (`w = thread_idx() / 32`, `g = thread_idx() % 32 / 4`, `t = thread_idx() % 4`) has ten race
@@ -522,4 +510,6 @@ for which the reference has no form. So a kernel with `mma_bf16` has no twin: th
 twins says so, and the conformance tool records the case as one without a twin, as for the
 asynchronous copies (RFC 0010). The cases without the instruction have twins, and the
 reference agrees: the two of several stores (`values/two_cells.rs` and its rejected
-variant), `values/split_word.rs`, and the five of `bf16/`.
+variant), `values/split_word.rs`, and the five of `bf16/`. The twin of a kernel with a
+conversion declares `f_to_bf16` and `bf16_to_f` as device functions without a body, which
+the reference accepts.
