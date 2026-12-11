@@ -45,6 +45,10 @@ X9       verifies extra/x9_row_ownership_symbolic_stride.rs
 X10      verifies extra/x10_reduce_result_index.rs
 X11      verifies extra/x11_reduction_controlled_loop.rs
 X11n     rejected extra/x11n_lane_controlled_loop.rs
+# ---- obligations of the model that no item was rejected at (`gpu/x lint obligations` keeps it so): an illegal block, grid or cluster size at each of the five launch rules; the rule for values, and the rule for asynchronous copies, in a kernel with a cluster barrier
+O1       rejected extra/o1_illegal_launch_sizes.rs
+O2       rejected extra/o2_values_in_a_cluster_kernel.rs
+O3       rejected extra/o3_copy_in_a_cluster_kernel.rs
 # ---- gap exhibits: kernels that violate WarpDRF and that Verus + gpu.rs alone VERIFY; only the lint rejects them
 G1       rejected gap/g1_dup_site_syncwarp.rs
 G2       rejected gap/g2_iteration_skew.rs

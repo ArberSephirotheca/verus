@@ -10,6 +10,9 @@ Every message says what to do. Exit status 0 iff no check complains.
   items         every test file is an item: `gpu/tests/model` and `gpu/tests/kernels` have no
                 .rs file that is not in `items.txt` (or loaded by an item with `mod NAME;`), no
                 item without its file, no ID twice.
+  obligations   every obligation that `gpu/lib/gpu.rs` names (`// OBL[name: ...]`) is the one a
+                rejected item is marked to be rejected at (`//~ ERROR[name]`). By name: of
+                several clauses with one name, one is enough.
   records       every kernel-syntax case has its CUDA twin and the reference's record, and all
                 records are of one commit of the reference.
   trusted       the trusted files are what `gpu/trusted.lock` says. A change to one of them is
@@ -101,6 +104,24 @@ def check_items():
                     msgs.append("%s/%s is not an item: add `ID verifies|rejected %s` to %s/items.txt "
                                 "(a file that no check runs goes stale), or delete it" % (suite, rel, rel, suite))
     return msgs
+
+
+# ---- obligations ---------------------------------------------------------------------------
+
+OBLIGATION = re.compile(r"// OBL\[([a-z0-9-]+):")
+BLAMED = re.compile(r"//~ ERROR\[([a-z0-9-]+)\]")
+
+
+def check_obligations():
+    blamed = set()
+    for suite in SUITES:
+        for _ident, expected, rel in parse_items(read(suite + "/items.txt")):
+            if expected == "rejected" and os.path.exists(os.path.join(REPO, suite, rel)):
+                blamed.update(BLAMED.findall(read(suite + "/" + rel)))
+    return ["gpu/lib/gpu.rs: no item is rejected at the obligation `%s`: add a kernel to gpu/tests/model that breaks "
+            "it, with `//~ ERROR[%s]` on the line to blame (a clause that no kernel breaks is not known to be checked)"
+            % (name, name)
+            for name in sorted(set(OBLIGATION.findall(read("gpu/lib/gpu.rs")))) if name not in blamed]
 
 
 # ---- records -------------------------------------------------------------------------------
@@ -379,6 +400,8 @@ def self_test():
     assert not path_exists(os.path.join(GPU, "x.md"), "gpu/tools/no_such_file.py")
     assert path_exists(os.path.join(GPU, "x.md"), "gpu/tests/kernels/<capability>/")
     assert len(MARKER.findall("a //~ ERROR[x]\nb //~ ERROR?[y]\nc // ERROR")) == 2
+    assert OBLIGATION.findall("a,  // OBL[bounds: out of bounds]\nb, // OBL [x: y]") == ["bounds"]
+    assert BLAMED.findall("f(); //~ ERROR[bounds]\ng(); //~ ERROR?[values]\nh(); //~ ERROR[msg:assertion failed]") == ["bounds"]
     print("lint.py self-test: ok")
     return 0
 
@@ -408,7 +431,8 @@ def main(argv):
             names.append(a)
             i += 1
     checks = [
-        ("items", check_items), ("records", check_records), ("trusted", check_trusted),
+        ("items", check_items), ("obligations", check_obligations), ("records", check_records),
+        ("trusted", check_trusted),
         ("upstream", check_upstream), ("expectations", lambda: check_expectations(base, allow)),
         ("publication", check_publication), ("docs", check_docs),
     ]
