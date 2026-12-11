@@ -48,6 +48,8 @@ STEPS = {
                "python3 gpu/tools/tamper.py | grep -vE '^[a-z0-9-]+ +rejected |^ +lie: '"),
     "example": ("host code and kernels together",
                 "python3 gpu/tools/check.py EX1 verifies gpu/examples/engine_slice.rs"),
+    "probes": ("what a device was seen to do (the records of gpu/probes), against the model",
+               "python3 gpu/tools/probes.py check"),
     "reference": ("the reference itself, run again on every twin (needs faial-subgroup built)",
                   "python3 gpu/tools/oracle.py --self-test && python3 gpu/tools/conform.py verify-record | tail -3 && "
                   "python3 gpu/tools/conform.py benchmark --check"),
@@ -57,7 +59,7 @@ STEPS = {
              "(cd source && source ../tools/activate && vargo test --release -p rust_verify_test --test warp_participation 2>&1 "
              "| { grep -E '^test result|FAILED' || true; }; test \"${PIPESTATUS[0]}\" -eq 0) && gpu/docs/participation/audit/check.sh"),
 }
-FAST = ["lint", "unit", "events", "kernels", "conform", "tamper", "example"]
+FAST = ["lint", "unit", "events", "kernels", "conform", "tamper", "example", "probes"]
 FULL = FAST + ["reference", "model", "pass"]
 
 # ---- which steps a changed file calls for (first matching rule; `lint` always) -------------
@@ -67,9 +69,11 @@ RULES = [
     (r"^source/(gpu_kernel|builtin_macros)/", ["unit", "events", "kernels", "conform", "tamper", "example"]),
     (r"^source/|^dependencies/|^tools/", FULL),
     (r"^gpu/lib/|^gpu/tools/(harness|check|run_items)\.py$|^gpu/trusted\.lock$",
-     ["kernels", "conform", "tamper", "example", "model"]),
+     ["kernels", "conform", "tamper", "example", "probes", "model"]),
     (r"^gpu/tests/kernels/", ["kernels", "conform"]),
+    (r"^gpu/tests/model/tensor_values/tj1_layout\.rs$", ["probes", "model"]),
     (r"^gpu/tests/model/", ["model"]),
+    (r"^gpu/probes/|^gpu/tools/probes\.py$", ["probes"]),
     (r"^gpu/examples/", ["example"]),
     (r"^gpu/tools/(conform|events)\.py$", ["events", "conform"]),
     (r"^gpu/tools/oracle\.py$", ["reference"]),
@@ -97,7 +101,9 @@ def plan_self_test():
     assert plan(["gpu/tests/model/values/v1.rs"]) == ["lint", "model"]
     assert plan(["gpu/tests/kernels/values/rotate.rs"]) == ["lint", "kernels", "conform"]
     assert plan(["source/gpu_kernel/src/infer.rs"]) == ["lint", "unit", "events", "kernels", "conform", "tamper", "example"]
-    assert plan(["gpu/lib/gpu.rs"]) == ["lint", "kernels", "conform", "tamper", "example", "model"]
+    assert plan(["gpu/lib/gpu.rs"]) == ["lint", "kernels", "conform", "tamper", "example", "probes", "model"]
+    assert plan(["gpu/probes/observed/bf16.txt"]) == ["lint", "probes"]
+    assert plan(["gpu/tests/model/tensor_values/tj1_layout.rs"]) == ["lint", "probes", "model"]
     assert plan(["source/vir/src/warp_participation.rs"]) == FULL
     assert plan(["gpu/tools/new_tool.py"]) == FAST
     assert plan(["README.md", "source/rust_verify/src/x.rs"]) == FULL
@@ -189,6 +195,7 @@ COMMANDS = [
     ("capabilities", "", "what a kernel cannot contain yet: the names under which it is rejected"),
     ("record", "ID ...", "run the reference on the twin of a case and record what it says (needs faial-subgroup)"),
     ("conform", "[ID ...]", "compare cases with their records"),
+    ("probe", "[NAME ...]", "run the probes of gpu/probes on this machine's device and rewrite their records (needs nvcc)"),
     ("trusted", "[--accept NOTE [FILE ...]]", "the trusted files and whether they are as accepted; --accept records an accepted change"),
     ("plan", "PATH ...", "which steps a change to these paths calls for"),
 ]
@@ -283,6 +290,8 @@ def main(argv):
         return subprocess.call([GPU_KERNEL, "capabilities"])
     if cmd in ("record", "conform"):
         return subprocess.call([PY, os.path.join(TOOLS, "conform.py"), "record" if cmd == "record" else "check"] + args)
+    if cmd == "probe":
+        return subprocess.call([PY, os.path.join(TOOLS, "probes.py"), "run"] + args)
     if cmd == "trusted":
         if args and args[0] == "--accept":
             return subprocess.call([PY, os.path.join(TOOLS, "lint.py")] + args)

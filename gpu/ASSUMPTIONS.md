@@ -49,8 +49,7 @@ are about a launch that has finished (partial correctness).
   (order and rounding of the multiply-accumulate, the approximations, the bits of a NaN)
   nothing more is assumed. An element of the product depends on its row of A, its column of
   B and its element of C. A float is its 32 bits. Which lane holds which element is PTX's
-  text (`tests/model/tensor_values/tj1_layout.rs` has it as functions); it has not been
-  probed on a device.
+  text (`tests/model/tensor_values/tj1_layout.rs` has it as functions).
 - 16-bit floats. The two conversions between `f32` and BF16 are each a function of its
   operand, and the result of the conversion to BF16 has 16 bits (`lemma_bf16_is_16_bits`,
   the one assumed lemma). No law relates the two conversions, and no pattern is computed.
@@ -71,6 +70,31 @@ reference execution; it has not been checked against the mechanised development.
 
 `--no-verify` skips the pass, and the flags that select modules or functions skip its
 per-function rules for what they do not select.
+
+## Seen on one device
+
+`gpu/x probe` runs the programs of `probes/` on the device of the machine and records what
+they print in `probes/observed/`. A probe knows nothing of the model; `gpu/x step probes`
+compares the records with the model as it is, on any machine. One device is evidence for an
+assumption above, not a proof of it. The records are of a device of compute capability 11.0:
+
+- the multiply-accumulate `m16n8k16` on BF16: a one in one place of A and a one in one place
+  of B, for every pair of places, and a one in each place of C. Every result is where the
+  model has it, and Verus proves that from the model's own functions. On random operands an
+  element of D did not change by a bit when every place outside its row of A, its column of
+  B and its element of C was given another value, and the same operands gave the same bits
+  in another warp of another launch;
+- an asynchronous copy with a source size, of 4 and of 16 bytes: after the wait the
+  destination holds what the source held, or zero when the size is zero. The device
+  allocations and a shared array declared `alignas(16)` started at multiples of 16 bytes;
+- the two BF16 conversions, on all 2^32 floats and all 2^16 patterns: an operand has one
+  result, whichever thread converts it. The record also says which functions they are (to
+  BF16: a NaN gives `7fff`, any other float is rounded to the nearest, a tie to the even
+  pattern; from BF16: the pattern followed by sixteen zero bits). The model assumes neither.
+
+Not probed: that the result of the conversion to BF16 has 16 bits (it is the size of the
+register PTX gives the instruction), and everything about when a copy or a store becomes
+visible (a device that shows a value late in one run says nothing about the next).
 
 ## A backend
 
