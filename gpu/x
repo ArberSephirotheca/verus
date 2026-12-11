@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -180,6 +181,7 @@ COMMANDS = [
     ("changed", "[--base REF] [--dry-run]", "the steps that the files changed since REF call for (default REF: origin/gpu)"),
     ("step", "NAME ...", "run steps by name"),
     ("check", "ID|FILE ... [verifies|rejected]", "check items by ID or file, with the reasons (an unregistered FILE needs the expectation)"),
+    ("explain", "ID|FILE ...", "all that Verus says about items, and about the expansion of a case in the kernel syntax"),
     ("model", "[-j N] [--only ID ...]", "the suite of kernels written against the model"),
     ("kernels", "[-j N] [--only ID ...]", "the suite of kernels in the kernel syntax"),
     ("expand", "FILE.rs", "what a `kernel fn` expands to (also: `cuda`, `protocol`: its CUDA twin, its inferred protocol)"),
@@ -251,6 +253,26 @@ def main(argv):
                 code |= subprocess.call([PY, os.path.join(TOOLS, "check.py"), "NEW", expect[0], os.path.abspath(what), "--verbose"])
             else:
                 raise SystemExit("%s is not the ID or the file of an item; for a new file say: gpu/x check FILE verifies|rejected" % what)
+        return code
+    if cmd == "explain":
+        code = 0
+        for what in args:
+            hits = find_items(what)
+            if not hits:
+                raise SystemExit("%s is not the ID or the file of an item" % what)
+            for d, ident, expected, rel in hits:
+                print("\n==== %s: %s, expected: %s" % (ident, rel, expected), flush=True)
+                code |= subprocess.call([PY, os.path.join(TOOLS, "check.py"), ident, expected, rel, "--verbose"], cwd=d)
+                if not d.endswith(os.path.join("tests", "kernels")):
+                    continue
+                # a case in the kernel syntax: in its expansion a line is a line of the proof
+                with tempfile.TemporaryDirectory() as tmp:
+                    out = os.path.join(tmp, os.path.basename(rel))
+                    with open(out, "w") as f:
+                        expanded = subprocess.call([GPU_KERNEL, "expand", os.path.join(d, rel)], stdout=f)
+                    if expanded == 0:
+                        print("\n---- %s: its expansion, with every error" % ident, flush=True)
+                        subprocess.call([PY, os.path.join(TOOLS, "harness.py"), out, "--multiple-errors", "10"])
         return code
     if cmd in ("model", "kernels"):
         return subprocess.call([os.path.join(HERE, "tests", cmd, "run.sh")] + args)

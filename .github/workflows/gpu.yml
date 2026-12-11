@@ -51,3 +51,9 @@ jobs:
 
       - name: the fast tier
         run: python3 gpu/x fast
+      # a run here has only its log to go by: what Verus says about the cases that failed
+      - name: what the failed cases say
+        if: failure()
+        run: |
+          ids=$(gpu/tests/kernels/run.sh | grep MISMATCH | awk '{print $1}' | head -4 || true)
+          if [ -n "$ids" ]; then python3 gpu/x explain $ids || true; fi
