@@ -875,17 +875,29 @@ pub fn const_diff(a: &Sym, b: &Sym) -> Option<i128> {
 }
 
 /// The thread whose `index` is `target`, if `index` is `threadIdx.x + rest` with a `rest`
-/// that is the same for every thread of the block: `target - rest`.
+/// that is the same for every thread of the block: `target - rest`. Also if `index` is
+/// `m * threadIdx.x + rest` for a constant `m` and every part of `target - rest` is written
+/// as a multiple of `m`: the quotient. (Where the quotient is not exact as written, no
+/// thread is named, also if one exists.)
 pub fn thread_of(index: &Sym, target: &Sym) -> Option<Sym> {
     let mut l = lin(index);
-    if l.terms.remove(&Sym::Tid) != Some(1) {
-        return None;
-    }
+    let m = l.terms.remove(&Sym::Tid).filter(|m| *m != 0)?;
     let rest = l.into_sym();
     if rest.mentions(&|x| matches!(x, Sym::Tid | Sym::Warp | Sym::WarpLoad(..))) {
         return None;
     }
-    Some(sub(target.clone(), rest))
+    if m == 1 {
+        return Some(sub(target.clone(), rest));
+    }
+    let mut d = lin(&sub(target.clone(), rest));
+    if d.konst % m != 0 || d.terms.values().any(|c| c % m != 0) {
+        return None;
+    }
+    d.konst /= m;
+    for c in d.terms.values_mut() {
+        *c /= m;
+    }
+    Some(d.into_sym())
 }
 
 /// The integer `c` if `index` is `c * v + rest` for the loop variable `v`, with a `rest` that

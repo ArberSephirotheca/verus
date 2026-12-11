@@ -357,15 +357,47 @@ impl Resolver<'_> {
                         Sym::Mem(buf.clone(), Box::new(i))
                     }
                     Some((s, at)) => {
-                        if to_buf.iter().filter(|(_, _, a)| *a == at).count() > 1 {
-                            return Err(NotFollowed::new(
-                                Kind::LoadOrigin,
-                                format!(
-                                    "a load from `{}` after several stores of a thread to it in one block phase (which of them stored to the cell is not worked out yet)",
-                                    buf
-                                ),
-                            ));
-                        }
+                        // Several stores of a thread in that block phase (the four cells of a
+                        // copy of 16 bytes are such): the one whose index names a thread for
+                        // this cell, if it is the only one and every other is, for that
+                        // thread, another cell by a constant.
+                        let there: Vec<&Store> = to_buf
+                            .iter()
+                            .filter(|(_, _, a)| *a == at)
+                            .map(|(s, _, _)| *s)
+                            .collect();
+                        let s = if there.len() > 1 {
+                            let named: Vec<&Store> = there
+                                .iter()
+                                .copied()
+                                .filter(|s| {
+                                    s.binders.is_empty() && sym::thread_of(&s.index, &i).is_some()
+                                })
+                                .collect();
+                            let apart = |a: &Store, b: &Store| {
+                                sym::const_diff(&a.index, &b.index).is_some_and(|d| d != 0)
+                            };
+                            match named.as_slice() {
+                                [one]
+                                    if there
+                                        .iter()
+                                        .all(|o| o.site == one.site || apart(o, one)) =>
+                                {
+                                    *one
+                                }
+                                _ => {
+                                    return Err(NotFollowed::new(
+                                        Kind::LoadOrigin,
+                                        format!(
+                                            "a load from `{}` after several stores of a thread to it in one block phase (which of them stored to the cell is not found: the index of the load is not the index of one of them for some thread, with the others a constant away)",
+                                            buf
+                                        ),
+                                    ));
+                                }
+                            }
+                        } else {
+                            s
+                        };
                         if !s.binders.is_empty() {
                             return Err(NotFollowed::new(
                                 Kind::LoadOrigin,
@@ -379,7 +411,7 @@ impl Resolver<'_> {
                             return Err(NotFollowed::new(
                                 Kind::LoadOrigin,
                                 format!(
-                                    "a load from `{}`: the thread that stored to the cell is not found (the index of the store is not `e + thread_idx()`)",
+                                    "a load from `{}`: the thread that stored to the cell is not found (the index of the store is not `e + thread_idx()`, nor `m * thread_idx() + e` with the load written as `m * w + e`)",
                                     buf
                                 ),
                             ));
@@ -721,7 +753,7 @@ pub fn plan(
                 return Err(NotFollowed::new(
                     Kind::StoreValue,
                     format!(
-                        "a copy to `{}` whose value the inference does not follow (its source is a buffer the kernel stores to, or no `cp_async_wait` ends the copy on every path)",
+                        "a copy to `{}` whose value the inference does not follow (its source is a buffer the kernel stores to, it takes its source under a condition the inference does not know, or no `cp_async_wait` ends the copy on every path)",
                         s.buf
                     ),
                 ));
@@ -1286,7 +1318,7 @@ mod tests {
             ),
             (
                 "load-origin",
-                "a load from `s` after several stores of a thread to it in one block phase (which of them stored to the cell is not worked out yet)",
+                "a load from `s` after several stores of a thread to it in one block phase (which of them stored to the cell is not found: the index of the load is not the index of one of them for some thread, with the others a constant away)",
                 "kernel fn k(y: &Buf) {
                     let s = shared_buf(64);
                     s[thread_idx()] = 1;
@@ -1297,7 +1329,7 @@ mod tests {
             ),
             (
                 "load-origin",
-                "a load from `s`: the thread that stored to the cell is not found (the index of the store is not `e + thread_idx()`)",
+                "a load from `s`: the thread that stored to the cell is not found (the index of the store is not `e + thread_idx()`, nor `m * thread_idx() + e` with the load written as `m * w + e`)",
                 "kernel fn k(y: &Buf) {
                     let s = shared_buf(64);
                     s[2 * thread_idx()] = 1;
@@ -1347,6 +1379,50 @@ mod tests {
             }",
         );
         assert!(a.inferred.values.is_ok());
+    }
+
+    #[test]
+    fn a_load_after_several_stores_of_a_thread_finds_its_store() {
+        // RFC 0014: the four cells of a copy of 16 bytes are four stores of a thread in one
+        // block phase. A load written as `4 * w + c` is of store `c` of thread `w`.
+        let a = analysed(
+            "kernel fn k(x: &Buf, y: &Buf) {
+                let s = shared_buf(64);
+                cp_async16(&s[4 * thread_idx()], &x[4 * thread_idx()]);
+                cp_async_commit();
+                cp_async_wait(0);
+                sync_threads();
+                y[thread_idx()] = s[4 * ((thread_idx() + 1) % block_dim()) + 1];
+            }",
+        );
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        assert_eq!(plan.stores.iter().filter(|s| s.buf == "s").count(), 4);
+        assert_eq!(plan.outputs.len(), 1);
+        // plain stores likewise, and whichever of the two the load is of
+        for load in ["s[2 * thread_idx()]", "s[2 * (thread_idx() / 2) + 1]"] {
+            let a = analysed(&format!(
+                "kernel fn k(y: &Buf) {{
+                    let s = shared_buf(64);
+                    s[2 * thread_idx()] = 1;
+                    s[2 * thread_idx() + 1] = 2;
+                    sync_threads();
+                    y[thread_idx()] = {};
+                }}",
+                load
+            ));
+            assert!(a.inferred.values.is_ok(), "{}", load);
+        }
+        // not found: a load that is not written as a multiple of the stride plus a constant
+        let a = analysed(
+            "kernel fn k(y: &Buf) {
+                let s = shared_buf(64);
+                s[2 * thread_idx()] = 1;
+                s[2 * thread_idx() + 1] = 2;
+                sync_threads();
+                y[thread_idx()] = s[thread_idx()];
+            }",
+        );
+        assert_eq!(a.inferred.values.as_ref().err().map(|e| e.code()), Some("load-origin"));
     }
 
     #[test]

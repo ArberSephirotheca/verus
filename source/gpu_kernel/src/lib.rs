@@ -549,6 +549,74 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_with_a_source_size_and_a_copy_of_16_bytes() {
+        // RFC 0014. Zero fill: the two sites of a copy, whatever the condition is, and a value
+        // that is the cell of the source or zero.
+        let a = analysed(
+            "kernel fn k(x: &Buf, out: &Buf, n: u32) {
+                let s = shared_buf(64);
+                cp_async_zfill(&s[thread_idx()], &x[0], thread_idx() < n);
+                cp_async_commit();
+                cp_async_wait(0);
+                sync_threads();
+                out[thread_idx()] = s[thread_idx()];
+            }",
+        );
+        let p = &a.inferred.protocol;
+        let copies = |p: &infer::Protocol| p.sites.iter().filter(|s| s.until.is_some()).count();
+        assert_eq!(copies(p), 2);
+        assert!(p.sites.iter().filter(|s| s.until.is_some()).all(|s| s.guards.is_empty()));
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let copy = plan.stores.iter().find(|s| s.buf == "s").expect("the copy is a store");
+        assert!(matches!(copy.value, sym::Sym::Ite(..)), "{:?}", copy.value);
+        let text = expand_analysed(&a).unwrap();
+        let text = quote::quote!(#(#text)*).to_string();
+        assert!(text.contains("cp_async_zfill (dst__"), "{}", text);
+
+        // 16 bytes: four cells on each side, eight sites, four stores; `true` for a copy
+        // that always takes its source
+        let a = analysed(
+            "kernel fn k(x: &Buf, out: &Buf, n: u32) {
+                let s = shared_buf(64);
+                cp_async16(&s[4 * thread_idx()], &x[4 * thread_idx()]);
+                cp_async_commit();
+                cp_async_wait(0);
+                sync_threads();
+                out[thread_idx()] = s[4 * thread_idx() + 3];
+            }",
+        );
+        assert_eq!(copies(&a.inferred.protocol), 8);
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        assert_eq!(plan.stores.iter().filter(|s| s.buf == "s").count(), 4);
+        let text = expand_analysed(&a).unwrap();
+        let text = quote::quote!(#(#text)*).to_string();
+        assert!(text.contains("cp_async16 (dst__") && text.contains(", true , th__)"), "{}", text);
+
+        // a condition the inference does not know: the copy is declared, its value is not followed
+        let a = analysed(
+            "kernel fn k(x: &Buf, out: &Buf) {
+                let s = shared_buf(64);
+                out[thread_idx()] = 1;
+                cp_async16_zfill(&s[4 * thread_idx()], &x[4 * thread_idx()], out[thread_idx()] == 1);
+                cp_async_commit();
+                cp_async_wait(0);
+            }",
+        );
+        assert_eq!(copies(&a.inferred.protocol), 8);
+        assert!(a.inferred.values.is_err());
+
+        // the forms, and what is not built yet
+        assert!(rejection(
+            "kernel fn k(x: &Buf) { let s = shared_buf(64); cp_async16_zfill(&s[0], &x[0]); cp_async_commit(); cp_async_wait(0); }"
+        )
+        .contains("the arguments of `cp_async16_zfill` are the destination cell, the source cell and the condition"));
+        assert!(rejection(
+            "kernel fn k(x: &Buf) { let s = shared_buf(64); for i in 0..4 { cp_async16(&s[4 * i], &x[4 * i]); } cp_async_commit(); cp_async_wait(0); }"
+        )
+        .contains("async-loop"));
+    }
+
+    #[test]
     fn a_copy_fetched_ahead_in_a_loop_ends_in_the_next_iteration() {
         let a = analysed(
             "kernel fn k(n: u32, x: &Buf, out: &Buf) {
