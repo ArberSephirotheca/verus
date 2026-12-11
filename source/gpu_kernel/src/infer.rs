@@ -39,7 +39,10 @@
 //! warp phase. After each of the three operations the body states which copies are in
 //! flight, and a loop states it in its invariant; the model checks all of it, as it checks
 //! that no access of the thread touches a cell of a copy in flight and that the thread ends
-//! with none.
+//! with none. A copy with a source size (`cp_async_zfill(&s[i], &x[j], cond)`) is a copy in
+//! all of this, whatever its condition is: the condition is part of the value it carries
+//! (`Sym::Ite`), not of where it is. A copy of 16 bytes (`cp_async16`, `cp_async16_zfill`)
+//! is four copies, of the cells from `i` and from `j`: eight sites, four copies in flight.
 //!
 //! Floats (RFC 0011; `Walker::float`). A cell of a buffer of `f32` cells is loaded
 //! through `uint_as_float` and stored through `float_as_uint`; an operation on floats is
@@ -429,7 +432,9 @@ impl CopyOps {
 impl<'ast> Visit<'ast> for CopyOps {
     fn visit_expr_call(&mut self, c: &'ast verus_syn::ExprCall) {
         match call_name(&c.func).as_deref() {
-            Some("cp_async") => self.issue = true,
+            Some("cp_async" | "cp_async_zfill" | "cp_async16" | "cp_async16_zfill") => {
+                self.issue = true
+            }
             Some("cp_async_commit") => self.commit = true,
             Some("cp_async_wait") => self.wait = true,
             _ => {}
@@ -2181,12 +2186,32 @@ impl<'k> Walker<'k> {
     /// this block phase to the one of the wait that ends the copy, and a copy in flight, of
     /// the open group. In a kernel whose values are followed the copy is a store, at that
     /// wait, of what a load of the source returns here.
-    fn cp_async(&mut self, mut args: Vec<Expr>, span: Span) -> Option<Expr> {
-        let form = "the arguments of `cp_async` are the destination cell and the source cell: `cp_async(&s[i], &x[j])`";
-        if args.len() != 2 {
+    ///
+    /// Its other forms (RFC 0014): `cp_async_zfill(.., .., COND)` carries zero where `COND`
+    /// is false, and is a copy in everything else: the two sites are declared whatever
+    /// `COND` is. `cp_async16` and `cp_async16_zfill` are four such copies, of the cells
+    /// from `I` and from `J`, issued by one call.
+    fn cp_async(&mut self, name: &str, mut args: Vec<Expr>, span: Span) -> Option<Expr> {
+        let (cells, fill): (i128, bool) = match name {
+            "cp_async" => (1, false),
+            "cp_async_zfill" => (1, true),
+            "cp_async16" => (4, false),
+            _ => (4, true),
+        };
+        let form = if fill {
+            format!(
+                "the arguments of `{name}` are the destination cell, the source cell and the condition under which the copy takes its source: `{name}(&s[i], &x[j], cond)`"
+            )
+        } else {
+            format!(
+                "the arguments of `{name}` are the destination cell and the source cell: `{name}(&s[i], &x[j])`"
+            )
+        };
+        if args.len() != if fill { 3 } else { 2 } {
             self.err(span, form);
             return None;
         }
+        let mut take_arg = if fill { args.pop() } else { None };
         let (mut src_arg, mut dst_arg) = (args.pop()?, args.pop()?);
         let Some((dst, dst_index)) = self.copy_cell(&mut dst_arg) else {
             self.err(span, form);
@@ -2214,7 +2239,10 @@ impl<'k> Walker<'k> {
             );
             return None;
         }
-        if Levels::of_expr(dst_index).any() || Levels::of_expr(src_index).any() {
+        if Levels::of_expr(dst_index).any()
+            || Levels::of_expr(src_index).any()
+            || take_arg.as_ref().is_some_and(|t| Levels::of_expr(t).any())
+        {
             self.unsupported(
                 span,
                 Missing::ConditionalEvent,
@@ -2239,6 +2267,12 @@ impl<'k> Walker<'k> {
             );
             return None;
         };
+        // Whether the copy takes its source says what it carries, not where it is: a condition
+        // the inference does not know leaves a copy whose value is not followed.
+        let take_val = match take_arg.as_mut() {
+            Some(t) => self.expr(t).filter(|v| v.ty == Ty::Bool),
+            None => None,
+        };
         if !self.maybe.is_empty() {
             self.err(
                 span,
@@ -2246,77 +2280,126 @@ impl<'k> Walker<'k> {
             );
             return None;
         }
-        let (wr, shown_wr) = self.site(Mode::Write, dst.clone(), Some(dst_val.clone()), span);
-        let (rd, shown_rd) = self.site(Mode::Read, src.clone(), Some(src_val.clone()), span);
-        // until the walk has seen the wait that ends the copy (`finish_copies`)
-        self.proto.sites[wr].until = Some(self.c.bp.clone());
-        self.proto.sites[rd].until = Some(self.c.bp.clone());
-        self.copy_sites.push((wr, rd));
-        let carried = Sym::Load(src.clone(), Box::new(src_val.sym.clone()));
-        if self.value_mode {
-            // what a load of the source returns here, if it is a value with a name
-            let value = if self.read_only(&src) {
-                Some(Val { sym: carried.clone(), ty: Ty::U32 })
-            } else {
-                None
-            };
-            self.value_log.push((wr, value));
-            self.stored_now.insert(dst.clone());
-        }
-        let followed = self.plan.as_ref().is_some_and(|p| p.stores.iter().any(|s| s.site == wr));
-        self.flights.push(InFlight {
-            wr,
-            rd,
-            dst: dst.clone(),
-            dst_ix: dst_val.sym.clone(),
-            src: src.clone(),
-            src_ix: src_val.sym.clone(),
-            guards: self.path.clone(),
-            group: None,
-            at: Vec::new(),
-            via: Via::Same,
-            head: false,
-        });
         let n = self.fresh;
         self.fresh += 1;
-        let (d, s, c) = (
+        let (d, s, t, c) = (
             Ident::new(&format!("dst__{}", n), span),
             Ident::new(&format!("src__{}", n), span),
+            Ident::new(&format!("take__{}", n), span),
             Ident::new(&format!("c__{}", n), span),
         );
         let (db, sb, th) = (Ident::new(&dst, span), Ident::new(&src, span), Ident::new(TH, span));
-        let (mut quiet, mut value) =
-            (proc_macro2::TokenStream::new(), proc_macro2::TokenStream::new());
-        if followed {
-            // as for a load whose value the result mentions
-            self.proto.quiet.insert(src.clone());
-            let lemma = Ident::new(&format!("quiet__{}", src), span);
-            let msg = format!(
-                "the kernel inference uses the value that the copy takes from `{}` as one that every thread of the launch gets; that needs that no thread stores to `{}`, which could not be shown",
-                src, src
+        let (mut shown, mut quiet, mut value) = (
+            proc_macro2::TokenStream::new(),
+            proc_macro2::TokenStream::new(),
+            proc_macro2::TokenStream::new(),
+        );
+        for k in 0..cells {
+            let dst_ix = add(dst_val.sym.clone(), int(k));
+            let src_ix = add(src_val.sym.clone(), int(k));
+            let (wr, shown_wr) = self.site(
+                Mode::Write,
+                dst.clone(),
+                Some(Val { sym: dst_ix.clone(), ty: dst_val.ty.clone() }),
+                span,
             );
-            quiet = quote::quote_spanned! {span=>
-                proof {
-                    self.#lemma();
-                    #[verifier::custom_err(#msg)]
-                    assert(#th@.grid_quiescent(self.#sb.id(), #s as int));
-                }
+            let (rd, shown_rd) = self.site(
+                Mode::Read,
+                src.clone(),
+                Some(Val { sym: src_ix.clone(), ty: src_val.ty.clone() }),
+                span,
+            );
+            shown.extend(quote::quote_spanned! {span=> #shown_wr #shown_rd });
+            // until the walk has seen the wait that ends the copy (`finish_copies`)
+            self.proto.sites[wr].until = Some(self.c.bp.clone());
+            self.proto.sites[rd].until = Some(self.c.bp.clone());
+            self.copy_sites.push((wr, rd));
+            // what the copy carries: what a load of the source returns here, if that is a
+            // value with a name, or zero where the copy does not take its source
+            let loaded = Sym::Load(src.clone(), Box::new(src_ix.clone()));
+            let carried = match (fill, &take_val) {
+                (false, _) => Some(loaded),
+                (true, Some(take)) => Some(ite(take.sym.clone(), loaded, int(0))),
+                (true, None) => None,
             };
-            let loaded = parse_expr(&self.body_text(&carried), span, &mut self.errors);
-            value = quote::quote_spanned! {span=>
-                proof {
-                    assert((#c@ as int) == #loaded);
-                }
-            };
+            if self.value_mode {
+                let value = match (&carried, self.read_only(&src)) {
+                    (Some(carried), true) => Some(Val { sym: carried.clone(), ty: Ty::U32 }),
+                    _ => None,
+                };
+                self.value_log.push((wr, value));
+                self.stored_now.insert(dst.clone());
+            }
+            let followed =
+                self.plan.as_ref().is_some_and(|p| p.stores.iter().any(|s| s.site == wr));
+            self.flights.push(InFlight {
+                wr,
+                rd,
+                dst: dst.clone(),
+                dst_ix,
+                src: src.clone(),
+                src_ix,
+                guards: self.path.clone(),
+                group: None,
+                at: Vec::new(),
+                via: Via::Same,
+                head: false,
+            });
+            if let (true, Some(carried)) = (followed, carried) {
+                // as for a load whose value the result mentions
+                self.proto.quiet.insert(src.clone());
+                let lemma = Ident::new(&format!("quiet__{}", src), span);
+                let msg = format!(
+                    "the kernel inference uses the value that the copy takes from `{}` as one that every thread of the launch gets; that needs that no thread stores to `{}`, which could not be shown",
+                    src, src
+                );
+                let kk = proc_macro2::Literal::i128_unsuffixed(k);
+                quiet.extend(quote::quote_spanned! {span=>
+                    proof {
+                        self.#lemma();
+                        #[verifier::custom_err(#msg)]
+                        assert(#th@.grid_quiescent(self.#sb.id(), #s as int + #kk));
+                    }
+                });
+                let loaded = parse_expr(&self.body_text(&carried), span, &mut self.errors);
+                let got: Expr = if cells == 1 {
+                    parse_quote_spanned! {span=> #c@ }
+                } else {
+                    parse_quote_spanned! {span=> #c@[#kk] }
+                };
+                value.extend(quote::quote_spanned! {span=>
+                    proof {
+                        assert((#got as int) == #loaded);
+                    }
+                });
+            }
         }
         let fact = self.flights_fact(span);
+        let (take, call): (proc_macro2::TokenStream, Expr) = match (cells, take_arg) {
+            (1, None) => (
+                proc_macro2::TokenStream::new(),
+                parse_quote_spanned! {span=> #db.cp_async(#d, #sb, #s, #th) },
+            ),
+            (1, Some(cond)) => (
+                quote::quote_spanned! {span=> let #t = #cond; },
+                parse_quote_spanned! {span=> #db.cp_async_zfill(#d, #sb, #s, #t, #th) },
+            ),
+            (_, None) => (
+                proc_macro2::TokenStream::new(),
+                parse_quote_spanned! {span=> #db.cp_async16(#d, #sb, #s, true, #th) },
+            ),
+            (_, Some(cond)) => (
+                quote::quote_spanned! {span=> let #t = #cond; },
+                parse_quote_spanned! {span=> #db.cp_async16(#d, #sb, #s, #t, #th) },
+            ),
+        };
         Some(parse_quote_spanned! {span=> {
             let #d = #dst_index;
             let #s = #src_index;
-            #shown_wr
-            #shown_rd
+            #take
+            #shown
             #quiet
-            let #c = #db.cp_async(#d, #sb, #s, #th);
+            let #c = #call;
             #value
             #fact
         }})
@@ -4352,12 +4435,15 @@ impl<'k> Walker<'k> {
                 self.mma(e, span);
                 None
             }
-            Some(q @ ("cp_async" | "cp_async_commit" | "cp_async_wait")) => {
+            Some(
+                q @ ("cp_async" | "cp_async_zfill" | "cp_async16" | "cp_async16_zfill"
+                | "cp_async_commit" | "cp_async_wait"),
+            ) => {
                 let args: Vec<Expr> = c.args.iter().cloned().collect();
                 let lowered = match q {
-                    "cp_async" => self.cp_async(args, span),
                     "cp_async_commit" => self.cp_commit(args, span),
-                    _ => self.cp_wait(args, span),
+                    "cp_async_wait" => self.cp_wait(args, span),
+                    _ => self.cp_async(q, args, span),
                 };
                 if let Some(lowered) = lowered {
                     *e = lowered;

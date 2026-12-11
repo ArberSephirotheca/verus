@@ -6,7 +6,7 @@ form in a `kernel fn`. The two rules are in the model (`Buf::cp_async_zfill`,
 `Buf::cp_async16`, with `Thread::carries` and `Thread::clear_of_flights`), their kernels are
 items of the model (`ZP1` to `ZV1` in `gpu/tests/model/async_copies`), what they assume is
 in `gpu/ASSUMPTIONS.md`, and what one device does with the two instructions is in
-`gpu/probes`. Nothing of it is in the expansion. This file keeps what is not built.
+`gpu/probes`. Stage 1 of the expansion is built. This file keeps what is not built.
 
 ## The kernel
 
@@ -29,11 +29,10 @@ cp_async_wait<0>();
 __syncthreads();
 ```
 
-The model can say it (`ZP2` is this loop, written by hand). A `kernel fn` cannot: it has no
-copy with a source size, no copy of 16 bytes, and it refuses copies in a loop without a
-barrier (`async-loop`).
+The model can say it (`ZP2` is this loop, written by hand). A `kernel fn` can say one round
+of it, and not yet the loop: it refuses copies in a loop without a barrier (`async-loop`).
 
-## The spelling in a `kernel fn`
+## What is built
 
 ```rust
 cp_async_zfill(&s[i], &x[j], cond);      // 4 bytes; zeros if `cond` is false
@@ -41,16 +40,23 @@ cp_async16(&s[i], &x[j]);                // 16 bytes: the cells i .. i + 4 and j
 cp_async16_zfill(&s[i], &x[j], cond);
 ```
 
-A copy that is not issued at all for a row beyond the sequence (the kernel fetches its keys
-so, with a predicated instruction) is `if cond { cp_async16(&s[i], &x[j]); }`.
+in straight-line code and under conditions, on buffers of `u32` and of `f32` cells (stage 1;
+the cases `KC12` to `KC24` in `gpu/tests/kernels/copies`). The author writes no footprint and no proof: the alignment and
+the bounds are checked from the indices, and the host learns of every cell of the tile
+whether it holds a cell of the source or zero. A copy that is not issued at all for a row
+beyond the sequence (the kernel fetches its keys so, with a predicated instruction) is
+`if cond { cp_async16(&s[i], &x[j]); }`. A condition that the inference does not know leaves
+a kernel that is checked and whose values are not followed.
 
-## Stages of the expansion
+For the values, a load after several stores of a thread to one buffer in one block phase is
+now followed back to its store when it is written as `m * w + c` and the stores as
+`m * thread_idx() + c`: the four cells of a copy of 16 bytes are such stores.
 
-1. **Zero fill and 16 bytes in straight-line code and under conditions.** The footprints
-   (four cells a copy), the alignment and the bounds from the indices, and the value the
-   host learns: the cell of the source or zero. The target is `ZP1`. The CUDA that
-   `gpu-kernel emit-cuda` writes declares a `__shared__` array that is the destination of a
-   copy of 16 bytes with `alignas(16)`.
+A kernel with a copy has no CUDA twin (RFC 0010). When it has one, a `__shared__` array that
+is the destination of a copy of 16 bytes is to be declared with `alignas(16)`.
+
+## Stages of the expansion that are not built
+
 2. **Families of copies**: `cp_async*` in a `for` loop without barriers, with the commit and
    the wait after it. What the thread has in flight after `r` rounds is a set indexed by the
    loop variable; the target is `ZP2`, whose invariant (`fetching`) is what the expansion

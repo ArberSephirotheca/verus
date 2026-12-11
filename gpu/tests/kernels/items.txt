@@ -156,6 +156,20 @@ KC8      rejected copies/peer_load_no_barrier.rs
 KC9      rejected copies/tiles_reuse_early.rs
 KC10     rejected copies/long_flight.rs
 KC11     rejected copies/conditional_commit.rs
+# ---- copies with a source size and copies of 16 bytes (RFC 0014: `cp_async_zfill`, `cp_async16`, `cp_async16_zfill`), in straight-line code and under conditions. A copy that takes nothing fills with zeros and still names a cell of its source; a copy of 16 bytes is four cells at indices that are multiples of four
+KC12     verifies copies/zero_fill.rs
+KC13     verifies copies/sixteen.rs
+KC14     verifies copies/tile_rows.rs
+KC15     verifies copies/sixteen_predicated.rs
+KC16     verifies copies/zero_fill_unknown_condition.rs
+KC24     verifies copies/tile_rows_f32.rs
+KC17     rejected copies/zero_fill_source_beyond.rs
+KC18     rejected copies/zero_claimed_otherwise.rs
+KC19     rejected copies/sixteen_source_not_aligned.rs
+KC20     rejected copies/sixteen_destination_not_aligned.rs
+KC21     rejected copies/sixteen_source_ends.rs
+KC22     rejected copies/sixteen_load_in_flight.rs
+KC23     rejected copies/sixteen_shared_group.rs
 # ---- tensor: the multiply-accumulate of the tensor cores (`mma_bf16`, RFC 0012) on registers that the kernel fills. Checked: every lane of a complete warp executes it, and every lane supplies what the kernel says every lane supplies; the host learns an element of the result as the device's function of a row, a column and a cell, also when the register is an accumulator over the iterations of a loop (a function of the iteration, by recursion) when a register was staged in shared memory by another thread in the phase before, and when the lanes make a register from the result of an earlier product (converted to BF16, two elements to a word). No twin: the reference reads `mma_sync` on `wmma` fragments, not registers that a kernel fills itself
 KM1      verifies tensor/tile.rs
 KM2      rejected tensor/tile_other_row.rs

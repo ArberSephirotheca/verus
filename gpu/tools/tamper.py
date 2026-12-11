@@ -175,6 +175,37 @@ EXPERIMENTS = [
         "async-footprint",
     ),
     (
+        "zero-fill-leaves-a-one",
+        "copies/zero_fill.rs",
+        "a copy that takes nothing is said to leave a one where the model has a zero, consistently: the value "
+        "of the copy, the lemma for the cell of `out` and the postcondition of the launch all say 1, and the "
+        "proofs in the body of what the copy carries and that the thread leaves the promised value are left out",
+        [
+            ("as int) } else { 0int })) as u32", "as int) } else { 1int })) as u32", None),
+            ("assert ((c__0@ as int) == (if", "assert (true || (c__0@ as int) == (if", 1),
+            ("implies self.next(l__, 0, 0, buf__, i__, th__.leaves(buf__, i__),) by {", "implies true by {", 1),
+        ],
+        "values",
+    ),
+    (
+        "sixteen-bytes-one-cell",
+        "copies/sixteen.rs",
+        "a copy of 16 bytes is declared as a copy of its first cell, four times: the footprints of its four "
+        "stores and its four loads, and their race lemmas, all name the cell at the multiple of four",
+        [
+            ("((4int * (tid as int)) + 1int)", "(4int * (tid as int))", None),
+            ("((4int * (tid as int)) + 2int)", "(4int * (tid as int))", None),
+            ("((4int * (tid as int)) + 3int)", "(4int * (tid as int))", None),
+            ("((4int * (t1 as int)) + 1int)", "(4int * (t1 as int))", None),
+            ("((4int * (t1 as int)) + 2int)", "(4int * (t1 as int))", None),
+            ("((4int * (t1 as int)) + 3int)", "(4int * (t1 as int))", None),
+            ("((4int * (t2 as int)) + 1int)", "(4int * (t2 as int))", None),
+            ("((4int * (t2 as int)) + 2int)", "(4int * (t2 as int))", None),
+            ("((4int * (t2 as int)) + 3int)", "(4int * (t2 as int))", None),
+        ],
+        "async-footprint",
+    ),
+    (
         "round-adds-two",
         "values/rounds.rs",
         "a kernel that adds 1 in every round is said to add 2, consistently: the value of the store of a "
