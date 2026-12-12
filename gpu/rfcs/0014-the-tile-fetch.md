@@ -124,17 +124,48 @@ for i in 0..2 {
 The cell of a register is then another in every step, and so is the thread whose copy
 staged it; the lemma is stated for one step. The host learns an element of the result as
 the steps of the device's function one after the other, each on sixteen columns of a row of
-the source, or of zeros.
+the source, or of zeros. The tile may be fetched by a loop of copies, as the kernel above
+fetches it (`KM29`).
 
-The body of a kernel with a product on what copies staged is given five times the usual
-limit: every step after the wait is checked together with what the model says of the
-copies before it. Under six solver seeds the body took 4 to 6 units with one copy for a
-thread (`KM20`), 9 to 16 with a loop of copies (`KM21`, `KM22`) and 9 to 17 with two copies
-and the product in two steps (`KM28`); the limit is 50. The same product on a tile staged
-by plain stores takes 2 to 4 (`KM27`).
+### The body in pieces
 
-A host that asks about several cells of the result states each before it asks for the next
-(`KM20`): two questions asked together cost the solver a hundred times as much.
+Checked as one query, every step after the wait is checked together with all that the model
+says of the copies before it, and that costs the solver many times what either part costs.
+So the body of a kernel with copies is cut at a block barrier of its own block at which the
+thread has no copy in flight. What comes before the barrier is a function of its own
+(`body_until_K` in the expansion, a function that every thread enters, as the body is), and
+what comes after is verified with what that function ensures in place of all it did: where
+the thread is in its schedules, that it has no store of its own in the new block phase, and
+that it has no copy in flight. Nothing else is needed: what the copies left in shared memory
+is a fact about the launch, which the model gives the part after as it did before. Nothing
+in the trusted model changes; the pass that checks which functions every thread of a warp
+enters already allows such a function.
+
+The two parts share the thread and the arguments of the kernel. A local that is declared
+before the barrier and named after it has to be one that the part after can compute again:
+a `let` that cannot be assigned, of a value that is a function of the thread and the launch,
+with no load in it (`let g = thread_idx() / 4;`). With any other such local the body is not
+cut.
+
+Under six solver seeds, in units of the solver (the usual limit is 10):
+
+| case | in one piece | the part with the product | the part with the copies |
+|---|---|---|---|
+| `KM20`, one copy for a thread | 4 to 6 | 2 to 3 | 0.1 |
+| `KM21`, `KM22`, a loop of copies | 9 to 16 | 1 to 3 | 2 |
+| `KM28`, two copies, the product in two steps | 9 to 17 | 4 to 5 | 1 |
+| `KM29`, a loop of copies, the product in two steps | 27 to 46, and more than 100 under one seed | 5 to 11 | 2 |
+
+The part with the product has five times the usual limit (50), a part with a loop of
+copies three times. The same product on a tile staged by plain stores takes 2 to 4 (`KM27`).
+
+A host that states elements of such a product keeps the definition of the element folded:
+`hide(tile::mma_0_d);` as its first statement (`KM20`, `KM21`, `KM22`). Its lemmas say what
+it needs of the definition. Unfolded, what the host costs the solver depends on the solver's
+seed: under seven seeds the host of `KM20` took at most 0.2 units under four, 19 and 25
+under two, and more than 100 under one; folded, less than 0.1 under all seven. Whether the expansion
+should fold that definition itself, so that a lemma about an element opens it and a host
+never does, is a question of the syntax and is open.
 
 A kernel with a copy has no CUDA twin (RFC 0010). When it has one, a `__shared__` array that
 is the destination of a copy of 16 bytes is to be declared with `alignas(16)`.
@@ -162,14 +193,15 @@ Of stage 3:
   every asynchronous copy in or after a loop with barriers: the values of such a loop are
   stated by an invariant of the author (RFC 0007), and none can yet speak of a tile that
   copies staged.
-- **The product in steps on a tile that a loop of copies fetched** (`KM29`): a register
-  loaded from a cell that moves with the step, where a copy in a loop staged the cell.
-  Either alone is built (`KM28`, `KM21`). Together the expansion can state them and the
-  proofs verify, with too little to spare: the body took 27 to 46 units under five solver
-  seeds and exceeded 100 under a sixth. The kernel is checked, and its values are not
-  derived. The way out today is to write the copies of a thread out, as `KM28` does. Why
-  the two together cost so much more than either is not found: the solver instantiates few
-  quantifiers there, and hiding the definitions of the product from the body did not help.
+- **The product in steps on a tile that a loop of copies fetched, in a body that is not
+  cut** between the two: a register loaded from a cell that moves with the step, where a
+  copy in a loop staged the cell, and a local that was loaded or may be assigned is declared
+  before the barrier and named after it. In one piece that body verifies with too little to
+  spare (the last row of the table). The kernel is checked, and its values are not derived.
+  The way out is to declare that local after the barrier.
+- **A cut anywhere else**: at a barrier in a loop or under a condition, or in a kernel
+  without copies. The rounds of a loop with barriers are still one query each with all
+  that is before them.
 
 ## Not in this RFC
 
