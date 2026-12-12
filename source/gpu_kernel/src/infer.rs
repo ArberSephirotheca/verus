@@ -271,6 +271,8 @@ struct Copied {
     src_ix: Sym,
     /// or zero where this does not hold (a copy with a source size).
     take: Option<Sym>,
+    /// The statement of the body's own block that it is in (`Walker::top`).
+    top: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1268,6 +1270,16 @@ impl Counters {
     }
 }
 
+/// Where the walk is after a statement of the body's own block.
+#[derive(Clone, Debug)]
+struct Mark {
+    c: Counters,
+    /// No copy of the thread is in flight here.
+    quiet: bool,
+    /// The thread has issued a copy before.
+    copies: bool,
+}
+
 /// How the place of the walk relates to the iteration that issued a copy in flight.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Via {
@@ -1486,6 +1498,14 @@ struct Walker<'k> {
     /// Last walk: how many multiply-accumulates so far take a word from a cell that a
     /// thread of the block stored in the block phase before (`mma::Mma::origins`).
     staged_seen: usize,
+    /// How many blocks the walk is inside: 1 in the block of the body itself.
+    depth: usize,
+    /// Where the walk is after each statement of the body's own block (`cuts_of`).
+    marks: Vec<Mark>,
+    /// The statement of the body's own block that the walk is in.
+    top: usize,
+    /// Walk for values: where the body will be cut (`Cut::at`), as an earlier walk has it.
+    cut_at: Rc<Vec<usize>>,
     /// By the store site of a copy: where its flight ends, as cases over the site's own loop
     /// variables, each a condition and the block phase of the wait. The first that holds
     /// applies; if none does, no wait ends the copy.
@@ -2590,6 +2610,7 @@ impl<'k> Walker<'k> {
                 src: src.clone(),
                 src_ix: src_val.sym.clone(),
                 take: take_val.as_ref().filter(|_| fill).map(|t| t.sym.clone()),
+                top: self.top,
             });
         }
         let fact = self.flights_fact(span);
@@ -2853,9 +2874,13 @@ impl<'k> Walker<'k> {
     /// Walk a block. Its value, if it ends in an expression whose value is known.
     fn block(&mut self, b: &mut Block) -> Option<Val> {
         self.env.push(HashMap::new());
+        self.depth += 1;
         let mut value = None;
         let n = b.stmts.len();
         for (i, stmt) in b.stmts.iter_mut().enumerate() {
+            if self.depth == 1 {
+                self.top = i;
+            }
             match &mut *stmt {
                 Stmt::Expr(e, None) if i + 1 == n => value = self.expr(e),
                 other => self.stmt(other),
@@ -2866,7 +2891,15 @@ impl<'k> Walker<'k> {
             if let Stmt::Expr(Expr::While(_) | Expr::ForLoop(_), semi @ None) = stmt {
                 *semi = Some(Default::default());
             }
+            if self.depth == 1 {
+                self.marks.push(Mark {
+                    c: self.c.clone(),
+                    quiet: self.flights.is_empty(),
+                    copies: !self.copy_sites.is_empty(),
+                });
+            }
         }
+        self.depth -= 1;
         self.env.pop();
         value
     }
@@ -3900,11 +3933,13 @@ impl<'k> Walker<'k> {
                         else {
                             continue;
                         };
-                        // Not followed: a cell that moves with a loop of the load, and a
-                        // copy in a loop. The body of such a kernel verifies with too little
-                        // to spare: under one solver seed in six a trial exceeded ten times
-                        // the usual limit (RFC 0014). Either of the two alone is followed.
-                        if !vars.is_empty() && !i.vars().is_empty() {
+                        // Not followed: a cell that moves with a loop of the load, staged
+                        // by a copy in a loop, where the body is not cut between the two
+                        // (`Cut`). The body then verifies with too little to spare: a trial
+                        // took 27 to 46 units of the solver under five seeds and more than
+                        // 100 under a sixth (RFC 0014). Cut, it takes 5 to 11.
+                        let apart = self.cut_at.iter().any(|at| c.top < *at && *at <= self.top);
+                        if !vars.is_empty() && !i.vars().is_empty() && !apart {
                             return None;
                         }
                         let from = add(there_at(s, &c.src_ix, &thread, &vars), which.clone());
@@ -6597,12 +6632,174 @@ fn early_exits(stmts: Vec<Stmt>) -> Vec<Stmt> {
 pub struct Inferred {
     pub protocol: Protocol,
     pub body: Block,
+    /// Where the body is cut into functions that are verified one by one (`cuts_of`), in
+    /// the order of the body.
+    pub cuts: Vec<Cut>,
     /// The kernel's values (`crate::values`), or why the inference does not follow them.
     pub values: Result<Plan, NotFollowed>,
     /// The block phase in which every thread ends: the number of block barriers it executes.
     pub last_bp: Sym,
     /// The clauses of the launch contract, in the order written.
     pub contract: Vec<Clause>,
+}
+
+/// A place where the body of the kernel is cut in two: after a block barrier in the body's
+/// own block at which the thread has no copy in flight. What comes before goes into a
+/// function of its own, and what comes after is verified with what that function ensures
+/// in place of all it did: where the thread is in its schedules, that it has no store of
+/// its own in the new block phase and no copy in flight.
+#[derive(Clone, Debug)]
+pub struct Cut {
+    /// How many statements of the body come before.
+    pub at: usize,
+    /// Where the thread is in its phases and schedules after them, as a postcondition.
+    pub state: Expr,
+    /// The statements before that what comes after repeats: each is a `let` of a value
+    /// that is a function of the thread and the launch alone (`pure_let`), so it is the
+    /// same value again, and nothing happens twice.
+    pub repeat: Vec<usize>,
+}
+
+/// Is the value of the expression a function of the thread and the launch alone, with no
+/// access to a buffer and no operation of the device? `names`: the locals that are.
+fn pure_expr(e: &Expr, names: &BTreeSet<String>) -> bool {
+    let tail = |b: &Block| match b.stmts.as_slice() {
+        [Stmt::Expr(e, None)] => pure_expr(e, names),
+        _ => false,
+    };
+    match e {
+        Expr::Lit(_) => true,
+        Expr::Path(p) if p.qself.is_none() => {
+            p.path.get_ident().is_some_and(|i| names.contains(&i.to_string()))
+        }
+        Expr::Paren(p) => pure_expr(&p.expr, names),
+        Expr::Unary(u) => pure_expr(&u.expr, names),
+        Expr::Cast(c) => pure_expr(&c.expr, names),
+        Expr::Binary(b) => pure_expr(&b.left, names) && pure_expr(&b.right, names),
+        Expr::Call(c) => {
+            c.args.is_empty()
+                && matches!(
+                    call_name(&c.func).as_deref(),
+                    Some("thread_idx" | "block_idx" | "block_dim" | "grid_dim")
+                )
+        }
+        Expr::If(i) => {
+            pure_expr(&i.cond, names)
+                && tail(&i.then_branch)
+                && match &i.else_branch {
+                    Some((_, e)) => match &**e {
+                        Expr::Block(b) => tail(&b.block),
+                        other => pure_expr(other, names),
+                    },
+                    None => false,
+                }
+        }
+        _ => false,
+    }
+}
+
+/// `let x = e;` or `let x: T = e;` with `x` not assignable and `e` a `pure_expr`: its name.
+fn pure_let(stmt: &Stmt, names: &BTreeSet<String>) -> Option<String> {
+    let Stmt::Local(local) = stmt else { return None };
+    if local.ghost.is_some() || local.tracked.is_some() {
+        return None;
+    }
+    let ident = |p: &Pat| match p {
+        Pat::Ident(p) if p.by_ref.is_none() && p.mutability.is_none() && p.subpat.is_none() => {
+            Some(p.ident.to_string())
+        }
+        _ => None,
+    };
+    let name = match &local.pat {
+        Pat::Type(pt) => ident(&pt.pat)?,
+        other => ident(other)?,
+    };
+    let init = local.init.as_ref()?;
+    (init.diverge.is_none() && pure_expr(&init.expr, names)).then_some(name)
+}
+
+/// Is the statement `sync_threads();`?
+fn is_block_barrier(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Expr(Expr::Call(c), _) => {
+            c.args.is_empty() && call_name(&c.func).as_deref() == Some("sync_threads")
+        }
+        _ => false,
+    }
+}
+
+/// Does the name occur in the tokens?
+fn names_any(tokens: proc_macro2::TokenStream, names: &BTreeSet<String>) -> bool {
+    tokens.into_iter().any(|t| match t {
+        proc_macro2::TokenTree::Ident(i) => names.contains(&i.to_string()),
+        proc_macro2::TokenTree::Group(g) => names_any(g.stream(), names),
+        _ => false,
+    })
+}
+
+/// The cuts of a body (`Cut`). `plain`: the statements of the body as the author wrote them;
+/// `walked`: as the walk left them, with what it added at the end; `marks`: where the walk
+/// was after each of the author's statements.
+///
+/// A body is cut where the proofs after a barrier would otherwise be checked together with
+/// everything the model says of the copies before it, which costs the solver many times
+/// what either part costs alone (RFC 0014). So only after a copy; and only where the two
+/// parts share nothing but the thread and the arguments of the kernel: a local that is
+/// declared before and named after has to be one that the part after can compute again
+/// (`Cut::repeat`). `params`: the arguments of the kernel.
+fn cuts_of(
+    plain: &[Stmt],
+    walked: &[Stmt],
+    marks: &[Mark],
+    params: &BTreeSet<String>,
+    errors: &mut Vec<Error>,
+) -> Vec<Cut> {
+    let mut cuts = Vec::new();
+    if marks.len() != plain.len() {
+        return cuts;
+    }
+    // the locals so far that are functions of the thread and the launch, the statements
+    // that declare them, and the other names declared so far
+    let (mut pure, mut repeat) = (params.clone(), Vec::new());
+    let mut other: BTreeSet<String> = BTreeSet::new();
+    for (i, mark) in marks.iter().enumerate() {
+        if let Stmt::Local(local) = &walked[i] {
+            let mut bound = Bound::default();
+            bound.visit_pat(&local.pat);
+            match pure_let(&plain[i], &pure) {
+                Some(name) if bound.0 == [name.clone()] => {
+                    other.remove(&name);
+                    pure.insert(name);
+                    repeat.push(i);
+                }
+                _ => {
+                    for name in bound.0 {
+                        pure.remove(&name);
+                        other.insert(name);
+                    }
+                }
+            }
+        }
+        if !(is_block_barrier(&plain[i]) && mark.quiet && mark.copies && i + 1 < plain.len()) {
+            continue;
+        }
+        let c = &mark.c;
+        let (Some(bp), Some(bpc), Some(wp), Some(wpc)) =
+            (c.bp.as_int(), c.bpc.as_int(), c.wp.as_int(), c.wpc.as_int())
+        else {
+            continue;
+        };
+        if walked[i + 1..].iter().any(|stmt| names_any(quote::quote!(#stmt), &other)) {
+            continue;
+        }
+        let text = format!(
+            "final({th})@ == (State {{ bphase: ({bp}int) as nat, bpc: ({bpc}int) as nat, wphase: ({wp}int) as nat, wpc: ({wpc}int) as nat, ..old({th})@ }})",
+            th = TH
+        );
+        let state = parse_expr(&text, plain[i].span(), errors);
+        cuts.push(Cut { at: i + 1, state, repeat: repeat.clone() });
+    }
+    cuts
 }
 
 pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
@@ -6629,6 +6826,7 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     }
     let mut body = kernel.body.clone();
     body.stmts = early_exits(std::mem::take(&mut body.stmts));
+    let plain = body.stmts.clone();
     let mut stored = Stored::default();
     stored.visit_block(&body);
     let stored = Rc::new(stored.0);
@@ -6668,6 +6866,10 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         copy_sites: Vec::new(),
         copied: Vec::new(),
         staged_seen: 0,
+        depth: 0,
+        marks: Vec::new(),
+        top: 0,
+        cut_at: Rc::new(Vec::new()),
         ends: HashMap::new(),
         cond_depth: 0,
         flat_loops: 0,
@@ -6696,6 +6898,19 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     first.proto.warp = std::mem::take(&mut first.warp_sched);
     let mut used = first.printed.borrow().clone();
     loads_of(&first.proto, &mut used);
+    // where the body will be cut, for the walk for values (`Walker::origin`)
+    let params: BTreeSet<String> = kernel
+        .params
+        .iter()
+        .map(|p| p.name.to_string())
+        .chain(kernel.shared.iter().map(|s| s.name.to_string()))
+        .collect();
+    let cut_at: Rc<Vec<usize>> = Rc::new(
+        cuts_of(&plain, &plain, &first.marks, &params, &mut Vec::new())
+            .iter()
+            .map(|c| c.at)
+            .collect(),
+    );
     // The walk for values, on a copy: what does every store store, with every load named?
     let mut capture = true;
     let lowerings;
@@ -6704,6 +6919,7 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
             let mut v = walker(Some(scopes.clone()), None);
             v.value_mode = true;
             v.capture = capture;
+            v.cut_at = cut_at.clone();
             v.block(&mut body.clone());
             v.finish_copies();
             v
@@ -6792,5 +7008,10 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     w.proto.block = std::mem::take(&mut w.block_sched);
     w.proto.warp = std::mem::take(&mut w.warp_sched);
     let last_bp = w.c.bp.clone();
-    Ok(Inferred { protocol: w.proto, body, values: plan, last_bp, contract })
+    let mut errors = Vec::new();
+    let cuts = cuts_of(&plain, &body.stmts, &w.marks, &params, &mut errors);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(Inferred { protocol: w.proto, body, cuts, values: plan, last_bp, contract })
 }

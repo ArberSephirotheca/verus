@@ -1151,7 +1151,6 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
         }
     };
 
-    let body = &inferred.body;
     // The race obligations: one lemma per pair of accesses (check.rs), used by the two
     // obligations of the model. What is left of the obligations themselves is reported at
     // the kernel's name.
@@ -1178,10 +1177,12 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
     // The body of a kernel with a family of copies is one query with a statement about the
     // copies in flight at every step of the loop: it gets three times the usual limit. (The
     // trial kernels of RFC 0014 verify under every solver seed tried at 8, some not at 6.)
-    // One with a multiply-accumulate on what copies staged gets five times the limit: every
-    // step after the wait is checked with what the model says of the copies before it.
-    // (Under six seeds those trial kernels took at most 6 with one copy for a thread, and
-    // at most 17 with a loop of copies or with the product in a loop.)
+    // One with a multiply-accumulate on what copies staged gets five times the limit. Where
+    // the body is cut at the barrier between the two (below), each part is checked alone:
+    // under six seeds the part with the product took at most 11 units and the part with
+    // the copies at most 3. Where it is not cut, every step after the wait is checked with
+    // what the model says of the copies before it: at most 6 with one copy for a thread,
+    // and at most 17 with a loop of copies or with the product in a loop.
     let on_copies = inferred
         .values
         .as_ref()
@@ -1193,6 +1194,61 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
     } else {
         quote!()
     };
+    // The body in pieces (`infer::Cut`): the statements up to a cut are a function of their
+    // own, which begins with the function of the cut before. Each is what `Kernel::body` is
+    // for the model, a function that every thread of the block enters, cut short: it
+    // requires what `body` requires, and ensures where the thread is after its barrier.
+    let stmts = &inferred.body.stmts;
+    // (the step from "no cell has a copy in flight" to "the thread has none", as at the end
+    // of the body)
+    let none = em.parse(&format!(
+        "(forall|d__: (nat, int)| #![trigger {th}.flights().contains_key(d__)] !{th}.flights().contains_key(d__)) ==> {th}.flights() =~= Map::<(nat, int), Flight>::empty()",
+        th = crate::infer::TH
+    ));
+    let mut pieces = Vec::new();
+    let (mut done, mut before) = (0usize, quote!());
+    // (the locals of the pieces before that this piece may name: `infer::Cut::repeat`)
+    let mut again: Vec<&verus_syn::Stmt> = Vec::new();
+    for (k, cut) in inferred.cuts.iter().enumerate() {
+        let f = format_ident!("body_until_{}", k);
+        let sig = crate::infer::respan(quote!(fn #f(&self, #th: &mut Thread<Self>)), name.span());
+        let (piece, state) = (&stmts[done..cut.at], &cut.state);
+        let family = if proto.families { quote!(#[verifier::rlimit(30)]) } else { quote!() };
+        let doc = format!(
+            " The body of the kernel up to its block barrier number {}: verified on its own, and the rest of the body with what this ensures.",
+            k + 1
+        );
+        pieces.push(quote! {
+            #[doc = #doc]
+            #[verifier::loop_isolation(false)]
+            #[allow(unused_variables, unused_mut, unused_parens, unused_braces, unused_assignments, non_snake_case)]
+            #family
+            #[verifier::cluster(convergent)]
+            #sig
+                requires
+                    old(#th)@.at_entry(*self),
+                    old(#th).stores() == Map::<(nat, int), u32>::empty(),
+                    old(#th).flights() == Map::<(nat, int), Flight>::empty(),
+                ensures
+                    #state,
+                    final(#th).stores() == Map::<(nat, int), u32>::empty(),
+                    final(#th).flights() == Map::<(nat, int), Flight>::empty(),
+                opens_invariants none
+            {
+                #(#body_lets)*
+                #(#again)*
+                #before
+                #(#piece)*
+                proof {
+                    assert(#none);
+                }
+            }
+        });
+        before = quote!(self.#f(#th););
+        done = cut.at;
+        again = cut.repeat.iter().map(|i| &stmts[*i]).collect();
+    }
+    let rest = &stmts[done..];
     let _ = Span::call_site();
     let out = quote! {
         #(#attrs)*
@@ -1223,6 +1279,8 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             #(#mma_fns)*
 
             #(#copy_fns)*
+
+            #(#pieces)*
 
             #[doc = #launch_doc]
             #[allow(unused_variables)]
@@ -1267,7 +1325,9 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             #budget
             #body_sig {
                 #(#body_lets)*
-                #body
+                #(#again)*
+                #before
+                #(#rest)*
             }
         }
     };

@@ -90,6 +90,10 @@ proof fn element_12_3(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, cm: spec
 }
 
 pub fn host() {
+    // The definition of an element of the product stays folded here: the lemmas above say
+    // what the host needs of it. Unfolded, what this function costs the solver depends on
+    // the solver's seed: 0.1 units under most, more than 100 under some.
+    hide(tile::mma_0_d);
     let mut dev = Device::new();
     let q = dev.alloc(72);  // nine rows of eight cells
     let kt = dev.alloc(64);

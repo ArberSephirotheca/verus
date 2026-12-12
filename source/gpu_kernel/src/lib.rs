@@ -175,6 +175,22 @@ pub fn expand_items(items: Vec<Item>) -> (Vec<Item>, Vec<Error>) {
 /// inside specification clauses (the messages of the launch contract).
 pub fn expand_stream(items: Vec<Item>) -> (TokenStream, Vec<Error>) {
     use quote::ToTokens;
+    use verus_syn::visit_mut::{self, VisitMut};
+    /// `hide(f)` as its tokens. The printer of the syntax library writes the words `reveal`
+    /// and `reveal_with_fuel` of such an expression and leaves `hide` out: an item with
+    /// `hide(f);` in it would be printed with `(f);`.
+    struct KeepHide;
+    impl VisitMut for KeepHide {
+        fn visit_expr_mut(&mut self, e: &mut verus_syn::Expr) {
+            visit_mut::visit_expr_mut(self, e);
+            if let verus_syn::Expr::RevealHide(r) = e {
+                if r.hide_token.is_some() {
+                    let (attrs, path) = (&r.attrs, &r.path);
+                    *e = verus_syn::Expr::Verbatim(quote::quote!(#(#attrs)* hide(#path)));
+                }
+            }
+        }
+    }
     let mut out = TokenStream::new();
     let mut errors = Vec::new();
     for item in items {
@@ -190,11 +206,15 @@ pub fn expand_stream(items: Vec<Item>) -> (TokenStream, Vec<Error>) {
             Item::Mod(m) => {
                 let (expanded, mut e) = expand_items(vec![Item::Mod(m)]);
                 errors.append(&mut e);
-                for i in expanded {
+                for mut i in expanded {
+                    KeepHide.visit_item_mut(&mut i);
                     i.to_tokens(&mut out);
                 }
             }
-            other => other.to_tokens(&mut out),
+            mut other => {
+                KeepHide.visit_item_mut(&mut other);
+                other.to_tokens(&mut out)
+            }
         }
     }
     (out, errors)
@@ -1205,6 +1225,18 @@ mod tests {
         let items = verus_syn::parse2::<Items>(tokens).expect("the source parses").0;
         let (out, errors) = expand_stream(items);
         (out.to_string(), errors.into_iter().map(|e| e.msg).collect())
+    }
+
+    #[test]
+    fn what_is_not_a_kernel_is_printed_as_written() {
+        // (`hide` is a word that the printer of the syntax library leaves out)
+        let (text, errors) = expansion(
+            "pub fn host() { hide(k::f); reveal(k::g); let x = 1; proof { reveal_with_fuel(k::h, 2); } }",
+        );
+        assert!(errors.is_empty(), "{:?}", errors);
+        let flat: String = text.split_whitespace().collect();
+        assert!(flat.contains("{hide(k::f);reveal(k::g);letx=1;"), "{}", text);
+        assert!(flat.contains("reveal_with_fuel(k::h,2);"), "{}", text);
     }
 
     #[test]
@@ -2542,9 +2574,8 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         ] {
             assert!(text_.contains(part), "{} is not in {}", part, text_);
         }
-        // Not stated: the same product on a tile that a loop of copies fetched. (A cell
-        // that moves with the loop of the load and a copy in a loop: the proof has too
-        // little to spare. The kernel is checked, and its values are not followed.)
+        // The same product on a tile that a loop of copies fetched: the second half of row
+        // `g + 8` in step `i` is of thread `2 * (g + 8) + i` in its iteration 1.
         let two = "cp_async16_zfill(&sq[8 * thread_idx()], &q[if inside { 8 * thread_idx() } else { 0 }], inside);
             cp_async16_zfill(&sq[8 * thread_idx() + 4], &q[if inside { 8 * thread_idx() + 4 } else { 0 }], inside);";
         assert_eq!(halves.matches(two).count(), 1);
@@ -2553,10 +2584,109 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
             "for h in 0..2 { cp_async16_zfill(&sq[8 * thread_idx() + 4 * h], &q[if inside { 8 * thread_idx() + 4 * h } else { 0 }], inside); }",
         );
         let a = analysed(&fetched);
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let o = &plan.mmas[0].origins[3];
+        assert_eq!(
+            text(&a, &o.thread),
+            "(((i_1 as int) + (2int * ((tid as int) / 4int))) + 16int)"
+        );
+        assert_eq!(o.vars, vec![1]);
+        // That is stated because the body is cut at the barrier between the fetch and the
+        // product (`the_body_is_cut_at_a_barrier_where_no_copy_is_in_flight`). Where it
+        // cannot be cut, the two are not stated together: the proof has too little to
+        // spare. The kernel is then checked, and its values are not followed.
+        assert_eq!(a.inferred.cuts.len(), 1);
+        let uncut = fetched
+            .replace(
+                "let sq = shared_buf(256);",
+                "let sq = shared_buf(256); let mut z = thread_idx();",
+            )
+            .replace("s[g * 8 + 2 * t] = d[0];", "s[g * 8 + 2 * t] = d[0]; z = 0;");
+        let a = analysed(&uncut);
+        assert!(a.inferred.cuts.is_empty());
         assert!(!a.inferred.values.as_ref().is_ok_and(|p| p.mmas[0].words.is_some()));
-        let (text_, errors) = expansion(&fetched);
+    }
+
+    #[test]
+    fn the_body_is_cut_at_a_barrier_where_no_copy_is_in_flight() {
+        // `before`: declarations at the head of the body; `fetch`: up to the first barrier;
+        // `after`: what follows it.
+        let kernel = |before: &str, fetch: &str, after: &str| {
+            format!(
+                "kernel fn k(x: &Buf, out: &Buf, n: u32) {{
+                    let s = shared_buf(64);
+                    {before}
+                    {fetch}
+                    sync_threads();
+                    {after}
+                }}"
+            )
+        };
+        let fetch =
+            "cp_async(&s[thread_idx()], &x[thread_idx()]); cp_async_commit(); cp_async_wait(0);";
+        let cuts = |src: &str| analysed(src).inferred.cuts.iter().map(|c| c.at).collect::<Vec<_>>();
+        // What comes before the barrier is a function of its own. It requires what the body
+        // requires and ensures where the thread is, that it has no store of its own in the
+        // new block phase and no copy in flight; the body begins with a call of it.
+        let src = kernel("", fetch, "out[thread_idx()] = s[(thread_idx() + 1) % block_dim()];");
+        assert_eq!(cuts(&src), vec![4]);
+        let (text, errors) = expansion(&src);
         assert!(errors.is_empty(), "{:?}", errors);
-        assert!(!squeezed(&text_).contains("mma_0_from_"));
+        let text = squeezed(&text);
+        for part in [
+            "#[verifier::cluster(convergent)]fnbody_until_0(&self,th__:&mutThread<Self>)requiresold(th__)@.at_entry(*self),old(th__).stores()==Map::<(nat,int),u32>::empty(),old(th__).flights()==Map::<(nat,int),Flight>::empty(),ensuresfinal(th__)@==(State{bphase:(1int)asnat,bpc:(1int)asnat,wphase:(0int)asnat,wpc:(0int)asnat,..old(th__)@}),final(th__).stores()==Map::<(nat,int),u32>::empty(),final(th__).flights()==Map::<(nat,int),Flight>::empty(),opens_invariantsnone{",
+            "fnbody(&self,th__:&mutThread<Self>){letx=self.x;letout=self.out;letn=self.n;lets=self.s;self.body_until_0(th__);",
+        ] {
+            assert!(text.contains(part), "{} is not in {}", part, text);
+        }
+        // A local that is a function of the thread and the launch may be declared before
+        // and named after: the part after declares it again.
+        let src = kernel(
+            "let w = (thread_idx() + n) % block_dim(); let v = if w < 2 { w } else { 0 };",
+            fetch,
+            "out[thread_idx()] = s[w] + v;",
+        );
+        assert_eq!(cuts(&src), vec![6]);
+        let (text, errors) = expansion(&src);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text = squeezed(&text);
+        assert_eq!(
+            text.matches("letw=(th__.thread_idx()+n)%th__.block_dim();").count(),
+            2,
+            "{}",
+            text
+        );
+        assert!(text.contains("letv=ifw<2{w}else{0};self.body_until_0(th__);"), "{}", text);
+        // Not cut: a local that was loaded, or that may be assigned, is named after
+        assert_eq!(
+            cuts(&kernel("let w = x[0];", fetch, "out[thread_idx()] = s[thread_idx()] + w;")),
+            vec![]
+        );
+        assert_eq!(
+            cuts(&kernel("let mut w = thread_idx();", fetch, "out[thread_idx()] = s[w];")),
+            vec![]
+        );
+        // not cut: no copy before the barrier
+        assert_eq!(
+            cuts(&kernel(
+                "",
+                "s[thread_idx()] = x[thread_idx()];",
+                "out[thread_idx()] = s[thread_idx()];"
+            )),
+            vec![]
+        );
+        // Not cut at a barrier where a copy is still in flight: at the one after its wait.
+        let late = "cp_async(&s[thread_idx()], &x[thread_idx()]); cp_async_commit();";
+        assert_eq!(
+            cuts(&kernel(
+                "",
+                late,
+                "cp_async_wait(0); sync_threads(); out[thread_idx()] = s[thread_idx()];"
+            )),
+            vec![5]
+        );
+        // not cut: the barrier is the last statement of the body
+        assert_eq!(cuts(&kernel("", fetch, "")), vec![]);
     }
 
     #[test]
