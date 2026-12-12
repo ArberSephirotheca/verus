@@ -5,7 +5,7 @@ use vstd::prelude::*;
 
 verus! {
 
-kernel fn fetch(x: &Buf)
+kernel fn fetch(x: &Buf) //~ ERROR?[msg:resource limit]
     requires
         grid_dim() == 1,
         block_dim() <= 8,

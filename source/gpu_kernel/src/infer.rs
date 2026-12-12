@@ -53,9 +53,13 @@
 //! flight, to that cell, from that source, with that value (`Walker::flights_text`; the
 //! site's `wr_K_at` says that an iteration issues the copy, and is the trigger of both).
 //! After the wait each copy of the family is a store of the thread, of the value the copy
-//! carried. The body of such a kernel is given a larger limit for the solver
-//! (`Protocol::families`). Refused: a family in two nested loops, and one that is in flight
-//! where a loop with barriers begins an iteration.
+//! carried. The loops may be nested: the record then leaves the variable of each open. The
+//! body of such a kernel is given a larger limit for the solver (`Protocol::families`) and
+//! is verified in pieces (`cuts_of`): the loops that issue the copies, the commit and the
+//! wait, and what follows the barrier after them. A copy of 16 bytes in nested loops is
+//! issued through a function of the expansion that states the model's rule as a frame
+//! (`Protocol::framed`). Refused: a family that is in flight where a loop with barriers
+//! begins an iteration.
 //!
 //! Floats (RFC 0011; `Walker::float`). A cell of a buffer of `f32` cells is loaded
 //! through `uint_as_float` and stored through `float_as_uint`; an operation on floats is
@@ -288,6 +292,12 @@ pub struct Protocol {
     pub async_copies: bool,
     /// The kernel issues copies in a loop without barriers (a family, RFC 0014).
     pub families: bool,
+    /// The kernel issues a copy of 16 bytes in two nested loops without barriers. Such a
+    /// copy is issued through a function of the expansion (`copy16__`) that says what the
+    /// model's rule says in another form: which copies are in flight after it, and that the
+    /// others are as they were, instead of the map of the copies in flight with four more
+    /// entries.
+    pub framed: bool,
     /// The multiply-accumulates of the tensor cores, in the order of the walk.
     pub mmas: Vec<Mma>,
 }
@@ -1278,6 +1288,27 @@ struct Mark {
     quiet: bool,
     /// The thread has issued a copy before.
     copies: bool,
+    /// The copies in flight here, as statements about the thread (`Walker::flights_text`):
+    /// when each is one of a family. What a copy outside a loop carries is known from the
+    /// statement that issued it alone, and no statement says it again.
+    flights: Option<Vec<String>>,
+    /// What the thread has stored since the last block barrier.
+    stored: Own,
+}
+
+/// What a thread has stored since the last block barrier, where the walk is.
+#[derive(Clone, Debug, PartialEq)]
+enum Own {
+    Nothing,
+    /// The copies of families that a wait has ended, and nothing else: when a cell `d__`
+    /// is one of theirs (the cases of a disjunction), and what is known of them, as
+    /// statements about the thread's stores.
+    Copies {
+        cells: Vec<String>,
+        facts: Vec<String>,
+    },
+    /// Something else as well.
+    Other,
 }
 
 /// How the place of the walk relates to the iteration that issued a copy in flight.
@@ -1487,6 +1518,8 @@ struct Walker<'k> {
     coverage: Vec<String>,
     /// The buffers the thread has stored to in the current block phase.
     phase_bufs: Vec<String>,
+    /// What the thread has stored in the current block phase, for the pieces of the body.
+    own: Own,
     /// The kernel has an operation on asynchronous copies somewhere.
     copies: bool,
     /// The copies of the thread that are in flight where the walk is.
@@ -2442,8 +2475,8 @@ impl<'k> Walker<'k> {
         }
         // In a loop without barriers the copy is a family, one for every iteration: of a
         // `for` loop whose bounds are known, and to a cell that its variable moves (or two
-        // iterations would copy to one cell). One such loop: the proofs of a family in two
-        // nested loops verify with too little to spare (RFC 0014).
+        // iterations would copy to one cell). The loops may be nested: the body is then
+        // verified in pieces (`cuts_of`), or the proofs would have too little to spare.
         let around: Vec<usize> =
             self.active[self.active.len().saturating_sub(self.flat_loops)..].to_vec();
         let counted = |b: &usize| {
@@ -2456,16 +2489,6 @@ impl<'k> Walker<'k> {
                 Missing::AsyncLoop,
                 &format!(
                     "`{name}` in a loop without barriers that is not `for v in lo..hi` with bounds the kernel inference knows"
-                ),
-            );
-            return None;
-        }
-        if around.len() > 1 {
-            self.unsupported(
-                span,
-                Missing::AsyncLoop,
-                &format!(
-                    "`{name}` in two nested loops without barriers (write one loop over the copies of the thread)"
                 ),
             );
             return None;
@@ -2623,6 +2646,24 @@ impl<'k> Walker<'k> {
                 quote::quote_spanned! {span=> let #t = #cond; },
                 parse_quote_spanned! {span=> #db.cp_async_zfill(#d, #sb, #s, #t, #th) },
             ),
+            // In two nested loops the solver looks every cell of the invariants up in the
+            // map of the copies in flight after its four new entries, again in every branch
+            // of its search: under six seeds the loops of one such fetch took 16 to 37
+            // units, and 2 to 5 with the same rule stated as a frame (`Protocol::framed`).
+            (_, None) if around.len() > 1 => {
+                self.proto.framed = true;
+                (
+                    proc_macro2::TokenStream::new(),
+                    parse_quote_spanned! {span=> self.copy16__(#db, #d, #sb, #s, true, #th) },
+                )
+            }
+            (_, Some(cond)) if around.len() > 1 => {
+                self.proto.framed = true;
+                (
+                    quote::quote_spanned! {span=> let #t = #cond; },
+                    parse_quote_spanned! {span=> self.copy16__(#db, #d, #sb, #s, #t, #th) },
+                )
+            }
             (_, None) => (
                 proc_macro2::TokenStream::new(),
                 parse_quote_spanned! {span=> #db.cp_async16(#d, #sb, #s, true, #th) },
@@ -2722,6 +2763,33 @@ impl<'k> Walker<'k> {
             // A family in a kernel with values: every copy of it is now a store of the
             // thread, of what the copy carried.
             let t = self.flight_text(&f, &self.exec_names());
+            // for the pieces of the body: what the copies of a family are as stores
+            let family = !t.decls.is_empty();
+            let known = t.value.as_ref().filter(|_| family).map(|v| {
+                format!(
+                    "forall|{}| #![trigger {}] {} ==> {th}.stores().contains_key({cell}) && {th}.stores()[{cell}] == {v}",
+                    t.decls,
+                    t.trigger,
+                    t.when,
+                    cell = t.cell,
+                    th = TH
+                )
+            });
+            let cell = format!(
+                "(exists|{}| #![trigger {}] {} && d__ == {})",
+                t.decls, t.trigger, t.when, t.cell
+            );
+            self.own = match (std::mem::replace(&mut self.own, Own::Other), family) {
+                (Own::Other, _) | (_, false) => Own::Other,
+                (Own::Nothing, true) => {
+                    Own::Copies { cells: vec![cell], facts: known.into_iter().collect() }
+                }
+                (Own::Copies { mut cells, mut facts }, true) => {
+                    cells.push(cell);
+                    facts.extend(known);
+                    Own::Copies { cells, facts }
+                }
+            };
             if let (false, Some(v)) = (t.decls.is_empty(), &t.value) {
                 // each step of it spelled out: the copy was in flight with that value, so the
                 // wait ends it, so it is a store of that value
@@ -2857,6 +2925,7 @@ impl<'k> Walker<'k> {
                     self.stored_now.clear();
                     self.coverage.clear();
                     self.phase_bufs.clear();
+                    self.own = Own::Nothing;
                 }
             }
             Level::Warp => {
@@ -2892,10 +2961,21 @@ impl<'k> Walker<'k> {
                 *semi = Some(Default::default());
             }
             if self.depth == 1 {
+                let flights = self.flights.clone();
+                let stated = flights.iter().all(|f| !f.over.is_empty()).then(|| {
+                    let (domain, mut facts, exact) =
+                        self.flights_text(&flights, &self.exec_names());
+                    if !flights.is_empty() {
+                        facts.insert(0, Self::flights_invariant(&domain, exact));
+                    }
+                    facts
+                });
                 self.marks.push(Mark {
                     c: self.c.clone(),
-                    quiet: self.flights.is_empty(),
+                    quiet: flights.is_empty(),
                     copies: !self.copy_sites.is_empty(),
+                    flights: stated,
+                    stored: self.own.clone(),
                 });
             }
         }
@@ -3419,6 +3499,7 @@ impl<'k> Walker<'k> {
                         };
                         let index = self.expr(&mut ix.index);
                         let (site, witness) = self.site(Mode::Write, buf.clone(), index, span);
+                        self.own = Own::Other;
                         if self.value_mode {
                             self.value_log.push((site, stored_value));
                             self.stored_now.insert(buf.clone());
@@ -4843,10 +4924,36 @@ impl<'k> Walker<'k> {
                 // before a block barrier: the promise of the phase, and where the copies in
                 // flight are declared
                 let mut before = proc_macro2::TokenStream::new();
+                let mut after = proc_macro2::TokenStream::new();
                 if ev == Ev::Sync {
                     before.extend(self.flights_declared(span));
                     if self.plan.is_some() {
                         before.extend(self.keeps_promise(&phase, span));
+                    }
+                    // A family in flight across the barrier: the statement about it names
+                    // the thread and the launch, which are what they were, and the solver
+                    // does not look that up by itself for a term that only a trigger has.
+                    // Said here, and the statement again of the thread after the barrier.
+                    if self.flights.iter().any(|f| !f.over.is_empty()) {
+                        let n = self.fresh;
+                        self.fresh += 1;
+                        let name = |what: &str| Ident::new(&format!("{}__{}", what, n), span);
+                        let (launch, tid, fl) = (name("launch"), name("tid"), name("fl"));
+                        before.extend(quote::quote_spanned! {span=>
+                            let ghost #launch = #th@.launch;
+                            let ghost #tid = #th@.tid;
+                            let ghost #fl = #th.flights();
+                        });
+                        let fact = self.flights_fact(span);
+                        after = quote::quote_spanned! {span=>
+                            ;
+                            proof {
+                                assert(#th@.launch == #launch);
+                                assert(#th@.tid == #tid);
+                                assert(#th.flights() == #fl);
+                            }
+                            #fact
+                        };
                     }
                 }
                 *e = if before.is_empty() {
@@ -4855,6 +4962,7 @@ impl<'k> Walker<'k> {
                     parse_quote_spanned! {span=> {
                         #before
                         #call
+                        #after
                     }}
                 };
                 None
@@ -5986,13 +6094,14 @@ impl<'k> Walker<'k> {
         // throughout.
         let (mut flights_at_end, mut flights_after) =
             (proc_macro2::TokenStream::new(), proc_macro2::TokenStream::new());
-        // A loop that issues copies and stores nothing, in a kernel with values: the handle
-        // changes in it and what the thread has stored does not. The same of a loop with a
-        // multiply-accumulate on a cell that was staged in the block phase before: a load
-        // of the cell in a later iteration returns what the cell held at the entry of the
-        // phase because the thread has still not stored to it.
+        // A loop that issues copies and stores nothing: the handle changes in it and what
+        // the thread has stored does not (the piece of the body that ends after the loop
+        // says what the thread has stored, `cuts_of`). The same of a loop with a
+        // multiply-accumulate on a cell that was staged in the block phase before, in a
+        // kernel with values: a load of the cell in a later iteration returns what the cell
+        // held at the entry of the phase because the thread has still not stored to it.
         let mut stores_before = proc_macro2::TokenStream::new();
-        if ((crossing.is_some() && head.is_none()) || staged) && self.plan.is_some() {
+        if (crossing.is_some() && head.is_none()) || (staged && self.plan.is_some()) {
             let mut stored = Stored::default();
             stored.visit_block(&f.body);
             if stored.0.is_empty() {
@@ -6643,17 +6752,27 @@ pub struct Inferred {
     pub contract: Vec<Clause>,
 }
 
-/// A place where the body of the kernel is cut in two: after a block barrier in the body's
-/// own block at which the thread has no copy in flight. What comes before goes into a
-/// function of its own, and what comes after is verified with what that function ensures
-/// in place of all it did: where the thread is in its schedules, that it has no store of
-/// its own in the new block phase and no copy in flight.
+/// A place where the body of the kernel is cut in two, between two statements of the body's
+/// own block. What comes before goes into a function of its own, and what comes after is
+/// verified with what that function ensures in place of all it did: where the thread is in
+/// its schedules, what it has stored since the last barrier and what it has in flight.
+///
+/// The places: after a block barrier at which the thread has no copy in flight (it has no
+/// store of its own in the new block phase); after a loop that issued copies (they are in
+/// flight); and after a wait that ended the copies of a loop (they are stores of the
+/// thread).
 #[derive(Clone, Debug)]
 pub struct Cut {
     /// How many statements of the body come before.
     pub at: usize,
+    /// The cut is after a block barrier.
+    pub barrier: bool,
+    /// Where the function before the cut ends, for its documentation.
+    pub what: &'static str,
     /// Where the thread is in its phases and schedules after them, as a postcondition.
     pub state: Expr,
+    /// What it has stored since the last barrier and what it has in flight, likewise.
+    pub thread: Vec<Expr>,
     /// The statements before that what comes after repeats: each is a `let` of a value
     /// that is a function of the thread and the launch alone (`pure_let`), so it is the
     /// same value again, and nothing happens twice.
@@ -6728,6 +6847,36 @@ fn is_block_barrier(stmt: &Stmt) -> bool {
     }
 }
 
+/// Is the statement a call of the function `name`?
+fn is_call(stmt: &Stmt, name: &str) -> bool {
+    match stmt {
+        Stmt::Expr(Expr::Call(c), _) => call_name(&c.func).as_deref() == Some(name),
+        _ => false,
+    }
+}
+
+/// A statement about the thread where the walk is (`TH`), as one about the thread when the
+/// function returns: a postcondition.
+fn at_exit(text: &str) -> String {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut rest = text;
+    while let Some(at) = rest.find(TH) {
+        let end = at + TH.len();
+        let whole = !rest[..at].chars().next_back().is_some_and(word)
+            && !rest[end..].chars().next().is_some_and(word);
+        out.push_str(&rest[..at]);
+        if whole {
+            out.push_str(&format!("final({})", TH));
+        } else {
+            out.push_str(TH);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Does the name occur in the tokens?
 fn names_any(tokens: proc_macro2::TokenStream, names: &BTreeSet<String>) -> bool {
     tokens.into_iter().any(|t| match t {
@@ -6747,6 +6896,11 @@ fn names_any(tokens: proc_macro2::TokenStream, names: &BTreeSet<String>) -> bool
 /// parts share nothing but the thread and the arguments of the kernel: a local that is
 /// declared before and named after has to be one that the part after can compute again
 /// (`Cut::repeat`). `params`: the arguments of the kernel.
+///
+/// The copies of loops are cut off twice more, for the same reason: the loops that issue
+/// them from the commit and the wait, and those from the proof at the barrier. Each of
+/// the three costs the solver a fraction of what they cost together, and with two nested
+/// loops together they cost more than a limit can be set for.
 fn cuts_of(
     plain: &[Stmt],
     walked: &[Stmt],
@@ -6762,7 +6916,25 @@ fn cuts_of(
     // that declare them, and the other names declared so far
     let (mut pure, mut repeat) = (params.clone(), Vec::new());
     let mut other: BTreeSet<String> = BTreeSet::new();
+    // Where the walk was before the statement. And: since the last barrier of the body's
+    // own block, no statement had a block barrier inside (after a loop with barriers the
+    // walk knows the thread's stores as an iteration leaves them, and the loop may have
+    // had none).
+    let start = Mark {
+        c: Counters::zero(),
+        quiet: true,
+        copies: false,
+        flights: Some(Vec::new()),
+        stored: Own::Nothing,
+    };
+    let mut straight = true;
     for (i, mark) in marks.iter().enumerate() {
+        let before = if i == 0 { &start } else { &marks[i - 1] };
+        if is_block_barrier(&plain[i]) {
+            straight = true;
+        } else if before.c.bp != mark.c.bp || before.c.bpc != mark.c.bpc {
+            straight = false;
+        }
         if let Stmt::Local(local) = &walked[i] {
             let mut bound = Bound::default();
             bound.visit_pat(&local.pat);
@@ -6780,7 +6952,22 @@ fn cuts_of(
                 }
             }
         }
-        if !(is_block_barrier(&plain[i]) && mark.quiet && mark.copies && i + 1 < plain.len()) {
+        if i + 1 == plain.len() {
+            continue;
+        }
+        let barrier = is_block_barrier(&plain[i]) && mark.quiet && mark.copies;
+        // the copies of a loop are in flight now (the statement issued some of them), or
+        // are stores of the thread now
+        let waits = is_call(&plain[i], "cp_async_wait");
+        let issued = !waits
+            && !is_call(&plain[i], "cp_async_commit")
+            && before.flights != mark.flights
+            && mark.flights.as_ref().is_some_and(|f| !f.is_empty());
+        let landed =
+            waits && before.stored != mark.stored && matches!(mark.stored, Own::Copies { .. });
+        let between =
+            straight && (issued || landed) && mark.flights.is_some() && mark.stored != Own::Other;
+        if !(barrier || between) {
             continue;
         }
         let c = &mark.c;
@@ -6797,7 +6984,37 @@ fn cuts_of(
             th = TH
         );
         let state = parse_expr(&text, plain[i].span(), errors);
-        cuts.push(Cut { at: i + 1, state, repeat: repeat.clone() });
+        let no_store = format!("final({}).stores() == Map::<(nat, int), u32>::empty()", TH);
+        let no_flight = format!("final({}).flights() == Map::<(nat, int), Flight>::empty()", TH);
+        let mut thread: Vec<String> = Vec::new();
+        match (&mark.stored, barrier) {
+            // (a load after the cut of a cell that is none of these returns what the cell
+            // held at the entry of the phase: the thread has no store of its own to it)
+            (Own::Copies { cells, facts }, false) => {
+                thread.push(at_exit(&format!(
+                    "forall|d__: (nat, int)| #![trigger {th}.stores().contains_key(d__)] {th}.stores().contains_key(d__) ==> ({})",
+                    cells.join(" || "),
+                    th = TH
+                )));
+                thread.extend(facts.iter().map(|f| at_exit(f)));
+            }
+            _ => thread.push(no_store),
+        }
+        match (&mark.flights, barrier) {
+            (Some(facts), false) if !facts.is_empty() => {
+                thread.extend(facts.iter().map(|f| at_exit(f)))
+            }
+            _ => thread.push(no_flight),
+        }
+        let thread = thread.iter().map(|f| parse_expr(f, plain[i].span(), errors)).collect();
+        let what = if barrier {
+            "a block barrier"
+        } else if issued {
+            "where the copies of a loop are issued"
+        } else {
+            "the wait that ends the copies of a loop"
+        };
+        cuts.push(Cut { at: i + 1, barrier, what, state, thread, repeat: repeat.clone() });
     }
     cuts
 }
@@ -6861,6 +7078,7 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         plan: None,
         coverage: Vec::new(),
         phase_bufs: Vec::new(),
+        own: Own::Nothing,
         copies,
         flights: Vec::new(),
         copy_sites: Vec::new(),
@@ -6908,6 +7126,7 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     let cut_at: Rc<Vec<usize>> = Rc::new(
         cuts_of(&plain, &plain, &first.marks, &params, &mut Vec::new())
             .iter()
+            .filter(|c| c.barrier)
             .map(|c| c.at)
             .collect(),
     );

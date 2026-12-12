@@ -21,11 +21,11 @@ is rejected by name: the names that start with `async-` in `gpu/x capabilities`.
 
 ## Stage 3: families of copies
 
-`cp_async` in one `for v in lo..hi` loop without barriers is built (stage 2 of RFC 0014,
-which has what is refused of it and why). Not designed in detail, and not built:
+`cp_async` in `for v in lo..hi` loops without barriers, also nested, is built (stage 2 of
+RFC 0014, which has what is refused of it and why). Not designed in detail, and not built:
 
-- Copies in two nested loops without barriers, and copies of a loop that are in flight where
-  a loop with barriers begins an iteration (`async-loop` today; RFC 0014).
+- Copies of a loop that are in flight where a loop with barriers begins an iteration
+  (`async-loop` today; RFC 0014).
 - Copy operations in a loop with barriers that is nested in another loop, or that is not a
   `for v in lo..hi` loop (`async-loop-form` today).
 - `cp_async_commit` and `cp_async_wait` under a condition that every thread of the block

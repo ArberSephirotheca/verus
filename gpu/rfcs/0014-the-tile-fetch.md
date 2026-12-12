@@ -29,8 +29,8 @@ cp_async_wait<0>();
 __syncthreads();
 ```
 
-The model can say it (`ZP2` is this loop, written by hand). A `kernel fn` can say it as one
-loop over the copies of the thread (`KC30`), and not yet as two nested loops.
+The model can say it (`ZP2` is this loop, written by hand). A `kernel fn` can say it as the
+two nested loops (`KC39`), or as one loop over the copies of the thread (`KC30`).
 
 ## What is built
 
@@ -52,7 +52,7 @@ For the values, a load after several stores of a thread to one buffer in one blo
 now followed back to its store when it is written as `m * w + c` and the stores as
 `m * thread_idx() + c`: the four cells of a copy of 16 bytes are such stores.
 
-The fetch loop (stage 2; the cases `KC25` to `KC40`):
+The fetch loop (stage 2; the cases `KC25` to `KC45`):
 
 ```rust
 for r in 0..2 {
@@ -68,7 +68,8 @@ out[thread_idx()] = s[8 * ((thread_idx() + 1) % block_dim()) + 5];
 
 Any of the four copies may be in a `for v in lo..hi` loop without barriers, also under a
 condition, if the destination moves with `v` (or two iterations would copy to one cell). The
-commit and the wait come after the loop, before or after a barrier; the loop may be inside a
+commit and the wait come after the loop, before or after a barrier (`KC28`: after a barrier
+that the copies cross, the expansion says again what is in flight); the loop may be inside a
 loop with barriers if the iteration that issues the copies also waits for them. The author
 writes no invariant. The expansion states what the thread has in flight at the head of an
 iteration: a cell with a copy in flight is the cell of an earlier iteration, and every
@@ -77,9 +78,27 @@ each copy is a store of its iteration, and a load written as `m * w + c` after t
 names the thread and the iteration that staged its cell (so does a load after a plain store
 in a loop, `KV29`). The source may come through a page table (`KC29`).
 
-The body of a kernel with such a loop is one query with these statements at every step, and
-is given three times the usual limit of the solver. Each accepted case verifies under every
-one of six solver seeds at 8 units; the limit is 30.
+The loops may be nested, as the kernel above nests them (`KC39`; with copies of one cell
+`KC41`):
+
+```rust
+for r in 0..2 {                          // the rows of the thread
+    let g = 2 * thread_idx() + r;
+    let inside = g < rows;
+    for c in 0..2 {                      // the two copies of 16 bytes of a row
+        cp_async16_zfill(&s[8 * g + 4 * c], &x[if inside { 8 * g + 4 * c } else { 0 }], inside);
+    }
+}
+```
+
+The destination has to move with the variable of each loop, and the statement at the head
+of an iteration speaks of the iterations of both: the rows before this one with all their
+copies, and of this row the copies before this one. What is rejected in one loop is rejected
+in two: a second copy of the thread to cells with a copy in flight (`KC42`), two threads that
+fetch the same row (`KC43`), a source beyond its buffer (`KC44`).
+
+The body of a kernel with such a loop is verified in pieces (below), each with three times
+the usual limit of the solver (30).
 
 The staged tile as an operand of the multiply-accumulate (stage 3; the cases `KM20` to
 `KM29` in `gpu/tests/kernels/tensor`):
@@ -147,6 +166,31 @@ a `let` that cannot be assigned, of a value that is a function of the thread and
 with no load in it (`let g = thread_idx() / 4;`). With any other such local the body is not
 cut.
 
+The copies of loops are cut off twice more, by the same rule for locals. The loops that
+issue them end a piece, which ensures what the thread then has in flight, in the words of
+the loops' invariant: a cell with a copy in flight is the cell of an iteration, and every
+iteration has its copy in flight, from that source, with that value. The wait that ends them
+ends the next piece, which ensures that the copies are stores of the thread, each of the
+value its copy carried, and that the thread has stored nothing else: a load between the wait
+and the barrier, of a cell that the block staged in the phase before, gets what that phase
+left (`KC45`). These two cuts are made in a block phase in which the thread stores nothing
+but the copies of loops, in the statements of the body itself. After a plain store, or with
+a single copy in flight, the body is cut at the barrier only.
+
+In nested loops a copy of 16 bytes is issued through a function of the expansion
+(`copy16__`). Its body is the call of the model's `cp_async16`; its contract repeats the
+model's preconditions and states the model's postcondition in another form: the four new
+copies are in flight, every copy that was in flight is as it was, and no other is. The model
+states it as the map of the copies in flight with four more entries, and in nested loops the
+solver then looked every cell of the invariants up through the four entries again in every
+branch of its search: of 40,584 instantiations in the loops of one such fetch, 35,732 were
+of the axiom about a lookup after an insertion at another key. The function is verified as
+every function of the expansion is, so nothing is assumed. A precondition that fails at
+such a copy is reported at the copy, with the name and the sentence of the model's
+obligation as the message (`async-in-flight: access to a cell of a copy of this thread that
+is in flight`, `KC42`), not with a pointer to the clause of the model. Whether these
+functions should instead be written once, next to the model, is open.
+
 Under six solver seeds, in units of the solver (the usual limit is 10):
 
 | case | in one piece | the part with the product | the part with the copies |
@@ -158,6 +202,21 @@ Under six solver seeds, in units of the solver (the usual limit is 10):
 
 The part with the product has five times the usual limit (50), a part with a loop of
 copies three times. The same product on a tile staged by plain stores takes 2 to 4 (`KM27`).
+
+With the copies of loops cut off as well, under six seeds:
+
+| case | the loops | the commit and the wait | after the barrier |
+|---|---|---|---|
+| `KC25`, a loop of copies of 16 bytes | 1.0 to 1.5 | 0.1 to 0.2 | less than 0.1 |
+| `KC30`, the two loops written as one | 1.8 to 3.8 | 0.1 | less than 0.1 |
+| `KC39`, two nested loops | 2.3 to 3.7 | 0.1 | less than 0.1 |
+| `KC41`, two nested loops, copies of one cell | 0.4 | less than 0.1 | less than 0.1 |
+| `KM21`, a loop, then the product | 0.7 to 0.9 | 0.1 | 1.8 to 2.8 |
+| `KM29`, a loop, then the product in two steps | 0.5 to 0.6 | 0.2 | 3.6 to 8.1 |
+| `KM30`, two nested loops, then the product | 2.2 to 2.3 | 0.1 | 1.2 to 1.5 |
+
+With the model's function called in them, the loops of one such fetch took 16 to 37 units,
+against a limit of 30; with the function above, 2 to 5.
 
 A host that states elements of such a product keeps the definition of the element folded:
 `hide(tile::mma_0_d);` as its first statement (`KM20`, `KM21`, `KM22`). Its lemmas say what
@@ -172,14 +231,8 @@ is the destination of a copy of 16 bytes is to be declared with `alignas(16)`.
 
 ## What is not built
 
-Of stage 2, two shapes are rejected by name (`async-loop`):
+Of stage 2, one shape is rejected by name (`async-loop`):
 
-- **Copies in two nested loops without barriers** (`KC39`). The expansion can state them, and
-  the proofs verify, with too little to spare: the same fetch with its values exceeded the
-  usual limit under one solver seed in six, and without its values under one in six at 0.6
-  of the limit. The way out today is one loop over the copies, with the row and the group
-  computed from its variable (`KC30`, `k / 2` and `k % 2`). A cheaper statement would be the
-  one `ZP2` makes by hand: by cell, with the iteration computed from the cell.
 - **Copies of a loop that are in flight where a loop with barriers begins an iteration**
   (`KC40`): a pipelined fetch, which issues the tile of the next round while this round
   runs. With one copy per round it is built (RFC 0010); for the copies of a loop the
@@ -199,6 +252,11 @@ Of stage 3:
   before the barrier and named after it. In one piece that body verifies with too little to
   spare (the last row of the table). The kernel is checked, and its values are not derived.
   The way out is to declare that local after the barrier.
+- **What the product leaves on a tile that two nested loops fetched** (`KM30`). The kernel
+  is checked, and its values are not derived. A thread fetches two rows there, so row `w` of
+  the tile is what thread `w / 2` copied in iteration `w % 2` of its outer loop; a load is
+  traced to the copy that staged its cell only where the iteration is a constant (`KC39`,
+  `KM21`), not where it is computed from the row.
 - **A cut anywhere else**: at a barrier in a loop or under a condition, or in a kernel
   without copies. The rounds of a loop with barriers are still one query each with all
   that is before them.

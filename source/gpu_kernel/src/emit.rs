@@ -1139,6 +1139,84 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             }
         });
     }
+    if proto.framed {
+        // (each clause with the name and the sentence of the model's obligation, which is
+        // what Verus then reports at the copy)
+        let (kind, align, footprint, in_flight) = (
+            "async-kind: cp.async copies from global memory to a `__shared__` array",
+            "async-align: a copy of 16 bytes does not start at a multiple of four cells",
+            "async-footprint: a copy is in flight in a block phase whose footprints do not declare it",
+            "async-in-flight: access to a cell of a copy of this thread that is in flight",
+        );
+        let mut clauses: Vec<(&str, String)> = vec![
+            (
+                "async-declared: the kernel does not say that it issues asynchronous copies (`async_copies`)",
+                "old(th__)@.kernel.async_copies()".to_string(),
+            ),
+            (
+                "async-cluster: the rule for asynchronous copies is not stated for kernels with cluster barriers",
+                "old(th__)@.block_phases_only()".to_string(),
+            ),
+            (kind, "dst.shared()".to_string()),
+            (kind, "!src.shared()".to_string()),
+            (align, "i % 4 == 0".to_string()),
+            (align, "j % 4 == 0".to_string()),
+            ("bounds: write index out of bounds", "i + 4 <= dst.len()".to_string()),
+            ("bounds: read index out of bounds", "j + 4 <= src.len()".to_string()),
+        ];
+        for k in 0..4 {
+            clauses.push((
+                footprint,
+                format!(
+                    "old(th__).declares(old(th__)@.bphase, dst.id(), i + {k}, src.id(), j + {k})"
+                ),
+            ));
+        }
+        for k in 0..4 {
+            clauses.push((
+                in_flight,
+                format!("old(th__).clear_of_flights(dst.id(), i + {k}, src.id(), j + {k})"),
+            ));
+        }
+        let mut requires = Vec::new();
+        for (msg, text) in &clauses {
+            let clause = em.parse(text);
+            requires.push(quote!(#![verifier::custom_err(#msg)] #clause,));
+        }
+        let mut ensures = Vec::new();
+        for k in 0..4 {
+            ensures.push(em.parse(&format!(
+                "final(th__).flights().contains_key((dst.id(), i + {k})) && final(th__).flights()[(dst.id(), i + {k})] == (Flight {{ src: src.id(), at: j + {k}, value: v@[{k}], group: None }})"
+            )));
+            ensures.push(em.parse(&format!("old(th__).carries(src.id(), j + {k}, take, v@[{k}])")));
+        }
+        let kept = em.parse(
+            "forall|d__: (nat, int)| #[trigger] old(th__).flights().contains_key(d__) ==> final(th__).flights().contains_key(d__) && final(th__).flights()[d__] == old(th__).flights()[d__]",
+        );
+        let only = em.parse(
+            "forall|d__: (nat, int)| #[trigger] final(th__).flights().contains_key(d__) ==> old(th__).flights().contains_key(d__) || d__ == (dst.id(), i + 0) || d__ == (dst.id(), i + 1) || d__ == (dst.id(), i + 2) || d__ == (dst.id(), i + 3)",
+        );
+        copy_fns.push(quote! {
+            /// A copy of 16 bytes (`Buf::cp_async16`), with what the model says of it in
+            /// another form: the four copies it issues are in flight, a copy that was in
+            /// flight is as it was, and no other is. The model says it as the map of the
+            /// copies in flight with four more entries.
+            fn copy16__(&self, dst: &Buf, i: u32, src: &Buf, j: u32, take: bool, th__: &mut Thread<Self>) -> (v: Ghost<Seq<u32>>)
+                requires
+                    #(#requires)*
+                ensures
+                    final(th__)@ == old(th__)@,
+                    v@.len() == 4,
+                    final(th__).stores() == old(th__).stores(),
+                    #kept,
+                    #only,
+                    #(#ensures,)*
+                opens_invariants none
+            {
+                dst.cp_async16(i, src, j, take, th__)
+            }
+        });
+    }
     let launch_doc = format!("{}{}{}", launch_doc, values_doc, ensures_doc);
     let launch_body = quote! {
         let ghost mem0__ = *dev;
@@ -1212,10 +1290,11 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
     for (k, cut) in inferred.cuts.iter().enumerate() {
         let f = format_ident!("body_until_{}", k);
         let sig = crate::infer::respan(quote!(fn #f(&self, #th: &mut Thread<Self>)), name.span());
-        let (piece, state) = (&stmts[done..cut.at], &cut.state);
+        let (piece, state, thread) = (&stmts[done..cut.at], &cut.state, &cut.thread);
         let family = if proto.families { quote!(#[verifier::rlimit(30)]) } else { quote!() };
         let doc = format!(
-            " The body of the kernel up to its block barrier number {}: verified on its own, and the rest of the body with what this ensures.",
+            " The body of the kernel up to {} (cut {} of the body): verified on its own, and the rest of the body with what this ensures.",
+            cut.what,
             k + 1
         );
         pieces.push(quote! {
@@ -1231,8 +1310,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                     old(#th).flights() == Map::<(nat, int), Flight>::empty(),
                 ensures
                     #state,
-                    final(#th).stores() == Map::<(nat, int), u32>::empty(),
-                    final(#th).flights() == Map::<(nat, int), Flight>::empty(),
+                    #(#thread,)*
                 opens_invariants none
             {
                 #(#body_lets)*

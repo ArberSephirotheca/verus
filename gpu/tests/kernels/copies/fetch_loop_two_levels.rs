@@ -1,7 +1,7 @@
 // A tile of rows of two groups of 16 bytes. The kernel this port aims at fetches it with a
-// loop over the rows around a loop over the groups; copies in two nested loops are not
-// accepted yet (`fetch_loop_nested.rs`), so the two loops are written as one loop over the
-// copies of the thread, with the row and the group computed from its variable.
+// loop over the rows around a loop over the groups (`fetch_loop_nested.rs`); here the two
+// loops are written as one loop over the copies of the thread, with the row and the group
+// computed from its variable.
 // CUDA:
 //   for (unsigned i = 0; i < 2; ++i) {                      // the rows of the thread
 //     unsigned g = 2 * threadIdx.x + i;
