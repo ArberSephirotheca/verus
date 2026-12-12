@@ -58,8 +58,11 @@
 //! is verified in pieces (`cuts_of`): the loops that issue the copies, the commit and the
 //! wait, and what follows the barrier after them. A copy of 16 bytes in nested loops is
 //! issued through a function of the expansion that states the model's rule as a frame
-//! (`Protocol::framed`). Refused: a family that is in flight where a loop with barriers
-//! begins an iteration.
+//! (`Protocol::framed`). A family may be in flight where a loop with barriers begins an
+//! iteration (a fetch that runs ahead of the work on a tile): the iteration is then
+//! verified in stretches, each a function of the expansion that the whole block calls
+//! (`Walker::round`, `Stretch`), and a loop that issues copies in it from its invariants
+//! alone (`Walker::isolation`).
 //!
 //! Floats (RFC 0011; `Walker::float`). A cell of a buffer of `f32` cells is loaded
 //! through `uint_as_float` and stored through `float_as_uint`; an operation on floats is
@@ -101,6 +104,8 @@ use verus_syn::{
 
 /// The name of the thread handle in the expansion.
 pub const TH: &str = "th__";
+/// The state of the thread at the entry of the body, where it has a name (`Walker::round`).
+pub const ENTRY: &str = "e__";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Level {
@@ -279,8 +284,25 @@ struct Copied {
     top: usize,
 }
 
+/// A stretch of an iteration of a loop with barriers, verified as a function of its own
+/// (`Walker::round`).
+#[derive(Clone, Debug, Default)]
+pub struct Stretch {
+    pub name: String,
+    /// The variables of the loops around it and the locals it names, with their types.
+    pub params: Vec<(String, String)>,
+    /// The type of what it returns: what the locals it assigns hold at its end.
+    pub returns: Option<String>,
+    pub requires: Vec<String>,
+    pub ensures: Vec<String>,
+    /// Its statements, and the value it returns.
+    pub body: proc_macro2::TokenStream,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Protocol {
+    /// The stretches of the iterations that are verified so.
+    pub stretches: Vec<Stretch>,
     pub binders: Vec<Binder>,
     pub sites: Vec<Site>,
     pub block: Vec<Sched>,
@@ -589,6 +611,54 @@ impl<'ast> Visit<'ast> for Assigned {
             }
         }
         visit::visit_expr_reference(self, r);
+    }
+}
+
+/// Is the value one that a generated invariant can state: not a value loaded from memory,
+/// not a float, not what an invariant of the author says a local holds?
+fn plain_value(s: &Sym) -> bool {
+    !s.mentions(&|x| {
+        x.is_load()
+            || matches!(
+                x,
+                Sym::At(..)
+                    | Sym::Mem(..)
+                    | Sym::Spec(..)
+                    | Sym::F(..)
+                    | Sym::Bits(..)
+                    | Sym::Bf16(..)
+                    | Sym::Pack16(..)
+                    | Sym::Flt(..)
+            )
+    })
+}
+
+/// Where the walk is between two statements of an iteration that is verified in stretches
+/// (`Walker::round`).
+struct Point {
+    /// What holds of the thread there.
+    thread: Vec<String>,
+    /// What the locals hold there.
+    env: Env,
+}
+
+/// The names a piece of code mentions, and whether it has a macro call (whose names are
+/// not seen).
+#[derive(Default)]
+struct Mentioned {
+    names: BTreeSet<String>,
+    macros: bool,
+}
+
+impl<'ast> Visit<'ast> for Mentioned {
+    fn visit_expr_path(&mut self, p: &'ast verus_syn::ExprPath) {
+        if let (None, Some(id)) = (&p.qself, p.path.get_ident()) {
+            self.names.insert(id.to_string());
+        }
+    }
+
+    fn visit_macro(&mut self, _: &'ast verus_syn::Macro) {
+        self.macros = true;
     }
 }
 
@@ -1456,6 +1526,15 @@ struct LoopFlights {
     before: proc_macro2::TokenStream,
     at_end: proc_macro2::TokenStream,
     after: proc_macro2::TokenStream,
+    /// A proof at the start of the body of a loop with barriers, after the guard of the
+    /// loop: the copies in flight at the head, of the thread as it is then.
+    at_head: proc_macro2::TokenStream,
+    /// The iteration is verified in stretches (`Walker::round`): at its head the thread
+    /// has stored nothing since the last barrier, which is then an invariant too.
+    stretches: bool,
+    /// The iteration is one that may be verified so: the entry of the body gets its name
+    /// before the loop (`ENTRY`).
+    named_entry: bool,
 }
 
 #[derive(Clone)]
@@ -1548,6 +1627,12 @@ struct Walker<'k> {
     flat_loops: usize,
     /// From `counted` to the caller that writes the loop.
     loop_flights: Option<LoopFlights>,
+    /// How many loops with barriers the walk is inside whose iteration is verified in
+    /// stretches (`round`).
+    in_round: usize,
+    /// The type of each local, where its declaration shows it: a stretch takes the locals
+    /// it names as arguments. `None`: declared twice with two types, or not shown.
+    types: HashMap<String, Option<String>>,
     /// Is a loop invariant `local == e` taken as what the local holds? (Not in the second
     /// attempt of the walk for values, after a first in which such a value reached the
     /// place or the condition of an access: the protocol does not know it there.)
@@ -1695,6 +1780,21 @@ impl<'k> Walker<'k> {
     }
 
     fn bind(&mut self, name: String, slot: Slot) {
+        let ty = match &slot {
+            Slot::Val(Some(v)) | Slot::Fixed(Some(v)) if v.ty != Ty::Lit => {
+                Some(v.ty.name().to_string())
+            }
+            Slot::Float(_) => Some("f32".to_string()),
+            Slot::Reg(r) => {
+                Some(format!("[{}; {}]", if r.float { "f32" } else { "u32" }, r.elems.len()))
+            }
+            _ => None,
+        };
+        let ty = match self.types.get(&name) {
+            Some(known) if *known != ty => None,
+            _ => ty,
+        };
+        self.types.insert(name.clone(), ty);
         self.env.last_mut().expect("scope").insert(name, slot);
     }
 
@@ -2172,11 +2272,23 @@ impl<'k> Walker<'k> {
             None => var(b),
         };
         let text = |s: &Sym| self.body_text_with(s, &name);
+        // A family that another iteration of a loop with barriers issued (the one before
+        // the iteration the walk is in, or the last): that iteration has a name of its own
+        // as well, and `when` says which it is. The trigger of the family then has no
+        // arithmetic in it, which the solver would have to match as it is written.
+        let earlier: Vec<(usize, String)> = if f.over.is_empty() {
+            Vec::new()
+        } else {
+            f.at.iter().map(|(b, _)| (*b, format!("{}__p", self.proto.binders[*b].name))).collect()
+        };
         // the iteration that issued the copy, for the specification functions of a site
         let at = |mode: &str, site: usize, vars: &[usize]| -> String {
             let args: String = vars
                 .iter()
                 .map(|b| {
+                    if let Some((_, p)) = earlier.iter().find(|(x, _)| x == b) {
+                        return format!(", {}", p);
+                    }
                     let v =
                         f.at.iter()
                             .find(|(x, _)| x == b)
@@ -2191,6 +2303,9 @@ impl<'k> Walker<'k> {
         let mut when: Vec<String> = Vec::new();
         if !f.over.is_empty() {
             when.push(issued.clone());
+            for ((_, p), (_, by)) in earlier.iter().zip(&f.at) {
+                when.push(format!("{} == {}", p, text(by)));
+            }
             for o in &f.over {
                 if !o.all {
                     when.push(format!(
@@ -2217,10 +2332,10 @@ impl<'k> Walker<'k> {
             issued.replacen(&format!("self.wr_{}_at(", f.wr), &format!("self.val_{}(", f.wr), 1)
         });
         FlightText {
-            decls: f
-                .over
+            decls: earlier
                 .iter()
-                .map(|o| format!("{}: int", name(o.b)))
+                .map(|(_, p)| format!("{}: int", p))
+                .chain(f.over.iter().map(|o| format!("{}: int", name(o.b))))
                 .collect::<Vec<_>>()
                 .join(", "),
             trigger: issued,
@@ -2313,7 +2428,20 @@ impl<'k> Walker<'k> {
             span,
             &mut self.errors,
         );
-        let mut out = quote::quote_spanned! {span=> #cells };
+        // A statement about a family names the thread and the launch, in a trigger. They
+        // are what they were when the function was entered (the body, or a stretch of an
+        // iteration), which the solver does not look up by itself for a term that only a
+        // trigger has: said first.
+        let same = if exact {
+            proc_macro2::TokenStream::new()
+        } else {
+            let th = Ident::new(TH, span);
+            quote::quote_spanned! {span=>
+                assert(#th@.launch == old(#th)@.launch);
+                assert(#th@.tid == old(#th)@.tid);
+            }
+        };
+        let mut out = quote::quote_spanned! {span=> #same #cells };
         for f in facts {
             let fact = parse_expr(f, span, &mut self.errors);
             out.extend(quote::quote_spanned! {span=> assert(#fact); });
@@ -2637,6 +2765,7 @@ impl<'k> Walker<'k> {
             });
         }
         let fact = self.flights_fact(span);
+        let nested = around.len() > 1 || (!around.is_empty() && self.in_round > 0);
         let (take, call): (proc_macro2::TokenStream, Expr) = match (cells, take_arg) {
             (1, None) => (
                 proc_macro2::TokenStream::new(),
@@ -2650,14 +2779,15 @@ impl<'k> Walker<'k> {
             // map of the copies in flight after its four new entries, again in every branch
             // of its search: under six seeds the loops of one such fetch took 16 to 37
             // units, and 2 to 5 with the same rule stated as a frame (`Protocol::framed`).
-            (_, None) if around.len() > 1 => {
+            // The same for a loop of copies in an iteration that is verified in stretches.
+            (_, None) if nested => {
                 self.proto.framed = true;
                 (
                     proc_macro2::TokenStream::new(),
                     parse_quote_spanned! {span=> self.copy16__(#db, #d, #sb, #s, true, #th) },
                 )
             }
-            (_, Some(cond)) if around.len() > 1 => {
+            (_, Some(cond)) if nested => {
                 self.proto.framed = true;
                 (
                     quote::quote_spanned! {span=> let #t = #cond; },
@@ -5295,6 +5425,363 @@ impl<'k> Walker<'k> {
         None
     }
 
+    /// What a loop that is verified from its invariants alone (`#[verifier::loop_isolation(true)]`)
+    /// is told of where it stands, whatever it does: which launch and thread this is (the
+    /// entry of the body), where the loops around it are, and the conditions on the way to
+    /// it. `None`: one of them is not known to the inference.
+    fn standing(&self) -> Option<Vec<String>> {
+        if !self.maybe.is_empty() {
+            return None;
+        }
+        // In an iteration that is verified in stretches the state at the entry of the body
+        // has a name (`ENTRY`): a stretch is a function, and what its thread was when the
+        // function was entered is the entry of the body in everything but the counters.
+        let mut texts = if self.in_round > 0 {
+            vec![
+                format!("{}@.at_entry(*self)", ENTRY),
+                format!(
+                    "{e}@ == (State {{ bphase: {e}@.bphase, bpc: {e}@.bpc, wphase: {e}@.wphase, wpc: {e}@.wpc, ..old({th})@ }})",
+                    e = ENTRY,
+                    th = TH
+                ),
+            ]
+        } else {
+            vec![format!("old({})@.at_entry(*self)", TH)]
+        };
+        for &b in &self.active {
+            let binder = &self.proto.binders[b];
+            let (true, Some(l), Some(h)) = (binder.plain, &binder.lo, &binder.hi) else {
+                return None;
+            };
+            if !plain_value(l) || !plain_value(h) {
+                return None;
+            }
+            texts.push(format!(
+                "{} <= ({v} as int) && ({v} as int) < {}",
+                self.body_text(l),
+                self.body_text(h),
+                v = binder.exec
+            ));
+        }
+        for g in &self.path {
+            if !plain_value(g) {
+                return None;
+            }
+            texts.push(self.body_text(g));
+        }
+        Some(texts)
+    }
+
+    /// The same of the names a piece of code mentions, as they are in `env`: what a name of
+    /// the kernel's arguments is, and what a local holds. `None`: a local holds something
+    /// the inference does not know, and `all` asks for every one.
+    fn named_facts(&self, env: &Env, names: &BTreeSet<String>, all: bool) -> Option<Vec<String>> {
+        let mut texts = Vec::new();
+        for name in names {
+            match env.iter().rev().find_map(|scope| scope.get(name)) {
+                // (a name of the code itself, or of a function)
+                None | Some(Slot::LoopVar(..)) => {}
+                Some(Slot::Buf) if self.kernel.is_buffer(name) => {
+                    texts.push(format!("{n} == self.{n}", n = name));
+                }
+                Some(Slot::Val(Some(v)) | Slot::Fixed(Some(v))) if plain_value(&v.sym) => {
+                    let holds = self.body_text(&v.sym);
+                    texts.push(match v.ty {
+                        Ty::Bool => format!("{} == ({})", name, holds),
+                        _ => format!("({} as int) == {}", name, holds),
+                    });
+                }
+                Some(_) if all => return None,
+                Some(_) => {}
+            }
+        }
+        Some(texts)
+    }
+
+    /// A loop without barriers that issues copies, in an iteration that is verified in
+    /// stretches (`round`): the loop is verified on its own, from its invariants alone, so
+    /// that what the iteration has established about the copies in flight is not weighed
+    /// again at every copy of the loop. This is what the loop is told of where it stands
+    /// (`standing`), its own bounds, and what the locals its body names hold. `None`: one
+    /// of them is not known to the inference, and the loop is verified with everything
+    /// before it, as any other loop.
+    fn isolation(
+        &self,
+        body: &Block,
+        var: &Ident,
+        lo: &Sym,
+        hi: &Sym,
+        assigned: &HashSet<String>,
+    ) -> Option<Vec<String>> {
+        if !assigned.is_empty() || !plain_value(lo) || !plain_value(hi) {
+            return None;
+        }
+        let mut texts = self.standing()?;
+        let (trips, _) = self.trips(lo, hi);
+        texts.push(format!("({}__lo as int) == {}", var, self.body_text(lo)));
+        texts.push(format!("({}__hi as int) == {}", var, self.body_text(&add(lo.clone(), trips))));
+        let mut named = Mentioned::default();
+        named.visit_block(body);
+        if named.macros {
+            return None;
+        }
+        texts.extend(self.named_facts(&self.env, &named.names, true)?);
+        Some(texts)
+    }
+
+    /// Where the walk is, as a statement about the thread that one stretch of an iteration
+    /// ends with and the next begins with (`round`): where the thread is, what it has in
+    /// flight, and that it has stored nothing since the last barrier. `None`: it has.
+    fn point(&mut self) -> Option<Point> {
+        if !matches!(self.own, Own::Nothing) {
+            return None;
+        }
+        let c = self.c.clone();
+        let mut thread = vec![
+            self.state_text(&c)
+                .replace(&format!("..old({})@ }})", TH), &format!("..{}@ }})", ENTRY)),
+        ];
+        let flights = self.flights.clone();
+        let (domain, facts, exact) = self.flights_text(&flights, &self.exec_names());
+        thread.push(Self::flights_invariant(&domain, exact));
+        thread.extend(facts);
+        thread.push(format!("{}.stores() == Map::<(nat, int), u32>::empty()", TH));
+        Some(Point { thread, env: self.env.clone() })
+    }
+
+    /// The body of a loop with barriers that begins an iteration with the copies of a loop
+    /// in flight (RFC 0014, a pipelined fetch). It is walked as any block. Then it is
+    /// verified in stretches: from one barrier to the next, and a statement that issues
+    /// copies on its own. Every statement about the copies in flight that an iteration
+    /// makes on its way stays with the solver to the end of the iteration otherwise, each a
+    /// choice among the copies wherever a cell is looked up: as one query, the body of a
+    /// kernel with two fetches and four barriers in an iteration took 31 to 74 units of the
+    /// solver under six seeds, against a limit of 30; in stretches 8 to 11, and no stretch
+    /// more than 1.2.
+    ///
+    /// A stretch is a function of its own (`Stretch`), called where its statements were.
+    /// It requires where the walk was when the stretch began (`point`) and what the locals
+    /// it names hold, and ensures where the walk is at its end and what the locals it
+    /// assigns hold; it takes the locals it names as arguments and returns those it assigns.
+    /// A barrier is in such a function as it is in the body: every thread of the block
+    /// calls the function (it is `block(convergent)` for the participation check, which
+    /// rejects a barrier in a loop that is there for the proof only). Returns whether the
+    /// body was cut so; it is not when something a stretch needs is not known here.
+    fn round(&mut self, body: &mut Block, span: Span) -> bool {
+        let original = body.stmts.clone();
+        self.in_round += 1;
+        let standing = self.standing();
+        self.env.push(HashMap::new());
+        self.depth += 1;
+        let n = body.stmts.len();
+        let mut points: Vec<Option<Point>> = vec![self.point()];
+        for (i, stmt) in body.stmts.iter_mut().enumerate() {
+            match &mut *stmt {
+                Stmt::Expr(e, None) if i + 1 == n => {
+                    self.expr(e);
+                }
+                other => self.stmt(other),
+            }
+            // (in a stretch another statement follows: `block` on loops)
+            if let Stmt::Expr(_, semi @ None) = stmt {
+                *semi = Some(Default::default());
+            }
+            points.push(self.point());
+        }
+        self.depth -= 1;
+        self.env.pop();
+        self.in_round -= 1;
+        let (Some(standing), true, true) = (standing, points[0].is_some(), points[n].is_some())
+        else {
+            return false;
+        };
+        // A name of the kernel's arguments is in a stretch what it is in the body, unless
+        // the body gives the name to something else somewhere.
+        let mut rebound = Bound::default();
+        rebound.visit_block(&self.kernel.body);
+        let mut reassigned = Assigned::default();
+        reassigned.visit_block(&self.kernel.body);
+        let of_kernel = |name: &str| {
+            self.kernel.params.iter().any(|p| p.name == name)
+                || self.kernel.shared.iter().any(|x| x.name == name)
+        };
+        // (a store to a buffer counts as an assignment for `Assigned`: not that)
+        let scalar = |name: &str| {
+            self.kernel.params.iter().any(|p| p.name == name && p.kind != ParamKind::Buf)
+        };
+        if rebound.0.iter().any(|x| of_kernel(x)) || reassigned.0.iter().any(|x| scalar(x)) {
+            return false;
+        }
+        // A local that the body declares is not cut off from a statement that names it.
+        let mentions: Vec<Mentioned> = original
+            .iter()
+            .map(|s| {
+                let mut m = Mentioned::default();
+                m.visit_stmt(s);
+                m
+            })
+            .collect();
+        let together = |k: usize| {
+            original[..k].iter().any(|s| {
+                let Stmt::Local(local) = s else { return false };
+                let mut bound = Bound::default();
+                bound.visit_pat(&local.pat);
+                mentions[k..]
+                    .iter()
+                    .any(|m| m.macros || bound.0.iter().any(|x| m.names.contains(x)))
+            })
+        };
+        let ends_stretch = |s: &Stmt| match s {
+            Stmt::Expr(e, _) => {
+                is_call(s, "sync_threads") || {
+                    let mut ops = CopyOps::default();
+                    ops.visit_expr(e);
+                    ops.issue && !ops.commit && !ops.wait && !Levels::of_expr(e).any()
+                }
+            }
+            _ => false,
+        };
+        let mut cuts = vec![0];
+        for k in 1..n {
+            if points[k].is_some() && ends_stretch(&original[k - 1]) && !together(k) {
+                cuts.push(k);
+            }
+        }
+        cuts.push(n);
+        // Every stretch first: the body is cut only if each of them can be a function.
+        let loops: Vec<Binder> =
+            self.active.iter().map(|b| self.proto.binders[*b].clone()).collect();
+        let mut made: Vec<(Stretch, Stmt)> = Vec::new();
+        let th = Ident::new(TH, span);
+        let entry = Ident::new(ENTRY, span);
+        for w in cuts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let (Some(before), Some(after)) = (&points[a], &points[b]) else { unreachable!() };
+            let mut named = BTreeSet::new();
+            let (mut assigned, mut bound) = (Assigned::default(), Bound::default());
+            for (s, m) in original[a..b].iter().zip(&mentions[a..b]) {
+                if m.macros {
+                    return false;
+                }
+                named.extend(m.names.iter().cloned());
+                assigned.visit_stmt(s);
+                bound.visit_stmt(s);
+            }
+            // the arguments: the variables of the loops around it (what it requires
+            // speaks of them) and the locals that it names
+            let mut params: Vec<(String, String)> = Vec::new();
+            for binder in loops.iter() {
+                if binder.ty == Ty::Lit {
+                    return false;
+                }
+                params.push((binder.exec.to_string(), binder.ty.name().to_string()));
+            }
+            for name in &named {
+                if params.iter().any(|(x, _)| x == name) {
+                    continue;
+                }
+                let ty = match before.env.iter().rev().find_map(|scope| scope.get(name)) {
+                    // (a name of the stretch itself, or of a function)
+                    None => continue,
+                    Some(_) if of_kernel(name) => continue,
+                    Some(Slot::LoopVar(..)) => return false,
+                    Some(Slot::Val(_) | Slot::Float(_) | Slot::Reg(_)) => {
+                        match self.types.get(name) {
+                            Some(Some(ty)) => ty.clone(),
+                            _ => return false,
+                        }
+                    }
+                    Some(_) => return false,
+                };
+                params.push((name.clone(), ty));
+            }
+            // what it returns: the locals from before it that it assigns
+            let results: Vec<(String, String)> =
+                params.iter().filter(|(x, _)| assigned.0.contains(x)).cloned().collect();
+            // (a local of the stretch with the name of one from before it: the value at the
+            // end would be taken for the outer one's)
+            if results.iter().any(|(x, _)| bound.0.contains(x)) {
+                return false;
+            }
+            let passed: BTreeSet<String> = params.iter().map(|(x, _)| x.clone()).collect();
+            let mut requires: Vec<String> = standing.iter().map(|t| at_call(t)).collect();
+            requires.extend(before.thread.iter().map(|t| at_call(t)));
+            requires.extend(
+                self.named_facts(&before.env, &passed, false)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|t| at_call(t)),
+            );
+            let mut ensures: Vec<String> = after.thread.iter().map(|t| at_exit(t)).collect();
+            // what a returned local holds, said of the result
+            for (k, (x, _)) in results.iter().enumerate() {
+                let one: BTreeSet<String> = [x.clone()].into_iter().collect();
+                let out =
+                    if results.len() == 1 { "out__".to_string() } else { format!("out__.{}", k) };
+                for t in self.named_facts(&after.env, &one, false).unwrap_or_default() {
+                    // (`named_facts` begins with the name, in parentheses or not)
+                    let said = match t.strip_prefix(&format!("({} as int)", x)) {
+                        Some(rest) => format!("({} as int){}", out, rest),
+                        None => match t.strip_prefix(&format!("{} ==", x)) {
+                            Some(rest) => format!("{} =={}", out, rest),
+                            None => continue,
+                        },
+                    };
+                    ensures.push(at_exit(&said));
+                }
+            }
+            let name = format!("stretch_{}", self.proto.stretches.len() + made.len());
+            let f = Ident::new(&name, span);
+            let args: Vec<Ident> = params.iter().map(|(x, _)| Ident::new(x, span)).collect();
+            let outs: Vec<Ident> = results.iter().map(|(x, _)| Ident::new(x, span)).collect();
+            let piece = &body.stmts[a..b];
+            let value = match outs.len() {
+                0 => quote::quote_spanned! {span=> },
+                1 => {
+                    let x = &outs[0];
+                    quote::quote_spanned! {span=> #x }
+                }
+                _ => quote::quote_spanned! {span=> (#(#outs),*) },
+            };
+            let inner = quote::quote_spanned! {span=>
+                #(let mut #outs = #outs;)*
+                #(#piece)*
+                #value
+            };
+            let returns = match results.len() {
+                0 => None,
+                1 => Some(results[0].1.clone()),
+                _ => Some(format!(
+                    "({})",
+                    results.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>().join(", ")
+                )),
+            };
+            let call: Stmt = match outs.len() {
+                0 => parse_quote_spanned! {span=> self.#f(#th, #entry #(, #args)*); },
+                1 => {
+                    let x = &outs[0];
+                    parse_quote_spanned! {span=> #x = self.#f(#th, #entry #(, #args)*); }
+                }
+                _ => {
+                    let ks: Vec<proc_macro2::Literal> =
+                        (0..outs.len()).map(proc_macro2::Literal::usize_unsuffixed).collect();
+                    parse_quote_spanned! {span=> {
+                        let out__ = self.#f(#th, #entry #(, #args)*);
+                        #(#outs = out__.#ks;)*
+                    } }
+                }
+            };
+            made.push((Stretch { name, params, returns, requires, ensures, body: inner }, call));
+        }
+        let mut stmts: Vec<Stmt> = Vec::new();
+        for (stretch, call) in made {
+            self.proto.stretches.push(stretch);
+            stmts.push(call);
+        }
+        body.stmts = stmts;
+        true
+    }
+
     /// Number of iterations of `lo..hi`, and whether the bound must be clamped at run time
     /// (when `lo <= hi` is not evident).
     fn trips(&self, lo: &Sym, hi: &Sym) -> (Sym, bool) {
@@ -5411,15 +5898,19 @@ impl<'k> Walker<'k> {
 
     /// The loop invariant that says where the thread is in its phases and schedules.
     fn state_invariant(&mut self, h: &Counters, span: Span) -> Expr {
-        let text = format!(
+        let text = self.state_text(h);
+        parse_expr(&text, span, &mut self.errors)
+    }
+
+    fn state_text(&self, h: &Counters) -> String {
+        format!(
             "{th}@ == (State {{ bphase: ({}) as nat, bpc: ({}) as nat, wphase: ({}) as nat, wpc: ({}) as nat, ..old({th})@ }})",
             self.body_text(&h.bp),
             self.body_text(&h.bpc),
             self.body_text(&h.wp),
             self.body_text(&h.wpc),
             th = TH
-        );
-        parse_expr(&text, span, &mut self.errors)
+        )
     }
 
     /// Walk the body of a counted loop. If the body contains events, the counters inside are
@@ -5483,6 +5974,9 @@ impl<'k> Walker<'k> {
                     before: proc_macro2::TokenStream::new(),
                     at_end: proc_macro2::TokenStream::new(),
                     after,
+                    at_head: proc_macro2::TokenStream::new(),
+                    stretches: false,
+                    named_entry: false,
                 });
             }
             return Some(None);
@@ -5583,20 +6077,13 @@ impl<'k> Walker<'k> {
         // left in flight. What an iteration leaves is found on a copy, as the deltas were:
         // it depends on the body alone (a wait ends a copy by the number of its group).
         let mut crossed: Option<(Vec<InFlight>, Vec<InFlight>, Sym, Sym)> = None;
+        // (the copies of a loop are in flight where an iteration begins)
+        let mut families = false;
         if let (true, Some((lo, hi))) = (crossing, bounds) {
             let mut probe = self.clone();
             probe.flights.clear();
             probe.block(&mut body.clone());
-            // (a family in flight from one iteration to the next: its statement at the head
-            // of the loop is not worked out)
-            if self.flights.iter().chain(probe.flights.iter()).any(|f| !f.over.is_empty()) {
-                self.unsupported(
-                    span,
-                    Missing::AsyncLoop,
-                    "copies issued in a loop without barriers that are still in flight where a loop with barriers begins an iteration (wait for them before the loop, and in the iteration that issues them)",
-                );
-                return None;
-            }
+            families = self.flights.iter().chain(probe.flights.iter()).any(|f| !f.over.is_empty());
             let before = std::mem::take(&mut self.flights);
             let v = Sym::Var(b);
             let mut head: Vec<InFlight> = Vec::new();
@@ -5638,7 +6125,12 @@ impl<'k> Walker<'k> {
             self.set_reg(&a.acc.reg, Some(Reg { float: true, elems }));
         }
         self.accs.extend(accs.iter().cloned());
-        self.block(body);
+        let stretches = if families && self.plan.is_none() {
+            self.round(body, span)
+        } else {
+            self.block(body);
+            false
+        };
         if levels.block {
             self.phase_at_loop_edge(span);
         }
@@ -5702,6 +6194,11 @@ impl<'k> Walker<'k> {
                 self.flights_text(&head, &|v: usize| if v == b { next.clone() } else { names(v) });
             let at_end =
                 self.flights_proof(&domain_next, &facts_next, exact, head.is_empty(), span);
+            let at_head = if exact {
+                proc_macro2::TokenStream::new()
+            } else {
+                self.flights_proof(&domain, &facts, exact, head.is_empty(), span)
+            };
             // after the loop: the copies from before it if it did not run, and what its last
             // iteration left
             let runs = cmp(CmpOp::Lt, lo.clone(), hi.clone());
@@ -5719,8 +6216,15 @@ impl<'k> Walker<'k> {
             let after_fact = self.flights_fact(span);
             let mut invariants = vec![Self::flights_invariant(&domain, exact)];
             invariants.extend(facts);
-            self.loop_flights =
-                Some(LoopFlights { invariants, before: before_fact, at_end, after: after_fact });
+            self.loop_flights = Some(LoopFlights {
+                invariants,
+                before: before_fact,
+                at_end,
+                after: after_fact,
+                at_head,
+                stretches,
+                named_entry: families,
+            });
         }
         self.kept_out = kept;
         self.accs_out = accs;
@@ -5939,6 +6443,19 @@ impl<'k> Walker<'k> {
             regs,
         };
         let (staged_before, block_barriers) = (self.staged_seen, levels.block);
+        // (the outermost loop without barriers of an iteration verified in stretches)
+        let isolation = match (&lo_sym, &hi_sym) {
+            (Some(lo_s), Some(hi_s))
+                if level.is_none()
+                    && self.flat_loops == 0
+                    && self.in_round > 0
+                    && self.copies
+                    && CopyOps::of_block(&f.body).issue =>
+            {
+                self.isolation(&f.body, &var, lo_s, hi_s, &assigned.0)
+            }
+            _ => None,
+        };
         let Some(head) = self.counted(&mut f.body, counted, levels, span) else { return };
         let staged = self.staged_seen > staged_before && !block_barriers;
         let crossing = self.loop_flights.take();
@@ -6094,6 +6611,7 @@ impl<'k> Walker<'k> {
         // throughout.
         let (mut flights_at_end, mut flights_after) =
             (proc_macro2::TokenStream::new(), proc_macro2::TokenStream::new());
+        let mut flights_at_head = proc_macro2::TokenStream::new();
         // A loop that issues copies and stores nothing: the handle changes in it and what
         // the thread has stored does not (the piece of the body that ends after the loop
         // says what the thread has stored, `cuts_of`). The same of a loop with a
@@ -6112,12 +6630,34 @@ impl<'k> Walker<'k> {
                 invariants.push(parse_quote_spanned! {span=> #th.stores() == #st });
             }
         }
+        let mut isolated = proc_macro2::TokenStream::new();
+        let mut named_entry = proc_macro2::TokenStream::new();
         let flights_before = match crossing {
             Some(lf) => {
+                if lf.named_entry {
+                    let entry = Ident::new(ENTRY, span);
+                    named_entry = quote::quote_spanned! {span=>
+                        let #entry: Ghost<State<Self>> = Ghost(old(#th)@);
+                    };
+                }
+                if let (Some(context), None) = (&isolation, &head) {
+                    isolated = quote::quote_spanned! {span=> #[verifier::loop_isolation(true)] };
+                    for t in context {
+                        invariants.push(parse_expr(t, span, &mut self.errors));
+                    }
+                }
                 for t in &lf.invariants {
                     invariants.push(parse_expr(t, span, &mut self.errors));
                 }
                 flights_at_end = lf.at_end;
+                flights_at_head = lf.at_head;
+                if lf.stretches {
+                    invariants.push(parse_expr(
+                        &format!("{}.stores() == Map::<(nat, int), u32>::empty()", TH),
+                        span,
+                        &mut self.errors,
+                    ));
+                }
                 let after = lf.after;
                 // (a block may not follow the body of a loop with clauses)
                 flights_after = quote::quote_spanned! {span=> ; #after };
@@ -6156,13 +6696,16 @@ impl<'k> Walker<'k> {
             let #v_lo = #lo_expr;
             let #v_hi = #hi_init;
             let mut #var = #v_lo;
+            #named_entry
             #flights_before
             #stores_before
+            #isolated
             while #cond
                 invariant
                     #(#invariants,)*
                 decreases #v_hi - #var,
             {
+                #flights_at_head
                 #body
                 #induction_hints
                 #flights_at_end
@@ -6858,6 +7401,15 @@ fn is_call(stmt: &Stmt, name: &str) -> bool {
 /// A statement about the thread where the walk is (`TH`), as one about the thread when the
 /// function returns: a postcondition.
 fn at_exit(text: &str) -> String {
+    of_thread(text, "final")
+}
+
+/// The same about the thread when the function is entered: a precondition.
+fn at_call(text: &str) -> String {
+    of_thread(text, "old")
+}
+
+fn of_thread(text: &str, when: &str) -> String {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut out = String::with_capacity(text.len() + 64);
     let mut rest = text;
@@ -6865,9 +7417,11 @@ fn at_exit(text: &str) -> String {
         let end = at + TH.len();
         let whole = !rest[..at].chars().next_back().is_some_and(word)
             && !rest[end..].chars().next().is_some_and(word);
+        // (`old(th__)` is the thread at the entry already)
+        let entered = out.ends_with("old(") || rest[..at].ends_with("old(");
         out.push_str(&rest[..at]);
-        if whole {
-            out.push_str(&format!("final({})", TH));
+        if whole && !entered {
+            out.push_str(&format!("{}({})", when, TH));
         } else {
             out.push_str(TH);
         }
@@ -7092,6 +7646,8 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         cond_depth: 0,
         flat_loops: 0,
         loop_flights: None,
+        in_round: 0,
+        types: HashMap::new(),
         capture: true,
         kept_out: Vec::new(),
         kept_depth: 0,

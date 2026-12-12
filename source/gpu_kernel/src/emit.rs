@@ -1327,6 +1327,54 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
         again = cut.repeat.iter().map(|i| &stmts[*i]).collect();
     }
     let rest = &stmts[done..];
+    // The stretches of an iteration of a loop with barriers (`infer::Stretch`): each is
+    // called from the iteration, by every thread of the block, with the state of the thread
+    // at the entry of the body by its name.
+    for stretch in &proto.stretches {
+        let f = verus_syn::Ident::new(&stretch.name, name.span());
+        let entry = verus_syn::Ident::new(crate::infer::ENTRY, name.span());
+        let params: Vec<TokenStream> = stretch
+            .params
+            .iter()
+            .map(|(x, ty)| {
+                let x = verus_syn::Ident::new(x, name.span());
+                let ty: TokenStream = ty.parse().expect("the type of a local");
+                quote!(#x: #ty)
+            })
+            .collect();
+        let returns = match &stretch.returns {
+            Some(ty) => {
+                let ty: TokenStream = ty.parse().expect("the types of locals");
+                quote!(-> (out__: #ty))
+            }
+            None => quote!(),
+        };
+        let sig = crate::infer::respan(
+            quote!(fn #f(&self, #th: &mut Thread<Self>, #entry: Ghost<State<Self>> #(, #params)*) #returns),
+            name.span(),
+        );
+        let requires: Vec<Expr> = stretch.requires.iter().map(|t| em.parse(t)).collect();
+        let ensures: Vec<Expr> = stretch.ensures.iter().map(|t| em.parse(t)).collect();
+        let inner = &stretch.body;
+        pieces.push(quote! {
+            /// A stretch of an iteration of a loop with barriers: verified on its own, and
+            /// the iteration with what this ensures.
+            #[verifier::loop_isolation(false)]
+            #[allow(unused_variables, unused_mut, unused_parens, unused_braces, unused_assignments, non_snake_case)]
+            #[verifier::rlimit(30)]
+            #[verifier::block(convergent)]
+            #sig
+                requires
+                    #(#requires,)*
+                ensures
+                    #(#ensures,)*
+                opens_invariants none
+            {
+                #(#body_lets)*
+                #inner
+            }
+        });
+    }
     let _ = Span::call_site();
     let out = quote! {
         #(#attrs)*

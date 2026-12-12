@@ -234,6 +234,30 @@ EXPERIMENTS = [
         "async-in-flight",
     ),
     (
+        "ahead-copy-declared-late",
+        "copies/fetch_ahead_refill_early.rs",
+        "in a fetch that runs ahead of the work, the keys of the next tile are issued one barrier too "
+        "early, while other threads still load the keys of this tile; the copies are declared as in "
+        "flight only from the block phase after their issue, in their footprints and in their race "
+        "lemmas, and the function of the expansion through which the stretch of the iteration issues "
+        "them no longer asks that the phase of the issue declares them",
+        [
+            ("&& ((4int * (t as int)) + 1int) <= bp && bp <= (if (((t as int) + 1int) < (self.n as int)) "
+             "{ ((4int * (t as int)) + 4int) }",
+             "&& ((4int * (t as int)) + 2int) <= bp && bp <= (if (((t as int) + 1int) < (self.n as int)) "
+             "{ ((4int * (t as int)) + 4int) }", 8),
+            ("((4int * (p_t as int)) + 1int) <= ", "((4int * (p_t as int)) + 2int) <= ", None),
+            ("}) && ((4int * (q_t as int)) + 1int) <= (if (((p_t as int) + 1int) < (self.n as int)) "
+             "{ ((4int * (p_t as int)) + 4int) }",
+             "}) && ((4int * (q_t as int)) + 2int) <= (if (((p_t as int) + 1int) < (self.n as int)) "
+             "{ ((4int * (p_t as int)) + 4int) }", None),
+        ] + [
+            ("old(th__).declares(old(th__)@.bphase, dst.id(), i + %d, src.id(), j + %d)," % (k, k), "true,", 1)
+            for k in range(4)
+        ],
+        "async-footprint",
+    ),
+    (
         "round-adds-two",
         "values/rounds.rs",
         "a kernel that adds 1 in every round is said to add 2, consistently: the value of the store of a "

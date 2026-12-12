@@ -97,8 +97,50 @@ copies, and of this row the copies before this one. What is rejected in one loop
 in two: a second copy of the thread to cells with a copy in flight (`KC42`), two threads that
 fetch the same row (`KC43`), a source beyond its buffer (`KC44`).
 
-The body of a kernel with such a loop is verified in pieces (below), each with three times
-the usual limit of the solver (30).
+The fetch may run ahead of the work, as the loop over the tiles of that kernel has it
+(`KC46`): the block works on the keys of a tile while its values are still in flight, and
+on the values while the keys of the next tile are.
+
+```rust
+// before the loop: the keys and the values of tile 0, each a loop of copies and a commit
+for t in 0..n {
+    cp_async_wait(1);                    // the keys of tile t are complete
+    sync_threads();
+    acc = acc.wrapping_add(sk[8 * ((thread_idx() + 1) % 8) + 5]);
+    sync_threads();                      // before the keys are fetched again
+    for r in 0..2 {
+        cp_async16(&sk[8 * thread_idx() + 4 * r], &k[(t + 1) * 64 + 8 * thread_idx() + 4 * r]);
+    }
+    cp_async_commit();
+    cp_async_wait(1);                    // the values of tile t are complete
+    sync_threads();
+    acc = acc.wrapping_add(sv[8 * ((thread_idx() + 1) % 8) + 5]);
+    sync_threads();
+    for r in 0..2 {
+        cp_async16_zfill(&sv[8 * thread_idx() + 4 * r], &v[(t + 1) * 64 + 8 * thread_idx() + 4 * r], t + 1 < n);
+    }
+    cp_async_commit();
+}
+cp_async_wait(0);
+sync_threads();
+```
+
+So the copies of a loop are in flight where the loop over the tiles begins an iteration.
+The statement at its head says of every loop of copies which iteration of the loop over
+the tiles has its copies in flight there: the copies issued before the loop in the first
+iteration, those of the iteration before in every other. The author writes no invariant
+here either. Rejected are a load of a cell whose copy is still in flight (`KC47`), and a
+fetch of the next tile that is issued one barrier too early, while other threads still load
+this one (`KC48`, a data race). With one shared array for every tile, fetched again before
+the wait, the copy itself is to cells of copies in flight (`KC40`). With two arrays taken
+in turn, one for the tile in use and one for the tile in flight, the kernel verifies
+(`KC49`), and a load from the array that is being fetched does not (`KC50`). The tiles may
+be operands of the multiply-accumulate (`KM31`). What such a kernel leaves is not derived
+(below).
+
+The body of a kernel with a loop of copies is verified in pieces (below), each with three
+times the usual limit of the solver (30), and an iteration of a loop that fetches ahead in
+stretches (below).
 
 The staged tile as an operand of the multiply-accumulate (stage 3; the cases `KM20` to
 `KM29` in `gpu/tests/kernels/tensor`):
@@ -226,26 +268,81 @@ under two, and more than 100 under one; folded, less than 0.1 under all seven. W
 should fold that definition itself, so that a lemma about an element opens it and a host
 never does, is a question of the syntax and is open.
 
+### An iteration in stretches
+
+An iteration of a loop that fetches ahead begins and ends with copies in flight, so the
+rule above finds no barrier to cut it at. Not cut, the body of the kernel above took 31 to
+74 units of the solver under six seeds, against a limit of 30.
+
+So the iteration is cut into stretches, and each is a function of the expansion
+(`stretch_K`). Like the body it is a function that every thread of the block enters
+(`block(convergent)`), so the barriers of the stretch are inside it. It takes the thread,
+the state in which the thread entered the body (named before the loop), the variables of
+the loops around it and the locals that it names, and it returns the locals that it
+assigns. It requires the statement of the point where it starts and ensures that of the
+point where it ends: where the thread is in its schedules, which copies it has in flight,
+in the words of the statement at the head of the loop, that it has stored nothing since the
+last barrier, and what is known of the locals. The iteration is the calls of these
+functions one after the other, and of a stretch the solver has only what it ensures.
+
+A stretch ends after a barrier and after a statement that issues copies, where the thread
+has stored nothing since the last barrier, and not between a `let` and a statement that
+names what it declared. The iteration of the kernel above has seven: the wait and the
+barrier; the load and the barrier; the loop that fetches the keys; the commit, the wait and
+the barrier; the load and the barrier; the loop that fetches the values; the commit. The
+running sum is an argument and the result of the two stretches with a load
+(`acc = self.stretch_1(th__, e__, t, acc);`).
+
+A loop of copies in a stretch is verified from its invariant alone
+(`loop_isolation(true)`), so the invariant also says where the loop stands: the launch and
+the thread, the variables of the loops around it and the conditions on the way, its own
+bounds. A copy of 16 bytes in it is issued through `copy16__`, as in nested loops.
+
+Nothing in the trusted model changes and nothing is assumed. A stretch is verified as every
+function of the expansion is, and the pass that checks which functions every thread of a
+block enters checks its calls. A loop of one trip around the statements of a stretch would
+make the solver forget as much without a function, and that pass rejects the barrier in
+it: the condition of such a loop is a variable that its body assigns, and the pass takes a
+condition to be the same in every thread only if no variable in it is ever assigned. The
+lie of `gpu/tools/tamper.py` about such a kernel (`ahead-copy-declared-late`) declares the
+copies of `KC48` as in flight one block phase later than they are issued, which hides the
+race from the generated lemmas; the model rejects the copy.
+
+Under six solver seeds, in units of the solver (a stretch and the body have the limit 30):
+
+| case | the body, its stretches as calls | a stretch with loops of copies | every other stretch |
+|---|---|---|---|
+| `KC46`, keys and values | 7.9 to 10.6 | 0.4 to 1.2 | at most 0.6 |
+| `KC49`, two arrays in turn | 1.7 to 2.2 | 2.3 to 3.6 | at most 1.3 |
+| `KM31`, keys and values, each the operand of a product | 12.3 to 14.6 | 0.6 to 1.8 | at most 3.3 |
+
+A copy of 16 bytes is stated as four cells in all of this. Stated as one range of cells it
+made the loops of copies and the body cost more, beyond their limits, not less.
+
 A kernel with a copy has no CUDA twin (RFC 0010). When it has one, a `__shared__` array that
 is the destination of a copy of 16 bytes is to be declared with `alignas(16)`.
 
 ## What is not built
 
-Of stage 2, one shape is rejected by name (`async-loop`):
+Of stage 2:
 
-- **Copies of a loop that are in flight where a loop with barriers begins an iteration**
-  (`KC40`): a pipelined fetch, which issues the tile of the next round while this round
-  runs. With one copy per round it is built (RFC 0010); for the copies of a loop the
-  statement at the head of the outer loop is not worked out.
+- **An iteration of a loop that fetches ahead which is not cut into stretches.** Among
+  the cases (`round` in `source/gpu_kernel/src/infer.rs` has all of them): at the head or
+  at the end of an iteration the thread has stored since the last barrier, by a plain store
+  or by a wait that completed copies; the loop is under a condition that the inference does
+  not know; the body of the kernel assigns one of its scalar arguments, or declares
+  something else by the name of an argument; a stretch would contain a macro call; a
+  stretch names a local whose declaration does not show its type (`let mut acc = 0;` and
+  not `let mut acc = 0u32;`). The iteration is then one query, as before.
 
 Of stage 3:
 
 - **The product on a tile that is fetched in every round of a loop with barriers** (`KM26`,
-  the loop over the tiles of the kernel above). It is checked: no data race, no access to a
-  cell of a copy in flight, complete warps. What the rounds leave is not derived, as for
-  every asynchronous copy in or after a loop with barriers: the values of such a loop are
-  stated by an invariant of the author (RFC 0007), and none can yet speak of a tile that
-  copies staged.
+  the loop over the tiles of the kernel above; with the fetch running ahead `KM31`). It is
+  checked: no data race, no access to a cell of a copy in flight, complete warps. What the
+  rounds leave is not derived, as for every asynchronous copy in or after a loop with
+  barriers: the values of such a loop are stated by an invariant of the author (RFC 0007),
+  and none can yet speak of a tile that copies staged.
 - **The product in steps on a tile that a loop of copies fetched, in a body that is not
   cut** between the two: a register loaded from a cell that moves with the step, where a
   copy in a loop staged the cell, and a local that was loaded or may be assigned is declared
@@ -257,9 +354,9 @@ Of stage 3:
   the tile is what thread `w / 2` copied in iteration `w % 2` of its outer loop; a load is
   traced to the copy that staged its cell only where the iteration is a constant (`KC39`,
   `KM21`), not where it is computed from the row.
-- **A cut anywhere else**: at a barrier in a loop or under a condition, or in a kernel
-  without copies. The rounds of a loop with barriers are still one query each with all
-  that is before them.
+- **A cut anywhere else**: at a barrier under a condition, in a loop with barriers whose
+  iterations begin with no copy of a loop in flight, or in a kernel without copies. The
+  rounds of such a loop are still one query each with all that is before them.
 
 ## Not in this RFC
 

@@ -111,7 +111,7 @@ missing! {
     AsyncLongFlight "async-long-flight"
         "a copy that is in flight at the head of a loop iteration and that the iteration does not end"
     AsyncLoop "async-loop"
-        "copies issued in loops without barriers that are not `for v in lo..hi` loops whose variables all move the destination, or that are still in flight where a loop with barriers begins an iteration"
+        "copies issued in loops without barriers that are not `for v in lo..hi` loops whose variables all move the destination"
     AsyncKind "async-kind"
         "a copy whose destination is not a shared array of the kernel, or whose source is not a buffer argument"
     AsyncLoopForm "async-loop-form"

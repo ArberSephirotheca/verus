@@ -692,10 +692,6 @@ mod tests {
             "let mut i: u32 = 0; while i < 2 { cp_async(&s[2 * thread_idx() + i], &x[0]); i += 1; } cp_async_commit(); cp_async_wait(0);",
             "that is not `for v in lo..hi`",
         );
-        refused(
-            "for i in 0..2 { cp_async(&s[2 * thread_idx() + i], &x[0]); } cp_async_commit(); for t in 0..n { cp_async_wait(0); sync_threads(); }",
-            "still in flight where a loop with barriers begins an iteration",
-        );
         // in a loop with barriers a family that the iteration ends is accepted, also across
         // the barrier of the iteration
         let rounds = analysed(
@@ -710,6 +706,72 @@ mod tests {
             }",
         );
         assert!(rounds.inferred.protocol.families);
+        assert!(rounds.inferred.protocol.stretches.is_empty());
+    }
+
+    /// A pipelined fetch: the copies of a loop are in flight where a loop with barriers
+    /// begins an iteration. The iteration is verified in stretches, each a function that
+    /// every thread of the block calls.
+    #[test]
+    fn an_iteration_with_copies_of_a_loop_in_flight_is_verified_in_stretches() {
+        let pipelined = |acc: &str| {
+            analysed(&format!(
+                "kernel fn k(x: &Buf, n: u32) {{
+                    let s = shared_buf(64);
+                    let mut acc = {acc};
+                    for i in 0..2 {{ cp_async(&s[2 * thread_idx() + i], &x[2 * thread_idx() + i]); }}
+                    cp_async_commit();
+                    for t in 0..n {{
+                        cp_async_wait(0);
+                        sync_threads();
+                        acc = acc.wrapping_add(s[thread_idx()]);
+                        sync_threads();
+                        for i in 0..2 {{ cp_async(&s[2 * thread_idx() + i], &x[64 * (t + 1) + 2 * thread_idx() + i]); }}
+                        cp_async_commit();
+                    }}
+                    cp_async_wait(0);
+                }}"
+            ))
+        };
+        let a = pipelined("0u32");
+        let stretches = &a.inferred.protocol.stretches;
+        let names = |k: usize| -> Vec<String> {
+            stretches[k].params.iter().map(|(x, ty)| format!("{}: {}", x, ty)).collect()
+        };
+        // up to the first barrier; the load and the second barrier; the loop that issues
+        // the copies; the commit
+        assert_eq!(stretches.len(), 4);
+        // the variable of the loop around is an argument of each; a local, of the stretch
+        // that names it, which returns it if it assigns it
+        assert_eq!(names(0), ["t: u32"]);
+        assert_eq!(stretches[0].returns, None);
+        assert_eq!(names(1), ["t: u32", "acc: u32"]);
+        assert_eq!(stretches[1].returns.as_deref(), Some("u32"));
+        // a stretch requires the statement that the one before it ensures
+        let (ensured, required) = (&stretches[0].ensures, &stretches[1].requires);
+        assert!(!ensured.is_empty());
+        for e in ensured {
+            let r = e.replace("final(th__)", "old(th__)");
+            assert!(required.contains(&r), "{} not among {:?}", r, required);
+        }
+        let text = expand_analysed(&a).unwrap();
+        let text = quote::quote!(#(#text)*).to_string();
+        // the function is one that the whole block calls, and so it may hold a barrier
+        assert!(text.contains("# [verifier :: block (convergent)] fn stretch_0"), "{}", text);
+        assert!(text.contains("acc = self . stretch_1 (th__ , e__ , t , acc) ;"), "{}", text);
+        // the entry of the body has a name in it
+        assert!(
+            text.contains("let e__ : Ghost < State < Self > > = Ghost (old (th__) @) ;"),
+            "{}",
+            text
+        );
+        assert!(text.contains("e__ @ . at_entry (* self)"), "{}", text);
+        // the loop that issues the copies of the next iteration is verified on its own
+        assert!(text.contains("# [verifier :: loop_isolation (true)] while i < i__hi"), "{}", text);
+
+        // not cut where a stretch would take a local whose type its declaration does not show
+        let b = pipelined("0");
+        assert!(b.inferred.protocol.stretches.is_empty());
     }
 
     #[test]
