@@ -63,7 +63,9 @@ pub struct Mma {
 
 /// A cell that the thread of a multiply-accumulate loads a word from, in a block phase that
 /// is not the first, and the store of the block phase before that the cell has its value
-/// from: the one store to the buffer in that phase, by the thread whose index is the cell.
+/// from: the one store or asynchronous copy to the buffer in that phase whose index names a
+/// thread for the cell (a copy is the thread's store in the block phase of the wait that
+/// ends it).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Origin {
     pub buf: String,
@@ -71,10 +73,20 @@ pub struct Origin {
     pub index: Sym,
     /// The block phase of the store.
     pub bp: i128,
-    /// The write site of the store.
-    pub site: usize,
+    /// The write sites of the store: one, or those of the cells of a copy of 16 bytes in
+    /// the order of the cells.
+    pub sites: Vec<usize>,
+    /// Which of them stores to the cell, for the thread of the instruction: a constant, or
+    /// a value that depends on the lane (the four lanes of a group load the four cells of
+    /// one copy).
+    pub which: Sym,
     /// The thread that stores to the cell there.
     pub thread: Sym,
+    /// The iteration of each loop around the store in which it does, outermost first.
+    pub vars: Vec<i128>,
+    /// Of a copy: what the cell then holds, as one value for every lane (a cell of the
+    /// source that depends on `which`, or zero).
+    pub value: Option<Sym>,
 }
 
 /// A register that a loop accumulates into: `r = mma_bf16(r, a, b)` is a statement of the

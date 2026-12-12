@@ -260,6 +260,19 @@ impl Site {
     }
 }
 
+/// A copy of the body whose value the walk for values follows: what each of its cells
+/// carries, as a function of the thread that issues it and of the iterations around it.
+#[derive(Clone, Debug)]
+struct Copied {
+    /// The write sites of its cells, in the order of the cells.
+    sites: Vec<usize>,
+    /// Cell `k` carries cell `src_ix + k` of `src`,
+    src: String,
+    src_ix: Sym,
+    /// or zero where this does not hold (a copy with a source size).
+    take: Option<Sym>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Protocol {
     pub binders: Vec<Binder>,
@@ -1468,6 +1481,11 @@ struct Walker<'k> {
     flights: Vec<InFlight>,
     /// The two sites of every copy: the store, the load.
     copy_sites: Vec<(usize, usize)>,
+    /// Walk for values: the copies whose value is followed.
+    copied: Vec<Copied>,
+    /// Last walk: how many multiply-accumulates so far take a word from a cell that a
+    /// thread of the block stored in the block phase before (`mma::Mma::origins`).
+    staged_seen: usize,
     /// By the store site of a copy: where its flight ends, as cases over the site's own loop
     /// variables, each a condition and the block phase of the wait. The first that holds
     /// applies; if none does, no wait ends the copy.
@@ -2482,6 +2500,7 @@ impl<'k> Walker<'k> {
             proc_macro2::TokenStream::new(),
             proc_macro2::TokenStream::new(),
         );
+        let mut cell_sites: Vec<usize> = Vec::new();
         for k in 0..cells {
             let dst_ix = add(dst_val.sym.clone(), int(k));
             let src_ix = add(src_val.sym.clone(), int(k));
@@ -2502,6 +2521,7 @@ impl<'k> Walker<'k> {
             self.proto.sites[wr].until = Some(self.c.bp.clone());
             self.proto.sites[rd].until = Some(self.c.bp.clone());
             self.copy_sites.push((wr, rd));
+            cell_sites.push(wr);
             // what the copy carries: what a load of the source returns here, if that is a
             // value with a name, or zero where the copy does not take its source
             let loaded = Sym::Load(src.clone(), Box::new(src_ix.clone()));
@@ -2563,6 +2583,14 @@ impl<'k> Walker<'k> {
                     }
                 });
             }
+        }
+        if self.value_mode && self.read_only(&src) && (!fill || take_val.is_some()) {
+            self.copied.push(Copied {
+                sites: cell_sites,
+                src: src.clone(),
+                src_ix: src_val.sym.clone(),
+                take: take_val.as_ref().filter(|_| fill).map(|t| t.sym.clone()),
+            });
         }
         let fact = self.flights_fact(span);
         let (take, call): (proc_macro2::TokenStream, Expr) = match (cells, take_arg) {
@@ -3787,12 +3815,11 @@ impl<'k> Walker<'k> {
 
     /// Walk for values: the word `w` of a multiply-accumulate, with every cell in it that
     /// the thread loaded in a block phase after the first followed back to the store of the
-    /// block phase before that the cell has its value from, if that is found: the one store
-    /// to the buffer in that phase, outside every loop, at an index `e + thread_idx()`. The
-    /// cell is then what the thread with that index stored, which a lane can state of
-    /// another lane where it cannot state what the other lane found in memory. A cell
-    /// whose store is not found stays as it is, and the word is then not one that is
-    /// stated. `origins`: the cells followed back.
+    /// block phase before that the cell has its value from, if that is found. The cell is
+    /// then what the thread of that store stored, which a lane can state of another lane
+    /// where it cannot state what the other lane found in memory. A cell whose store is not
+    /// found stays as it is, and the word is then not one that is stated. `origins`: the
+    /// cells followed back.
     fn through_stores(&self, w: &Sym, origins: &RefCell<Vec<mma::Origin>>) -> Sym {
         w.replace(&|x| match x {
             Sym::At(buf, i, bp) => self.origin(buf, i, bp, origins),
@@ -3800,6 +3827,20 @@ impl<'k> Walker<'k> {
         })
     }
 
+    /// The store that cell `i` of `buf` has its value from when the block enters block phase
+    /// `bp`, and what it stored. It is a store of the block phase before, or an asynchronous
+    /// copy that a wait of that phase ended, and the only one of them whose index names a
+    /// thread for the cell:
+    ///
+    ///  - a store outside every loop at an index `e + thread_idx()` or `m * thread_idx() + e`;
+    ///  - a store in loops at an index `m * thread_idx() + a * v + e` (`sym::thread_and_iterations_of`);
+    ///  - a copy at such an index, of which the cell may be any of its cells: of a copy of
+    ///    16 bytes the four lanes of a group of a warp load one each
+    ///    (`sym::thread_iterations_and_cell_of`). The copy carries a cell of a buffer nobody
+    ///    stores to, or zero where it does not take its source.
+    ///
+    /// Nothing here is taken on trust: the body shows that the thread named executes the
+    /// store and is the only one that may store to the cell (`mma`).
     fn origin(
         &self,
         buf: &str,
@@ -3808,28 +3849,115 @@ impl<'k> Walker<'k> {
         origins: &RefCell<Vec<mma::Origin>>,
     ) -> Option<Sym> {
         let p = bp.as_int().filter(|p| *p >= 1)?;
-        let mut source: Vec<&Site> = Vec::new();
-        for s in self.proto.sites.iter().filter(|s| s.mode == Mode::Write && s.buf == buf) {
-            // (a store in a phase that is not a constant, a copy: not followed)
-            let at = s.bp.as_int().filter(|_| s.until.is_none())?;
-            if at == p - 1 {
-                source.push(s);
-            }
-        }
-        let [s] = source.as_slice() else { return None };
-        if !s.binders.is_empty() || s.maybe.is_some() {
+        // (a copy to the buffer that is in flight here: what its cell holds is not followed)
+        if self.flights.iter().any(|f| f.dst == buf) {
             return None;
         }
-        let thread = sym::thread_of(s.index.as_ref()?, i)?;
-        let stored = self.value_log.iter().find(|(site, _)| *site == s.id)?.1.as_ref()?;
-        let value = values::at_thread(&stored.sym, &thread);
-        let origin =
-            mma::Origin { buf: buf.to_string(), index: i.clone(), bp: p - 1, site: s.id, thread };
-        if !origins.borrow().contains(&origin) {
-            origins.borrow_mut().push(origin);
+        let mut there: Vec<&Site> = Vec::new();
+        for s in self.proto.sites.iter().filter(|s| s.mode == Mode::Write && s.buf == buf) {
+            // (a store in a phase that is not a constant: not followed)
+            let from = s.bp.as_int()?;
+            let at = match &s.until {
+                Some(until) => until.as_int()?,
+                None => from,
+            };
+            if at == p - 1 {
+                if s.maybe.is_some() {
+                    return None;
+                }
+                there.push(s);
+            }
+        }
+        // is the iteration one of its loop, as far as constant bounds say?
+        let inside = |binders: &[usize], iterations: &[i128]| {
+            binders.iter().zip(iterations).all(|(b, r)| {
+                let b = &self.proto.binders[*b];
+                b.lo.as_ref().and_then(|lo| lo.as_int()).is_none_or(|lo| lo <= *r)
+                    && b.hi.as_ref().and_then(|hi| hi.as_int()).is_none_or(|hi| *r < hi)
+            })
+        };
+        // what the store has for a thread and an iteration (the iterations are constants:
+        // the thread is put in after them)
+        let there_at = |s: &Site, x: &Sym, thread: &Sym, iterations: &[i128]| {
+            let x = x.replace(&|y| match y {
+                Sym::Var(v) => s.binders.iter().position(|b| b == v).map(|k| int(iterations[k])),
+                _ => None,
+            });
+            values::at_thread(&x, thread)
+        };
+        let mut named: Vec<mma::Origin> = Vec::new();
+        let mut values: Vec<Sym> = Vec::new();
+        for s in there {
+            let index = s.index.as_ref()?;
+            let (sites, thread, vars, which, value, copy) =
+                match self.copied.iter().find(|c| c.sites.contains(&s.id)) {
+                    // (a copy is looked at once, at its first cell)
+                    Some(c) if c.sites[0] != s.id => continue,
+                    Some(c) => {
+                        let cells = c.sites.len() as i128;
+                        let Some((thread, vars, which)) =
+                            sym::thread_iterations_and_cell_of(index, &s.binders, cells, i)
+                        else {
+                            continue;
+                        };
+                        // Not followed: a cell that moves with a loop of the load, and a
+                        // copy in a loop. The body of such a kernel verifies with too little
+                        // to spare: under one solver seed in six a trial exceeded ten times
+                        // the usual limit (RFC 0014). Either of the two alone is followed.
+                        if !vars.is_empty() && !i.vars().is_empty() {
+                            return None;
+                        }
+                        let from = add(there_at(s, &c.src_ix, &thread, &vars), which.clone());
+                        let loaded = Sym::Load(c.src.clone(), Box::new(from));
+                        let value = match &c.take {
+                            Some(take) => ite(there_at(s, take, &thread, &vars), loaded, int(0)),
+                            None => loaded,
+                        };
+                        (c.sites.clone(), thread, vars, which, value, true)
+                    }
+                    // (a copy whose value is not followed)
+                    None if s.until.is_some() => return None,
+                    None => {
+                        let (thread, vars) = if s.binders.is_empty() {
+                            match sym::thread_of(index, i) {
+                                Some(thread) => (thread, Vec::new()),
+                                None => continue,
+                            }
+                        } else {
+                            match sym::thread_and_iterations_of(index, &s.binders, i) {
+                                Some(found) => found,
+                                None => continue,
+                            }
+                        };
+                        let stored =
+                            self.value_log.iter().find(|(site, _)| *site == s.id)?.1.as_ref()?;
+                        let value = there_at(s, &stored.sym, &thread, &vars);
+                        (vec![s.id], thread, vars, int(0), value, false)
+                    }
+                };
+            if !inside(&s.binders, &vars) {
+                continue;
+            }
+            // (as the word will be printed: the body states the same text)
+            let (thread, value) = (simp(thread), simp(value));
+            named.push(mma::Origin {
+                buf: buf.to_string(),
+                index: i.clone(),
+                bp: p - 1,
+                sites,
+                which,
+                thread,
+                vars,
+                value: copy.then(|| value.clone()),
+            });
+            values.push(value);
+        }
+        let ([origin], [value]) = (named.as_slice(), values.as_slice()) else { return None };
+        if !origins.borrow().contains(origin) {
+            origins.borrow_mut().push(origin.clone());
         }
         // (what that thread stored may be a cell that it loaded)
-        Some(self.through_stores(&value, origins))
+        Some(self.through_stores(value, origins))
     }
 
     /// `mma_bf16(c, a, b)`: an event of the warp schedule, and the thread's fragment of the
@@ -3984,28 +4112,64 @@ impl<'k> Walker<'k> {
         // store, and it is the only one that may store to the cell (the kernel's race proof).
         let (mut left, mut stored) =
             (proc_macro2::TokenStream::new(), proc_macro2::TokenStream::new());
-        for o in &origins {
+        if !origins.is_empty() {
+            self.staged_seen += 1;
+        }
+        for (j, o) in origins.iter().enumerate() {
             let b = Ident::new(&o.buf, span);
-            let (wr, alone) = (
-                Ident::new(&format!("wr_{}", o.site), span),
-                Ident::new(&format!("alone_{}", o.site), span),
-            );
             let cell = parse_expr(&self.body_text(&o.index), span, &mut self.errors);
             let thread = parse_expr(&self.body_text(&o.thread), span, &mut self.errors);
             let bp = proc_macro2::Literal::i128_unsuffixed(o.bp);
+            let first = &self.proto.sites[o.sites[0]];
+            let copy = first.until.is_some();
             let msg = format!(
-                "the kernel inference takes what the thread loaded from `{}` for this multiply-accumulate to be what a thread of the block stored there in the block phase before (the store at line {}); that there is such a thread and that it executes that store could not be shown",
+                "the kernel inference takes what the thread loaded from `{}` for this multiply-accumulate to be what a thread of the block stored there in the block phase before (the {} at line {}); that there is such a thread and that it executes that {} could not be shown",
                 o.buf,
-                self.proto.sites[o.site].span.start().line
+                if copy { "copy" } else { "store" },
+                first.span.start().line,
+                if copy { "copy" } else { "store" },
             );
             left.extend(quote::quote_spanned! {span=>
                 #th.left_phase(Ghost(#bp as nat), Ghost(self.#b.id()), Ghost(#cell));
             });
+            // Where a copy left the cell: the kernel's lemma for this word (`mma_K_from_J`).
+            if o.value.is_some() {
+                let from = Ident::new(&format!("mma_{}_from_{}", id, j), span);
+                // (an accumulator: the lemma is about one iteration)
+                let at = match &looped {
+                    Some(acc) => {
+                        let v = self.proto.binders[acc.binder].exec.clone();
+                        quote::quote_spanned! {span=> , (#v as int) }
+                    }
+                    None => proc_macro2::TokenStream::new(),
+                };
+                stored.extend(quote::quote_spanned! {span=>
+                    self.#from(#l, #t #at);
+                });
+                continue;
+            }
+            let vars: Vec<proc_macro2::Literal> =
+                o.vars.iter().map(|r| proc_macro2::Literal::i128_unsuffixed(*r)).collect();
+            let site = o.sites[0];
+            let (wr, wr_at, held) = (
+                Ident::new(&format!("wr_{}", site), span),
+                Ident::new(&format!("wr_{}_at", site), span),
+                Ident::new(&format!("held_{}", site), span),
+            );
+            // the iteration of a store in a loop, by name: the footprint asks for one
+            let iteration = if vars.is_empty() {
+                proc_macro2::TokenStream::new()
+            } else {
+                quote::quote_spanned! {span=>
+                    #[verifier::custom_err(#msg)]
+                    assert(0 <= #thread && self.#wr_at(#l, (#thread) as nat #(, #vars)*));
+                }
+            };
             stored.extend(quote::quote_spanned! {span=>
+                #iteration
                 #[verifier::custom_err(#msg)]
                 assert(0 <= #thread && self.#wr(#l, 0, #bp as nat, 0, (#thread) as nat, self.#b.id(), #cell));
-                assert(self.wr(#l, 0, #bp as nat, 0, (#thread) as nat, self.#b.id(), #cell));
-                self.#alone(#l, (#thread) as nat, #bp as nat, #cell);
+                self.#held(#l, (#thread) as nat, #bp as nat, #cell #(, #vars)*);
             });
         }
         let (hints, kept) = match &said {
@@ -5631,7 +5795,9 @@ impl<'k> Walker<'k> {
             },
             regs,
         };
+        let (staged_before, block_barriers) = (self.staged_seen, levels.block);
         let Some(head) = self.counted(&mut f.body, counted, levels, span) else { return };
+        let staged = self.staged_seen > staged_before && !block_barriers;
         let crossing = self.loop_flights.take();
         let kept = std::mem::take(&mut self.kept_out);
         let accs = std::mem::take(&mut self.accs_out);
@@ -5786,9 +5952,12 @@ impl<'k> Walker<'k> {
         let (mut flights_at_end, mut flights_after) =
             (proc_macro2::TokenStream::new(), proc_macro2::TokenStream::new());
         // A loop that issues copies and stores nothing, in a kernel with values: the handle
-        // changes in it and what the thread has stored does not.
+        // changes in it and what the thread has stored does not. The same of a loop with a
+        // multiply-accumulate on a cell that was staged in the block phase before: a load
+        // of the cell in a later iteration returns what the cell held at the entry of the
+        // phase because the thread has still not stored to it.
         let mut stores_before = proc_macro2::TokenStream::new();
-        if let (Some(_), Some(_), None) = (&crossing, &self.plan, &head) {
+        if ((crossing.is_some() && head.is_none()) || staged) && self.plan.is_some() {
             let mut stored = Stored::default();
             stored.visit_block(&f.body);
             if stored.0.is_empty() {
@@ -6497,6 +6666,8 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         copies,
         flights: Vec::new(),
         copy_sites: Vec::new(),
+        copied: Vec::new(),
+        staged_seen: 0,
         ends: HashMap::new(),
         cond_depth: 0,
         flat_loops: 0,
