@@ -1,6 +1,10 @@
 // tensor/looped.rs with a host that claims the element after three rounds. The loop runs
 // four: the launch says of the cell what the accumulator holds at the last value of the
 // loop variable, and the host's claim does not follow from it.
+// The claim is stated in a lemma of its own, and fails there. Stated in the host it is
+// rejected as well, but the solver may then use up its limit before it gives up (between 1
+// and 39 units under seven seeds, against a limit of 10), and the case would end in one
+// message or the other.
 // PTX: mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32, four times. No twin, as tensor/tile.rs.
 use crate::gpu::*;
 use vstd::prelude::*;
@@ -61,6 +65,17 @@ proof fn element_9_3(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, n: nat)
     }
 }
 
+/// The claim of one round less: what the register holds after the four rounds of the kernel
+/// is said to be what three rounds leave.
+proof fn one_round_less(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32)
+    ensures
+        rounds::mma_0_acc(qm, km, 4, 5, 3) == after(qm, km, 3),
+{
+    element_9_3(qm, km, 4);
+    element_9_3(qm, km, 3);
+    assert(rounds::mma_0_acc(qm, km, 4, 5, 3) == after(qm, km, 3));  //~ ERROR[msg:assertion failed]
+}
+
 pub fn host() {
     let mut dev = Device::new();
     let q = dev.alloc(128);
@@ -73,10 +88,9 @@ pub fn host() {
     let ghost qm = |i: int| before.mem(q.id(), i);
     let ghost km = |i: int| before.mem(kt.id(), i);
     proof {
-        element_9_3(qm, km, 4);
-        element_9_3(qm, km, 3);
+        one_round_less(qm, km);
     }
-    assert(r == after(qm, km, 3));  //~ ERROR[msg:assertion failed]
+    assert(r == after(qm, km, 3));
 }
 
 } // verus!

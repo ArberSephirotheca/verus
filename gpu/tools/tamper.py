@@ -433,15 +433,36 @@ EXPERIMENTS = [
              1),
             ("assert (0 <= (31int - (th__@.tid as int)) && self.wr_1(mma_l__12, 0, 0 as nat, 0, ((31int - (th__@.tid "
              "as int))) as nat, self.sq.id(), (31int - (th__@.tid as int))));", "assert (true);", 1),
-            ("assert (self.wr(mma_l__12, 0, 0 as nat, 0, ((31int - (th__@.tid as int))) as nat, self.sq.id(), (31int - "
-             "(th__@.tid as int)))); self.alone_1(mma_l__12, ((31int - (th__@.tid as int))) as nat, 0 as nat, (31int - "
-             "(th__@.tid as int)));", "", 1),
+            ("self.held_1(mma_l__12, ((31int - (th__@.tid as int))) as nat, 0 as nat, (31int - (th__@.tid as int)));",
+             "", 1),
             ("assert forall | s__: nat | s__ < 10 implies th__@.mma_ok(th__@.lane(), s__, #[trigger] "
              "mma_word(mma_c__12, mma_a__12, mma_b__12, s__)) by {}", "", 1),
             ("ensures staged::mma_0_d(qm, km, cm, 0, 1, 3) == mma_bf16_elem(1, 3, row(qm, 0, 1), row(km, 0, 3), "
              "f32_of_bits(cm((1 * 8 + 3) as int)),), {", "ensures true, {", 1),
             ("assert (Seq::new(16, | k: int | staged::mma_0_a(qm, km, cm, 0, 1, k)) =~= row(qm, 0, 1));", "", 1),
             ("assert (r == mma_bf16_elem(1, 3, row(qm, 0, 1), row(km, 0, 3), 3.0f32));", "assert (true);", 1),
+        ],
+        "operand-inv",
+    ),
+    (
+        "mma-tile-zeros-as-ones",
+        "tensor/tile_copied.rs",
+        "a row of the tile that the copies did not read (source size 0) is declared to hold ones, not "
+        "zeros, in the second register of A: the kernel's function of the lanes' words says so, and with it "
+        "the condition on every lane's words, the lemma of the launch and its postcondition; the proof in "
+        "the body that the lane's words are the declared ones is left out, and the host claims nothing "
+        "of a row of zeros",
+        [
+            ("{ ((8int * ((tid__ as int) / 4int)) + 64int) } else { 0int }))) as int) } else { 0int })) as u32 } "
+             "else if slot__ == 2 {",
+             "{ ((8int * ((tid__ as int) / 4int)) + 64int) } else { 0int }))) as int) } else { 1int })) as u32 } "
+             "else if slot__ == 2 {", 1),
+            ("assert forall | s__: nat | s__ < 10 implies th__@.mma_ok(th__@.lane(), s__, #[trigger] "
+             "mma_word(mma_c__11, mma_a__11, mma_b__11, s__)) by {}", "", 1),
+            ("ensures tile::mma_0_d(qm, km, cm, 9, 0, 12, 3) == mma_bf16_elem(12, 3, zeros(), row(km, 0, 3), "
+             "f32_of_bits(cm((12 * 8 + 3) as int)),), {", "ensures true, {", 1),
+            ("assert (Seq::new(16, | k: int | tile::mma_0_a(qm, km, cm, 9, 0, 12, k)) =~= zeros());", "", 1),
+            ("assert (z == mma_bf16_elem(12, 3, zeros(), row(km, 0, 3), 5.0f32));", "assert (true);", 1),
         ],
         "operand-inv",
     ),

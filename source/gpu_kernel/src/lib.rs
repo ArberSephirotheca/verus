@@ -2397,12 +2397,12 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         let (text, errors) = expansion(&src);
         assert!(errors.is_empty(), "{:?}", errors);
         let text = squeezed(&text);
-        let site = o.site;
+        let site = o.sites[0];
         for part in [
             "th__.left_phase(Ghost(0asnat),Ghost(self.sq.id()),Ghost((31int-(th__@.tidasint))));"
                 .to_string(),
             format!("self.wr_{site}(mma_l__"),
-            format!("self.alone_{site}(mma_l__"),
+            format!("self.held_{site}(mma_l__"),
         ] {
             assert!(text.contains(&part), "{} is not in {}", part, text);
         }
@@ -2422,6 +2422,141 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         ] {
             assert_ne!(stated(stage, load), Some(true), "{}", stage);
         }
+    }
+
+    #[test]
+    fn a_word_from_a_cell_that_a_copy_staged_is_what_the_copy_carried() {
+        // A tile of sixteen rows of eight cells in shared memory: `fetch` stages it with
+        // copies, and after the barrier the lanes load their registers of A from it.
+        let tile = |fetch: &str, first: &str| {
+            format!(
+                "kernel fn tile(q: &Buf, kt: &Buf, c: &Buf<f32>, s: &Buf<f32>, rows: u32) {{
+                    let sq = shared_buf(128);
+                    {fetch}
+                    cp_async_commit();
+                    cp_async_wait(0);
+                    sync_threads();
+                    let g = thread_idx() / 4;
+                    let t = thread_idx() % 4;
+                    let a = [{first}, sq[(g + 8) * 8 + t], sq[g * 8 + t + 4], sq[(g + 8) * 8 + t + 4]];
+                    let b = [kt[g * 8 + t], kt[g * 8 + t + 4]];
+                    let acc = [c[g * 8 + 2 * t], c[g * 8 + 2 * t + 1], c[(g + 8) * 8 + 2 * t], c[(g + 8) * 8 + 2 * t + 1]];
+                    let d = mma_bf16(acc, a, b);
+                    s[g * 8 + 2 * t] = d[0];
+                }}"
+            )
+        };
+        // one copy of 16 bytes for each thread, half a row, zeros beyond the rows of `q`
+        let one = "cp_async16_zfill(&sq[4 * thread_idx()], &q[4 * thread_idx()], thread_idx() / 2 < rows);";
+        let src = tile(one, "sq[g * 8 + t]");
+        let a = analysed(&src);
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let m = &plan.mmas[0];
+        let words = m.words.as_ref().expect("what the lanes supply is stated");
+        assert_eq!(m.origins.len(), 4);
+        // The second register is of row `g + 8`: of thread `2 * (g + 8)`, and which of the
+        // four cells of its copy depends on the lane.
+        let o = &m.origins[1];
+        assert_eq!((o.buf.as_str(), o.bp, o.sites.len()), ("sq", 0, 4));
+        assert_eq!(text(&a, &o.thread), "((2int * ((tid as int) / 4int)) + 16int)");
+        assert_eq!(text(&a, &o.which), "((tid as int) % 4int)");
+        assert!(o.vars.is_empty() && o.value.is_some());
+        // the word is a cell of `q`, or zero
+        let word = text(&a, &words[1]);
+        assert!(
+            word.contains("l.run.grid().stable(q.id(), ") && word.ends_with("else { 0int })"),
+            "{}",
+            word
+        );
+        // the body asks the kernel's lemma for each cell, and has five times the usual limit
+        let (text_, errors) = expansion(&src);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text_ = squeezed(&text_);
+        for part in [
+            "pubprooffnmma_0_from_1(&self,l:Launch,tid:nat)",
+            "self.mma_0_from_1(mma_l__",
+            "self.held_0(l,(((2int*((tidasint)/4int))+16int))asnat,0,",
+            "#[verifier::rlimit(50)]",
+        ] {
+            assert!(text_.contains(part), "{} is not in {}", part, text_);
+        }
+        // a row fetched by its thread in a loop of two copies: the second half of row
+        // `g + 8` is of thread `g + 8` in iteration 1
+        let looped = "if thread_idx() < 16 { for k in 0..2 { cp_async16_zfill(&sq[8 * thread_idx() + 4 * k], &q[8 * thread_idx() + 4 * k], thread_idx() < rows); } }";
+        let a = analysed(&tile(looped, "sq[g * 8 + t]"));
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let o = &plan.mmas[0].origins[3];
+        assert_eq!(text(&a, &o.thread), "(((tid as int) / 4int) + 8int)");
+        assert_eq!(o.vars, vec![1]);
+        // Not stated: a register from a cell that is not a lane's place in a copy, and a
+        // tile of single cells that the lanes of a group do not all find.
+        let stated = |fetch: &str, first: &str| {
+            let a = analysed(&tile(fetch, first));
+            a.inferred.values.as_ref().ok().map(|p| p.mmas[0].words.is_some())
+        };
+        assert_eq!(stated(one, "sq[g * 8 + t]"), Some(true));
+        assert_ne!(stated(one, "sq[g * 8 + 2 * t]"), Some(true));
+        assert_ne!(
+            stated("cp_async(&sq[8 * thread_idx()], &q[thread_idx()]);", "sq[g * 8 + t]"),
+            Some(true)
+        );
+        // The product in a loop over the two halves of a tile of 32 columns. The cell of a
+        // register is another in every iteration: the lemma is about one iteration, and the
+        // loop keeps what the stores of the thread are (the barrier before it emptied them).
+        let halves = "kernel fn tile(q: &Buf, kt: &Buf, s: &Buf<f32>, rows: u32) {
+            let sq = shared_buf(256);
+            let inside = thread_idx() / 2 < rows;
+            cp_async16_zfill(&sq[8 * thread_idx()], &q[if inside { 8 * thread_idx() } else { 0 }], inside);
+            cp_async16_zfill(&sq[8 * thread_idx() + 4], &q[if inside { 8 * thread_idx() + 4 } else { 0 }], inside);
+            cp_async_commit();
+            cp_async_wait(0);
+            sync_threads();
+            let g = thread_idx() / 4;
+            let t = thread_idx() % 4;
+            let mut d = [0.0; 4];
+            for i in 0..2 {
+                let a = [sq[g * 16 + i * 8 + t], sq[(g + 8) * 16 + i * 8 + t], sq[g * 16 + i * 8 + t + 4], sq[(g + 8) * 16 + i * 8 + t + 4]];
+                let b = [kt[i * 64 + g * 8 + t], kt[i * 64 + g * 8 + t + 4]];
+                d = mma_bf16(d, a, b);
+            }
+            s[g * 8 + 2 * t] = d[0];
+        }";
+        let a = analysed(halves);
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let m = &plan.mmas[0];
+        assert!(m.acc.is_some() && m.words.is_some());
+        // the second half of row `g + 8` in iteration `i` is of thread `2 * (g + 8) + i`
+        let o = &m.origins[3];
+        assert_eq!(
+            text(&a, &o.thread),
+            "(((i_0 as int) + (2int * ((tid as int) / 4int))) + 16int)"
+        );
+        assert_eq!(text(&a, &o.which), "((tid as int) % 4int)");
+        let (text_, errors) = expansion(halves);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text_ = squeezed(&text_);
+        for part in [
+            "pubprooffnmma_0_from_3(&self,l:Launch,tid:nat,i_0:int)requiresl.wf(),self.pre(l),tid<l.bdim,0int<=i_0,i_0<2int,",
+            ",(iasint));assertforall|s__:nat|",
+            ",th__.stores()==st__",
+        ] {
+            assert!(text_.contains(part), "{} is not in {}", part, text_);
+        }
+        // Not stated: the same product on a tile that a loop of copies fetched. (A cell
+        // that moves with the loop of the load and a copy in a loop: the proof has too
+        // little to spare. The kernel is checked, and its values are not followed.)
+        let two = "cp_async16_zfill(&sq[8 * thread_idx()], &q[if inside { 8 * thread_idx() } else { 0 }], inside);
+            cp_async16_zfill(&sq[8 * thread_idx() + 4], &q[if inside { 8 * thread_idx() + 4 } else { 0 }], inside);";
+        assert_eq!(halves.matches(two).count(), 1);
+        let fetched = halves.replace(
+            two,
+            "for h in 0..2 { cp_async16_zfill(&sq[8 * thread_idx() + 4 * h], &q[if inside { 8 * thread_idx() + 4 * h } else { 0 }], inside); }",
+        );
+        let a = analysed(&fetched);
+        assert!(!a.inferred.values.as_ref().is_ok_and(|p| p.mmas[0].words.is_some()));
+        let (text_, errors) = expansion(&fetched);
+        assert!(errors.is_empty(), "{:?}", errors);
+        assert!(!squeezed(&text_).contains("mma_0_from_"));
     }
 
     #[test]

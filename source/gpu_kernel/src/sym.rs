@@ -913,6 +913,24 @@ pub fn thread_and_iterations_of(
     vars: &[usize],
     target: &Sym,
 ) -> Option<(Sym, Vec<i128>)> {
+    let (thread, iterations, cell) = thread_iterations_and_cell_of(index, vars, 1, target)?;
+    (cell == Sym::Int(0)).then_some((thread, iterations))
+}
+
+/// The same for a store to `cells` cells in a row of which `index` is the first (the four
+/// cells of a copy of 16 bytes): the thread, the iterations, and which of the cells is
+/// `target`. The smallest of the constants is then at least `cells`. Of `target - rest`, one
+/// part that is not a multiple of `m` may be written as `e % n` for a constant `n`: with what
+/// is left of the constant it is the cell, if that stays below `cells` whatever `e` is. (So
+/// the cell may depend on the thread that asks, as the word of a lane of a warp does on the
+/// lane. That the thread and the iterations named store to the cell is for the caller to
+/// show.)
+pub fn thread_iterations_and_cell_of(
+    index: &Sym,
+    vars: &[usize],
+    cells: i128,
+    target: &Sym,
+) -> Option<(Sym, Vec<i128>, Sym)> {
     let mut l = lin(index);
     let m = l.terms.remove(&Sym::Tid)?;
     let mut steps: Vec<(usize, i128)> = Vec::new();
@@ -934,6 +952,9 @@ pub fn thread_and_iterations_of(
         }
         above = *a;
     }
+    if !(0 < cells && cells <= above) {
+        return None;
+    }
     let d = lin(&sub(target.clone(), rest));
     let mut thread = Lin::konst(d.konst.div_euclid(m));
     let mut left = d.konst.rem_euclid(m);
@@ -942,16 +963,27 @@ pub fn thread_and_iterations_of(
         iterations[*k] = left.div_euclid(*a);
         left = left.rem_euclid(*a);
     }
-    if left != 0 {
+    // the cell: what is left of the constant, and at most one part `e % n`
+    let mut cell = Lin::konst(left);
+    let mut most = left;
+    let mut part = false;
+    for (atom, c) in d.terms {
+        if c % m == 0 {
+            thread.terms.insert(atom, c / m);
+            continue;
+        }
+        let below = match &atom {
+            Sym::Mod(_, n) if c == 1 && !part => n.as_int().filter(|n| *n > 0)?,
+            _ => return None,
+        };
+        part = true;
+        most += below - 1;
+        cell.terms.insert(atom, 1);
+    }
+    if most >= cells {
         return None;
     }
-    for (atom, c) in d.terms {
-        if c % m != 0 {
-            return None;
-        }
-        thread.terms.insert(atom, c / m);
-    }
-    Some((thread.into_sym(), iterations))
+    Some((thread.into_sym(), iterations, cell.into_sym()))
 }
 
 /// The integer `c` if `index` is `c * v + rest` for the loop variable `v`, with a `rest` that
@@ -1720,6 +1752,56 @@ mod tests {
         // steps that do not nest (the thread's is not the largest): nothing is named
         let index = add(mul(Sym::Tid, int(4)), mul(r.clone(), int(8)));
         assert_eq!(thread_and_iterations_of(&index, &[0], &mul(w, int(4))), None);
+    }
+
+    #[test]
+    fn a_cell_names_which_cell_of_a_copy_of_sixteen_bytes_it_is() {
+        // a lane of a warp loads the word of its group and of its place in the group:
+        // 8 * (tid / 4) + tid % 4, and a row is two copies of four cells
+        let lane = add(
+            mul(Sym::Div(Box::new(Sym::Tid), Box::new(int(4))), int(8)),
+            Sym::Mod(Box::new(Sym::Tid), Box::new(int(4))),
+        );
+        let group = Sym::Div(Box::new(Sym::Tid), Box::new(int(4)));
+        let place = Sym::Mod(Box::new(Sym::Tid), Box::new(int(4)));
+        // one copy for each thread, s[4 * tid ..]: the row is of threads 2 * g and 2 * g + 1
+        let index = mul(Sym::Tid, int(4));
+        assert_eq!(
+            thread_iterations_and_cell_of(&index, &[], 4, &lane),
+            Some((mul(group.clone(), int(2)), vec![], place.clone()))
+        );
+        assert_eq!(
+            thread_iterations_and_cell_of(&index, &[], 4, &add(lane.clone(), int(4))),
+            Some((add(mul(group.clone(), int(2)), int(1)), vec![], place.clone()))
+        );
+        // two copies for each thread in a loop, s[8 * tid + 4 * r ..]: the second half of
+        // the row is of iteration 1, and row g + 8 of thread g + 8
+        let index = add(mul(Sym::Tid, int(8)), mul(Sym::Var(0), int(4)));
+        assert_eq!(
+            thread_iterations_and_cell_of(&index, &[0], 4, &add(lane.clone(), int(68))),
+            Some((add(group.clone(), int(8)), vec![1], place.clone()))
+        );
+        // a constant cell of the copy
+        assert_eq!(
+            thread_iterations_and_cell_of(&index, &[0], 4, &add(mul(Sym::Tid, int(8)), int(6))),
+            Some((Sym::Tid, vec![1], int(2)))
+        );
+        // a place that may be beyond the copy (tid % 8 in a copy of four cells), a store of
+        // one cell, and a part that is no remainder: nothing is named
+        let wide = add(
+            mul(Sym::Div(Box::new(Sym::Tid), Box::new(int(4))), int(8)),
+            Sym::Mod(Box::new(Sym::Tid), Box::new(int(8))),
+        );
+        assert_eq!(thread_iterations_and_cell_of(&index, &[0], 4, &wide), None);
+        assert_eq!(thread_iterations_and_cell_of(&index, &[0], 1, &lane), None);
+        assert_eq!(thread_and_iterations_of(&index, &[0], &lane), None);
+        assert_eq!(
+            thread_iterations_and_cell_of(&index, &[0], 4, &add(lane, Sym::Param("n".into()))),
+            None
+        );
+        // the loop's step is smaller than the copy: nothing is named
+        let index = add(mul(Sym::Tid, int(8)), mul(Sym::Var(0), int(2)));
+        assert_eq!(thread_iterations_and_cell_of(&index, &[0], 4, &mul(Sym::Tid, int(8))), None);
     }
 
     #[test]

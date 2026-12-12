@@ -521,6 +521,38 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                     }
                 }
             });
+            // The same thread's store is what the cell holds when the block phase is over:
+            // the model's `step`, the race proof and the promise of the phase, in one
+            // lemma, so that a proof that needs the cell asks one question.
+            let held = format_ident!("held_{}", s.site);
+            let is_this = if proto.sites[s.site].until.is_some() || !vars.is_empty() {
+                em.parse(&format!(
+                    "self.wr_{k}_at(l, tid{call_vars}) && bp == {bp} && i == {idx}",
+                    k = s.site,
+                    bp = em.spec(&s.bp, None),
+                    idx = em.spec(&s.index, None)
+                ))
+            } else {
+                em.parse("true")
+            };
+            value_fns.push(quote! {
+                /// When that block phase is over, the cell holds what the thread stored there.
+                pub proof fn #held(&self, l: Launch, tid: nat, bp: nat, i: int #(, #var_idents: int)*)
+                    requires
+                        l.wf(),
+                        self.pre(l),
+                        tid < l.bdim,
+                        self.#wr_k(l, 0, bp, 0, tid, self.#b.id(), i),
+                        #is_this,
+                        step(*self, l, 0, bp, self.#b.id(), i),
+                    ensures
+                        l.run.at(self.#b.id(), i, 0, (bp + 1) as nat) == self.#val(l, tid #(, #var_idents)*),
+                {
+                    self.#alone(l, tid, bp, i);
+                    assert(self.wr(l, 0, bp, 0, tid, self.#b.id(), i));
+                    assert(self.mine(l, tid, bp, self.#b.id(), i, l.run.at(self.#b.id(), i, 0, (bp + 1) as nat)));
+                }
+            });
             mine_clauses.push(if proto.sites[s.site].until.is_some() && vars.is_empty() {
                 // an asynchronous copy is the thread's store in the block phase of the wait
                 // that ends it; before, its cell is declared and holds anything
@@ -881,6 +913,74 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                     }
                 });
             }
+            // What a cell that a word was loaded from holds where an asynchronous copy of the
+            // block phase before left it (`mma::Origin::value`): the thread of the copy
+            // executes it and is alone with the cell (`held_K`). A lemma of its own, so that
+            // the cases over the cells of a copy of 16 bytes are not cases of the body's proof.
+            for (j, o) in m.origins.iter().enumerate() {
+                let Some(value) = &o.value else { continue };
+                let from = format_ident!("mma_{}_from_{}", m.id, j);
+                let b = format_ident!("{}", o.buf);
+                let (cell, thread, which) =
+                    (em.spec(&o.index, None), em.spec(&o.thread, None), em.spec(&o.which, None));
+                let vars: String = o.vars.iter().map(|r| format!(", {}", r)).collect();
+                let bp = proc_macro2::Literal::i128_unsuffixed(o.bp);
+                let line = proto.sites[o.sites[0]].span.start().line;
+                let msg = format!(
+                    "the kernel inference takes what the thread loaded from `{}` for this multiply-accumulate to be what a thread of the block stored there in the block phase before (the copy at line {}); that there is such a thread and that it executes that copy could not be shown",
+                    o.buf, line
+                );
+                let mut cases = String::new();
+                for (k, site) in o.sites.iter().enumerate() {
+                    if o.which.as_int().is_some_and(|w| w != k as i128) {
+                        continue;
+                    }
+                    // (the iteration by name first: the footprint asks for one)
+                    let steps = format!(
+                        "#[verifier::custom_err({msg:?})] assert(0 <= {thread} && self.wr_{site}_at(l, ({thread}) as nat{vars})); #[verifier::custom_err({msg:?})] assert(self.wr_{site}(l, 0, {bp}, 0, ({thread}) as nat, self.{buf}.id(), {cell})); self.held_{site}(l, ({thread}) as nat, {bp}, {cell}{vars});",
+                        bp = o.bp,
+                        buf = o.buf
+                    );
+                    cases.push_str(&match o.which.as_int() {
+                        Some(_) => steps,
+                        None => format!("if {which} == {k} {{ {steps} }} "),
+                    });
+                }
+                let proof = em.parse(&format!("{{ {cases} }}"));
+                let proof = crate::infer::respan(quote!(#proof), m.span);
+                let when: Vec<Expr> =
+                    m.guards.iter().map(|g| em.parse(&em.spec(g, None))).collect();
+                let (cell, value) = (em.parse(&cell), em.parse(&em.spec(value, None)));
+                let doc = format!(
+                    " What the cell of `{}` that thread `tid` loads a word of this instruction from holds when the block has left the block phase of the copy at line {}: what that copy carried.",
+                    o.buf, line
+                );
+                // (an accumulator: the cell may be another in every iteration, and the lemma
+                // is about one iteration)
+                let (iteration, within) = match &m.acc {
+                    Some(acc) => {
+                        let v = format_ident!("{}", proto.binders[acc.binder].name);
+                        let lo = em.parse(&em.spec(&acc.lo, None));
+                        let end = em.parse(&em.spec(&acc.end, None));
+                        (quote!(, #v: int), quote!(#lo <= #v, #v < #end,))
+                    }
+                    None => (quote!(), quote!()),
+                };
+                mma_fns.push(quote! {
+                    #[doc = #doc]
+                    pub proof fn #from(&self, l: Launch, tid: nat #iteration)
+                        requires
+                            l.wf(),
+                            self.pre(l),
+                            tid < l.bdim,
+                            #within
+                            #(#when,)*
+                            step(*self, l, 0, #bp, self.#b.id(), #cell),
+                        ensures
+                            (l.run.at(self.#b.id(), #cell, 0, (#bp + 1) as nat) as int) == #value,
+                    #proof
+                });
+            }
             let (prefix, args) = sig.prefix();
             let prefix = sym::expand(&prefix, &args, &names);
             let guards: Vec<String> = m.guards.iter().map(|g| sym::verus(g, &names)).collect();
@@ -1078,7 +1178,21 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
     // The body of a kernel with a family of copies is one query with a statement about the
     // copies in flight at every step of the loop: it gets three times the usual limit. (The
     // trial kernels of RFC 0014 verify under every solver seed tried at 8, some not at 6.)
-    let budget = if proto.families { quote!(#[verifier::rlimit(30)]) } else { quote!() };
+    // One with a multiply-accumulate on what copies staged gets five times the limit: every
+    // step after the wait is checked with what the model says of the copies before it.
+    // (Under six seeds those trial kernels took at most 6 with one copy for a thread, and
+    // at most 17 with a loop of copies or with the product in a loop.)
+    let on_copies = inferred
+        .values
+        .as_ref()
+        .is_ok_and(|plan| plan.mmas.iter().any(|m| m.origins.iter().any(|o| o.value.is_some())));
+    let budget = if on_copies {
+        quote!(#[verifier::rlimit(50)])
+    } else if proto.families {
+        quote!(#[verifier::rlimit(30)])
+    } else {
+        quote!()
+    };
     let _ = Span::call_site();
     let out = quote! {
         #(#attrs)*
