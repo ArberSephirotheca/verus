@@ -689,10 +689,6 @@ mod tests {
             "to a cell that does not depend on `i`",
         );
         refused(
-            "for i in 0..2 { for j in 0..2 { cp_async(&s[4 * thread_idx() + 2 * i + j], &x[0]); } } cp_async_commit(); cp_async_wait(0);",
-            "in two nested loops without barriers",
-        );
-        refused(
             "let mut i: u32 = 0; while i < 2 { cp_async(&s[2 * thread_idx() + i], &x[0]); i += 1; } cp_async_commit(); cp_async_wait(0);",
             "that is not `for v in lo..hi`",
         );
@@ -2595,7 +2591,7 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         // product (`the_body_is_cut_at_a_barrier_where_no_copy_is_in_flight`). Where it
         // cannot be cut, the two are not stated together: the proof has too little to
         // spare. The kernel is then checked, and its values are not followed.
-        assert_eq!(a.inferred.cuts.len(), 1);
+        assert_eq!(a.inferred.cuts.iter().filter(|c| c.barrier).count(), 1);
         let uncut = fetched
             .replace(
                 "let sq = shared_buf(256);",
@@ -2687,6 +2683,109 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         );
         // not cut: the barrier is the last statement of the body
         assert_eq!(cuts(&kernel("", fetch, "")), vec![]);
+    }
+
+    #[test]
+    fn the_copies_of_a_loop_are_cut_off_where_they_are_issued_and_where_they_land() {
+        let fetched = |before: &str, fetch: &str, cell: &str| {
+            format!(
+                "kernel fn k(x: &Buf, out: &Buf, n: u32) requires block_dim() <= 8 {{
+                    let s = shared_buf(64);
+                    {before}
+                    {fetch}
+                    cp_async_commit();
+                    cp_async_wait(0);
+                    sync_threads();
+                    out[thread_idx()] = s[{cell}];
+                }}"
+            )
+        };
+        let cuts = |src: &str| {
+            analysed(src).inferred.cuts.iter().map(|c| (c.at, c.barrier)).collect::<Vec<_>>()
+        };
+        let kernel = |before: &str, fetch: &str| {
+            fetched(before, fetch, "2 * ((thread_idx() + 1) % block_dim()) + 1")
+        };
+        let row = "for i in 0..2 { cp_async(&s[2 * thread_idx() + i], &x[2 * thread_idx() + i]); }";
+        // After the loop, after the wait, after the barrier: three functions, each beginning
+        // with a call of the one before.
+        let src = kernel("", row);
+        assert_eq!(cuts(&src), vec![(1, false), (3, false), (4, true)]);
+        let (text, errors) = expansion(&src);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text = squeezed(&text);
+        for part in [
+            // where the copies are issued: the thread has stored nothing, and the copies of
+            // the loop are in flight
+            "wpc:(0int)asnat,..old(th__)@}),final(th__).stores()==Map::<(nat,int),u32>::empty(),forall|d__:(nat,int)|#![triggerfinal(th__).flights().contains_key(d__)]final(th__).flights().contains_key(d__)==>((exists|i_0__q:int|#![triggerself.wr_0_at(final(th__)@.launch,final(th__)@.tid,(i_0__qasint))]",
+            // where they land: they are the stores of the thread, and none is in flight
+            "..old(th__)@}),forall|d__:(nat,int)|#![triggerfinal(th__).stores().contains_key(d__)]final(th__).stores().contains_key(d__)==>((exists|i_0__q:int|#![triggerself.wr_0_at(final(th__)@.launch,final(th__)@.tid,(i_0__qasint))]",
+            "forall|i_0__q:int|#![triggerself.wr_0_at(final(th__)@.launch,final(th__)@.tid,(i_0__qasint))]self.wr_0_at(final(th__)@.launch,final(th__)@.tid,(i_0__qasint))==>final(th__).stores().contains_key(",
+            "final(th__).flights()==Map::<(nat,int),Flight>::empty(),opens_invariantsnone{letx=self.x;letout=self.out;letn=self.n;lets=self.s;self.body_until_0(th__);",
+            "self.body_until_1(th__);",
+            "lets=self.s;self.body_until_2(th__);",
+        ] {
+            assert!(text.contains(part), "{} is not in {}", part, text);
+        }
+        // the loop may be under a condition
+        assert_eq!(
+            cuts(&kernel("", &format!("if thread_idx() < 4 {{ {} }}", row))),
+            vec![(1, false), (3, false), (4, true)]
+        );
+        // A barrier that the copies of a loop cross: what is in flight is said again of the
+        // thread after it, which is the same thread of the same launch.
+        let late = src.replace("cp_async_commit();", "cp_async_commit(); sync_threads();");
+        assert_eq!(cuts(&late), vec![(1, false), (4, false), (5, true)]);
+        let (text, errors) = expansion(&late);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text = squeezed(&text);
+        let part = "th__.sync_threads();proof{assert(th__@.launch==launch__";
+        assert!(text.contains(part), "{} is not in {}", part, text);
+        // Only at the barrier: the thread stored something else before, or has a copy in
+        // flight that is not one of a loop (what it carries is known where it is issued).
+        assert_eq!(cuts(&kernel("s[32 + thread_idx()] = 1;", row)), vec![(5, true)]);
+        assert_eq!(cuts(&kernel("cp_async(&s[32 + thread_idx()], &x[0]);", row)), vec![(5, true)]);
+        // Two nested loops: the same three cuts. A copy of 16 bytes in them is issued
+        // through a function that states the model's rule as a frame.
+        let nested = fetched(
+            "",
+            "for i in 0..2 { for j in 0..2 { cp_async16(&s[16 * thread_idx() + 8 * i + 4 * j], &x[16 * thread_idx() + 8 * i + 4 * j]); } }",
+            "16 * ((thread_idx() + 1) % block_dim()) + 13",
+        );
+        let a = analysed(&nested);
+        assert!(a.inferred.protocol.families && a.inferred.protocol.framed);
+        assert!(a.inferred.values.is_ok(), "the values are followed");
+        assert_eq!(cuts(&nested), vec![(1, false), (3, false), (4, true)]);
+        let (text, errors) = expansion(&nested);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text = squeezed(&text);
+        for part in [
+            "fncopy16__(&self,dst:&Buf,i:u32,src:&Buf,j:u32,take:bool,th__:&mutThread<Self>)->(v:Ghost<Seq<u32>>)requires#![verifier::custom_err(\"async-declared:",
+            "#![verifier::custom_err(\"async-in-flight:accesstoacellofacopyofthisthreadthatisinflight\")]old(th__).clear_of_flights(dst.id(),i+3,src.id(),j+3),ensures",
+            "forall|d__:(nat,int)|#[trigger]old(th__).flights().contains_key(d__)==>final(th__).flights().contains_key(d__)&&final(th__).flights()[d__]==old(th__).flights()[d__],",
+            "{dst.cp_async16(i,src,j,take,th__)}",
+            "=self.copy16__(s,dst__",
+        ] {
+            assert!(text.contains(part), "{} is not in {}", part, text);
+        }
+        // in one loop, and for a copy of one cell, the model's function is called
+        let one = analysed(&kernel(
+            "",
+            "for i in 0..2 { cp_async16(&s[8 * thread_idx() + 4 * i], &x[8 * thread_idx() + 4 * i]); }",
+        ));
+        assert!(!one.inferred.protocol.framed);
+        let cells = analysed(&fetched(
+            "",
+            "for i in 0..2 { for j in 0..2 { cp_async(&s[4 * thread_idx() + 2 * i + j], &x[4 * thread_idx() + 2 * i + j]); } }",
+            "4 * ((thread_idx() + 1) % block_dim()) + 3",
+        ));
+        assert!(cells.inferred.protocol.families && !cells.inferred.protocol.framed);
+        assert!(cells.inferred.values.is_ok(), "the values are followed");
+        // a plain store in two nested loops is followed as before: not to its values
+        let stores = analysed(
+            "kernel fn k(n: u32, y: &Buf) { for i in 0..n { for j in 0..4 { y[4 * i + j] = 1; } } }",
+        );
+        assert!(stores.inferred.values.is_err());
     }
 
     #[test]

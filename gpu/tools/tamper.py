@@ -221,6 +221,19 @@ EXPERIMENTS = [
         "async-footprint",
     ),
     (
+        "nested-copy-asks-nothing",
+        "copies/fetch_nested_same_group.rs",
+        "in two nested loops a copy of 16 bytes is issued through a function of the expansion that repeats "
+        "the model's preconditions; the function no longer asks that the four cells are clear of the "
+        "thread's copies in flight, so the second copy to the same cells passes at its call, and the "
+        "function's own call of the model's rule does not",
+        [
+            ("old(th__).clear_of_flights(dst.id(), i + %d, src.id(), j + %d)," % (k, k), "true,", 1)
+            for k in range(4)
+        ],
+        "async-in-flight",
+    ),
+    (
         "round-adds-two",
         "values/rounds.rs",
         "a kernel that adds 1 in every round is said to add 2, consistently: the value of the store of a "

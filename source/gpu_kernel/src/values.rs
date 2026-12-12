@@ -682,34 +682,34 @@ pub fn plan(
                 ));
             }
         };
-        match flat.as_slice() {
-            [] => {}
-            [b] => {
-                let binder = &proto.binders[*b];
-                if !binder.plain || binder.lo.is_none() || binder.hi.is_none() {
-                    return Err(NotFollowed::new(
-                        Kind::StoreInLoop,
-                        format!(
-                            "a store to `{}` inside a loop that is not `for v in lo..hi` with known bounds",
-                            s.buf
-                        ),
-                    ));
-                }
-                let coeff = s.index.as_ref().and_then(|ix| sym::var_coeff(ix, *b));
-                if coeff.is_none() {
-                    return Err(NotFollowed::new(
-                        Kind::StoreInLoop,
-                        format!(
-                            "a store to `{}` inside a loop, at an index that is not `c * v + e` for the loop variable `v` and a constant `c`",
-                            s.buf
-                        ),
-                    ));
-                }
-            }
-            _ => {
+        // (a plain store in two nested loops: what the thread has stored where the walk is,
+        // which the invariants of the loops have to say, is worked out for one loop; of a
+        // copy they say what is in flight, for any number of loops)
+        if flat.len() > 1 && s.until.is_none() {
+            return Err(NotFollowed::new(
+                Kind::StoreInLoop,
+                format!("a store to `{}` inside nested loops", s.buf),
+            ));
+        }
+        for b in &flat {
+            let binder = &proto.binders[*b];
+            if !binder.plain || binder.lo.is_none() || binder.hi.is_none() {
                 return Err(NotFollowed::new(
                     Kind::StoreInLoop,
-                    format!("a store to `{}` inside nested loops", s.buf),
+                    format!(
+                        "a store to `{}` inside a loop that is not `for v in lo..hi` with known bounds",
+                        s.buf
+                    ),
+                ));
+            }
+            let coeff = s.index.as_ref().and_then(|ix| sym::var_coeff(ix, *b));
+            if coeff.is_none() {
+                return Err(NotFollowed::new(
+                    Kind::StoreInLoop,
+                    format!(
+                        "a store to `{}` inside a loop, at an index that is not `c * v + e` for the loop variable `v` and a constant `c`",
+                        s.buf
+                    ),
                 ));
             }
         }
