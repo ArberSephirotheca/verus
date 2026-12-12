@@ -272,6 +272,8 @@ pub(crate) fn at_thread(v: &Sym, thread: &Sym) -> Sym {
 
 struct Resolver<'a> {
     stores: &'a [Store],
+    /// The bounds of every loop variable of the protocol.
+    bounds: &'a [(Option<Sym>, Option<Sym>)],
     is_param: &'a dyn Fn(&str) -> bool,
     steps: Vec<Step>,
     conds: Vec<Sym>,
@@ -356,70 +358,105 @@ impl Resolver<'_> {
                         }
                         Sym::Mem(buf.clone(), Box::new(i))
                     }
-                    Some((s, at)) => {
-                        // Several stores of a thread in that block phase (the four cells of a
-                        // copy of 16 bytes are such): the one whose index names a thread for
-                        // this cell, if it is the only one and every other is, for that
-                        // thread, another cell by a constant.
+                    Some((_, at)) => {
+                        // The stores of that block phase (several of a thread are stores to
+                        // different cells: the four cells of a copy of 16 bytes are such).
+                        // The one whose index names a thread for this cell, and for a store
+                        // in a loop an iteration of the loop.
                         let there: Vec<&Store> = to_buf
                             .iter()
                             .filter(|(_, _, a)| *a == at)
                             .map(|(s, _, _)| *s)
                             .collect();
-                        let s = if there.len() > 1 {
-                            let named: Vec<&Store> = there
-                                .iter()
-                                .copied()
-                                .filter(|s| {
-                                    s.binders.is_empty() && sym::thread_of(&s.index, &i).is_some()
-                                })
-                                .collect();
-                            let apart = |a: &Store, b: &Store| {
-                                sym::const_diff(&a.index, &b.index).is_some_and(|d| d != 0)
-                            };
-                            match named.as_slice() {
-                                [one]
-                                    if there
-                                        .iter()
-                                        .all(|o| o.site == one.site || apart(o, one)) =>
-                                {
-                                    *one
+                        let mut named: Vec<(&Store, Sym, Vec<(usize, Sym)>)> = Vec::new();
+                        for s in &there {
+                            if s.binders.is_empty() {
+                                if let Some(w) = sym::thread_of(&s.index, &i) {
+                                    named.push((*s, w, Vec::new()));
                                 }
-                                _ => {
-                                    return Err(NotFollowed::new(
-                                        Kind::LoadOrigin,
-                                        format!(
-                                            "a load from `{}` after several stores of a thread to it in one block phase (which of them stored to the cell is not found: the index of the load is not the index of one of them for some thread, with the others a constant away)",
-                                            buf
-                                        ),
+                            } else if s.round.is_none() {
+                                let Some((w, rs)) =
+                                    sym::thread_and_iterations_of(&s.index, &s.binders, &i)
+                                else {
+                                    continue;
+                                };
+                                // iterations of the loops, as far as the bounds say
+                                let rs: Vec<Sym> = rs.into_iter().map(int).collect();
+                                let mut inside = true;
+                                for (b, r) in s.binders.iter().zip(&rs) {
+                                    let (lo, hi) = self.bounds[*b].clone();
+                                    let conds = [
+                                        lo.map(|lo| simp(cmp(CmpOp::Le, lo, r.clone()))),
+                                        hi.map(|hi| simp(cmp(CmpOp::Lt, r.clone(), hi))),
+                                    ];
+                                    inside &=
+                                        conds.iter().flatten().all(|c| *c != Sym::Bool(false));
+                                }
+                                if inside {
+                                    named.push((
+                                        *s,
+                                        w,
+                                        s.binders.iter().copied().zip(rs).collect(),
                                     ));
                                 }
                             }
-                        } else {
-                            s
-                        };
-                        if !s.binders.is_empty() {
-                            return Err(NotFollowed::new(
-                                Kind::LoadOrigin,
-                                format!(
-                                    "a load from `{}` after a store to it in a loop (which iteration of which thread stored to the cell is not worked out yet)",
-                                    buf
-                                ),
-                            ));
                         }
-                        let Some(w) = sym::thread_of(&s.index, &i) else {
-                            return Err(NotFollowed::new(
-                                Kind::LoadOrigin,
-                                format!(
-                                    "a load from `{}`: the thread that stored to the cell is not found (the index of the store is not `e + thread_idx()`, nor `m * thread_idx() + e` with the load written as `m * w + e`)",
-                                    buf
-                                ),
-                            ));
+                        let in_loop = there.iter().any(|s| !s.binders.is_empty());
+                        let (s, w, iterations) = match named.as_slice() {
+                            [one] => one.clone(),
+                            _ if there.len() > 1 => {
+                                return Err(NotFollowed::new(
+                                    Kind::LoadOrigin,
+                                    format!(
+                                        "a load from `{}` after several stores of a thread to it in one block phase (which of them stored to the cell is not found: the index of the load is not the index of one of them for some thread, with the others a constant away)",
+                                        buf
+                                    ),
+                                ));
+                            }
+                            _ if in_loop => {
+                                return Err(NotFollowed::new(
+                                    Kind::LoadOrigin,
+                                    format!(
+                                        "a load from `{}` after a store to it in a loop (which iteration of which thread stored to the cell is not found: the index of the store is not `m * thread_idx() + a * v + e` for the loop variable `v` and constants `a < m`, with the load written as `m * w + c` for a constant `c`)",
+                                        buf
+                                    ),
+                                ));
+                            }
+                            _ => {
+                                return Err(NotFollowed::new(
+                                    Kind::LoadOrigin,
+                                    format!(
+                                        "a load from `{}`: the thread that stored to the cell is not found (the index of the store is not `e + thread_idx()`, nor `m * thread_idx() + e` with the load written as `m * w + e`)",
+                                        buf
+                                    ),
+                                ));
+                            }
+                        };
+                        // what the store has for that thread and that iteration
+                        let there_at = |x: &Sym| {
+                            let x = x.replace(&|y| match y {
+                                Sym::Var(v) => {
+                                    iterations.iter().find(|(b, _)| b == v).map(|(_, r)| r.clone())
+                                }
+                                _ => None,
+                            });
+                            at_thread(&x, &w)
                         };
                         self.cond(cmp(CmpOp::Le, int(0), w.clone()));
                         self.cond(cmp(CmpOp::Lt, w.clone(), Sym::Bdim));
+                        for (b, r) in &iterations {
+                            let (lo, hi) = self.bounds[*b].clone();
+                            if let Some(lo) = lo {
+                                let lo = self.host(&there_at(&lo))?;
+                                self.cond(cmp(CmpOp::Le, lo, r.clone()));
+                            }
+                            if let Some(hi) = hi {
+                                let hi = self.host(&there_at(&hi))?;
+                                self.cond(cmp(CmpOp::Lt, r.clone(), hi));
+                            }
+                        }
                         for g in &s.guards {
-                            let g = self.host(&at_thread(g, &w))?;
+                            let g = self.host(&there_at(g))?;
                             self.cond(g);
                         }
                         self.step(Step::Stored {
@@ -428,12 +465,12 @@ impl Resolver<'_> {
                             bp: int(at),
                             thread: w.clone(),
                             index: i.clone(),
-                            vars: Vec::new(),
+                            vars: iterations.iter().map(|(_, r)| r.clone()).collect(),
                         });
                         for q in (at + 1)..p {
                             self.step(Step::Kept { buf: buf.clone(), bp: q, index: i.clone() });
                         }
-                        return self.value(&s.value, &w);
+                        return self.host(&there_at(&s.value));
                     }
                 }
             }
@@ -807,15 +844,29 @@ pub fn plan(
                 _ => o.from != o.bp || from != bp || o.bp == bp,
             }
         };
-        // Several stores of a thread in one block phase are followed if they are outside
-        // every loop and their indices differ by a constant: they are stores to different
-        // cells, and the promise of the phase is one for each (RFC 0012).
+        // Several stores of a thread in one block phase are followed if their indices
+        // differ by a constant and they are outside every loop, or in the same loops without
+        // barriers with an index that no number of iterations moves by that constant (it is
+        // not a multiple of what the steps of the index have in common): they are stores to
+        // different cells, also of two iterations, and the promise of the phase is one for
+        // each (RFC 0012; the four cells of a copy of 16 bytes, RFC 0014). Two copies are
+        // such stores if they are in flight over the same block phases.
         let apart = |o: &Store| -> bool {
-            o.binders.is_empty()
-                && s.binders.is_empty()
-                && o.from == o.bp
-                && from == bp
-                && matches!(sym::const_diff(&o.index, &index), Some(d) if d != 0)
+            let Some(d) = sym::const_diff(&o.index, &index).filter(|d| *d != 0) else {
+                return false;
+            };
+            if o.from != from || o.bp != bp {
+                return false;
+            }
+            if o.binders != s.binders || o.round.is_some() || round.is_some() {
+                return false;
+            }
+            let mut common = 0i128;
+            for b in &s.binders {
+                let Some(c) = sym::var_coeff(&index, *b) else { return false };
+                common = gcd(common, c);
+            }
+            s.binders.is_empty() || d % common != 0
         };
         if stores.iter().any(|o| same_phase(o) && !apart(o)) {
             return Err(NotFollowed::new(
@@ -871,6 +922,8 @@ pub fn plan(
     // A kernel without a loop with barriers is followed only if that is derived for every
     // such store. With such a loop the kernel is followed for the promises of its phases,
     // and what is not derived is left to an `ensures`.
+    let bounds: Vec<(Option<Sym>, Option<Sym>)> =
+        proto.binders.iter().map(|b| (b.lo.clone(), b.hi.clone())).collect();
     let derive = |k: usize, s: &Store| -> Result<Output, NotFollowed> {
         // (the other stores to the buffer in the same block phase are to other cells: above)
         if stores.iter().any(|o| o.buf == s.buf && (o.bp != s.bp || o.from != s.from)) {
@@ -897,6 +950,7 @@ pub fn plan(
         }
         let mut r = Resolver {
             stores: &stores,
+            bounds: &bounds,
             is_param: &is_param,
             steps: Vec::new(),
             conds: Vec::new(),
@@ -978,6 +1032,14 @@ impl Case {
         };
         simp(at_thread(&x, &self.thread))
     }
+}
+
+fn gcd(a: i128, b: i128) -> i128 {
+    let (mut a, mut b) = (a.abs(), b.abs());
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
 }
 
 /// The thread that a condition of the store names: `thread_idx() == e`.
@@ -1308,7 +1370,7 @@ mod tests {
             ),
             (
                 "load-origin",
-                "a load from `s` after a store to it in a loop (which iteration of which thread stored to the cell is not worked out yet)",
+                "a load from `s` after a store to it in a loop (which iteration of which thread stored to the cell is not found: the index of the store is not `m * thread_idx() + a * v + e` for the loop variable `v` and constants `a < m`, with the load written as `m * w + c` for a constant `c`)",
                 "kernel fn k(y: &Buf) {
                     let s = shared_buf(64);
                     for j in 0..4 { s[4 * thread_idx() + j] = j; }
@@ -1473,6 +1535,7 @@ mod tests {
         // a load in a block phase that is not a constant, when a value is followed back
         let mut r = Resolver {
             stores: &[],
+            bounds: &[],
             is_param: &|_| true,
             steps: Vec::new(),
             conds: Vec::new(),

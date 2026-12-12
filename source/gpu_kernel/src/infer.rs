@@ -44,6 +44,19 @@
 //! (`Sym::Ite`), not of where it is. A copy of 16 bytes (`cp_async16`, `cp_async16_zfill`)
 //! is four copies, of the cells from `i` and from `j`: eight sites, four copies in flight.
 //!
+//! A copy issued in a `for v in lo..hi` loop without barriers is a family (RFC 0014): one
+//! record that leaves `v` open (`InFlight::over`) and stands for the copy of every
+//! iteration that has issued it. In the loop those are the iterations before the one the
+//! walk is in, found by a walk ahead over a copy of the body; after it, all of them. The
+//! statement about the copies in flight then has two halves: a cell with a copy in flight
+//! is the cell of one of these iterations, and each of these iterations has its copy in
+//! flight, to that cell, from that source, with that value (`Walker::flights_text`; the
+//! site's `wr_K_at` says that an iteration issues the copy, and is the trigger of both).
+//! After the wait each copy of the family is a store of the thread, of the value the copy
+//! carried. The body of such a kernel is given a larger limit for the solver
+//! (`Protocol::families`). Refused: a family in two nested loops, and one that is in flight
+//! where a loop with barriers begins an iteration.
+//!
 //! Floats (RFC 0011; `Walker::float`). A cell of a buffer of `f32` cells is loaded
 //! through `uint_as_float` and stored through `float_as_uint`; an operation on floats is
 //! rewritten to the model's function of its name (`a + b` to `f_add(a, b)`), whose result
@@ -258,6 +271,8 @@ pub struct Protocol {
     pub quiet: BTreeSet<String>,
     /// The kernel has an operation on asynchronous copies (`Protocol::async_copies`).
     pub async_copies: bool,
+    /// The kernel issues copies in a loop without barriers (a family, RFC 0014).
+    pub families: bool,
     /// The multiply-accumulates of the tensor cores, in the order of the walk.
     pub mmas: Vec<Mma>,
 }
@@ -1275,9 +1290,36 @@ struct InFlight {
     via: Via,
     /// In flight at the head of the loop iteration the walk is in: the iteration is to end it.
     head: bool,
+    /// A family of copies (RFC 0014): the variables of the loops without barriers around
+    /// the issue that this record leaves open, outermost first. The record is then one copy
+    /// for every iteration of those loops that has issued it.
+    over: Vec<Open>,
+    /// The loop variables of its two sites (`Site::binders`), the store's and the load's.
+    vars: (Vec<usize>, Vec<usize>),
+}
+
+/// A loop variable that a family of copies leaves open (`InFlight::over`).
+#[derive(Clone, Debug, PartialEq)]
+struct Open {
+    b: usize,
+    /// The loop is over, so every iteration of it has issued its copy. Otherwise the walk
+    /// is in the loop, and the iterations before the one it is in have.
+    all: bool,
+    /// The variable's name in the generated specification functions (`Binder::name`): a
+    /// record made by a walk ahead may be printed before the walk has met the loop.
+    name: String,
 }
 
 impl InFlight {
+    /// The copies that the iterations of the loop with variable `b` (named `name`) issue
+    /// as this one: those of every iteration (`all`), or of the iterations before the one
+    /// the walk is in.
+    fn bound(&self, b: usize, all: bool, name: &str) -> InFlight {
+        let mut f = self.clone();
+        f.over.insert(0, Open { b, all, name: name.to_string() });
+        f
+    }
+
     /// The copy as seen from where the loop variable `b` of its issue is `by`.
     fn at_var(&self, b: usize, by: &Sym) -> InFlight {
         let mut f = self.clone();
@@ -1311,8 +1353,44 @@ impl InFlight {
     }
 }
 
-/// What `Walker::counted` finds for a loop with barriers and copy operations, for the caller
-/// that writes the loop.
+/// A copy in flight, or a family of them, as specification text (`Walker::flight_text`).
+struct FlightText {
+    /// The variables a family leaves open, declared: empty for one copy.
+    decls: String,
+    /// `wr_K_at(..)` of the iteration that issued the copy: the trigger of a family.
+    trigger: String,
+    /// `rd_K_at(..)` of the same iteration.
+    source: String,
+    /// When the copy is in flight.
+    when: String,
+    /// The cell it lands in, as a key of `Thread::flights`.
+    cell: String,
+    /// The cell it reads, as two arguments, and its group.
+    src: String,
+    group: String,
+    /// A family in a kernel with values: what a copy carries (`val_K(..)`).
+    value: Option<String>,
+}
+
+impl FlightText {
+    /// What is known of the copy in flight to its cell.
+    fn known(&self) -> String {
+        let mut out = format!(
+            "Self::flight_is__({th}.flights()[{}], {}, {})",
+            self.cell,
+            self.src,
+            self.group,
+            th = TH
+        );
+        if let Some(v) = &self.value {
+            out.push_str(&format!(" && {}.flights()[{}].value == {}", TH, self.cell, v));
+        }
+        out
+    }
+}
+
+/// What `Walker::counted` finds for a loop with copy operations, for the caller that writes
+/// the loop.
 #[derive(Clone)]
 struct LoopFlights {
     /// The copies in flight at the head of an iteration, as invariants.
@@ -1632,19 +1710,20 @@ impl<'k> Walker<'k> {
 
     /// Names for printing a value inside the kernel body.
     fn body_text(&self, s: &Sym) -> String {
+        let binders = &self.proto.binders;
+        self.body_text_with(s, &|v: usize| binders[v].exec.to_string())
+    }
+
+    /// The same, with the loop variables under the names `var` gives them.
+    fn body_text_with(&self, s: &Sym, var: &dyn Fn(usize) -> String) -> String {
         s.walk(&mut |x| {
             if x.is_load() {
                 self.printed.borrow_mut().insert(x.clone());
             }
         });
-        let binders = &self.proto.binders;
-        let var = |v: usize| binders[v].exec.to_string();
         let launch = format!("{}@.launch", TH);
         let tid = format!("{}@.tid", TH);
-        sym::verus(
-            s,
-            &Names { launch: &launch, tid: &tid, warp: None, var: &var, param_prefix: "self." },
-        )
+        sym::verus(s, &Names { launch: &launch, tid: &tid, warp: None, var, param_prefix: "self." })
     }
 
     fn lower_bound(&self, v: usize) -> Option<Sym> {
@@ -2011,39 +2090,124 @@ impl<'k> Walker<'k> {
 
     // ---- asynchronous copies -----------------------------------------------------------
 
+    /// A copy in flight as specification text, with the loop variables of the walk under the
+    /// names `var` gives them. For a family, the variables it leaves open have names of
+    /// their own (`decls`) and `when` says that an iteration has issued its copy: it is one
+    /// of the loop's and the conditions of the copy hold (`wr_K_at`), and it is before the
+    /// one the walk is in if the loop is not over.
+    fn flight_text(&self, f: &InFlight, var: &dyn Fn(usize) -> String) -> FlightText {
+        let name = |b: usize| match f.over.iter().find(|o| o.b == b) {
+            Some(o) => format!("{}__q", o.name),
+            None => var(b),
+        };
+        let text = |s: &Sym| self.body_text_with(s, &name);
+        // the iteration that issued the copy, for the specification functions of a site
+        let at = |mode: &str, site: usize, vars: &[usize]| -> String {
+            let args: String = vars
+                .iter()
+                .map(|b| {
+                    let v =
+                        f.at.iter()
+                            .find(|(x, _)| x == b)
+                            .map(|(_, s)| s.clone())
+                            .unwrap_or(Sym::Var(*b));
+                    format!(", {}", text(&v))
+                })
+                .collect();
+            format!("self.{}_{}_at({th}@.launch, {th}@.tid{})", mode, site, args, th = TH)
+        };
+        let issued = at("wr", f.wr, &f.vars.0);
+        let mut when: Vec<String> = Vec::new();
+        if !f.over.is_empty() {
+            when.push(issued.clone());
+            for o in &f.over {
+                if !o.all {
+                    when.push(format!(
+                        "{} < {}",
+                        name(o.b),
+                        self.body_text_with(&Sym::Var(o.b), var)
+                    ));
+                }
+            }
+        }
+        when.extend(f.guards.iter().map(&text));
+        let cell = format!("(self.{}.id(), {})", f.dst, text(&f.dst_ix));
+        let group = match f.group {
+            None => "None::<nat>".to_string(),
+            Some(k) => format!("Some({}nat)", k),
+        };
+        // a family in a kernel with values: what a copy carries is what the thread's store
+        // of it stores (of one copy, the model's rule for the wait says it)
+        let followed = match &self.plan {
+            Some(plan) => !f.over.is_empty() && plan.stores.iter().any(|s| s.site == f.wr),
+            None => false,
+        };
+        let value = followed.then(|| {
+            issued.replacen(&format!("self.wr_{}_at(", f.wr), &format!("self.val_{}(", f.wr), 1)
+        });
+        FlightText {
+            decls: f
+                .over
+                .iter()
+                .map(|o| format!("{}: int", name(o.b)))
+                .collect::<Vec<_>>()
+                .join(", "),
+            trigger: issued,
+            source: at("rd", f.rd, &f.vars.1),
+            when: if when.is_empty() { "true".to_string() } else { when.join(" && ") },
+            cell,
+            src: format!("self.{}.id(), {}", f.src, text(&f.src_ix)),
+            group,
+            value,
+        }
+    }
+
     /// The copies `flights` as specification text: when a copy is in flight to cell `d__`
-    /// (a disjunction), and what is known of each.
+    /// (a disjunction), what is known of each, and whether the disjunction is said to be
+    /// exactly the cells with a copy in flight (`true`) or to hold of every such cell
+    /// (`false`). With a family among them it is the second, and each fact says in addition
+    /// that its copy is in flight. That is the same statement, in a form in which a
+    /// quantifier over the iterations of a family is never something to refute for a cell.
     fn flights_text(
         &self,
         flights: &[InFlight],
-        text: &dyn Fn(&Sym) -> String,
-    ) -> (String, Vec<String>) {
+        var: &dyn Fn(usize) -> String,
+    ) -> (String, Vec<String>, bool) {
+        let exact = flights.iter().all(|f| f.over.is_empty());
         let mut cells = Vec::new();
         let mut facts = Vec::new();
         for f in flights {
-            let when = if f.guards.is_empty() {
-                "true".to_string()
+            let t = self.flight_text(f, var);
+            let known = if exact {
+                t.known()
             } else {
-                f.guards.iter().map(text).collect::<Vec<_>>().join(" && ")
+                format!("{}.flights().contains_key({}) && {}", TH, t.cell, t.known())
             };
-            let cell = format!("(self.{}.id(), {})", f.dst, text(&f.dst_ix));
-            cells.push(format!("({} && d__ == {})", when, cell));
-            let group = match f.group {
-                None => "None::<nat>".to_string(),
-                Some(k) => format!("Some({}nat)", k),
-            };
-            facts.push(format!(
-                "({}) ==> Self::flight_is__({}.flights()[{}], self.{}.id(), {}, {})",
-                when,
-                TH,
-                cell,
-                f.src,
-                text(&f.src_ix),
-                group
-            ));
+            if t.decls.is_empty() {
+                cells.push(format!("({} && d__ == {})", t.when, t.cell));
+                facts.push(format!("({}) ==> {}", t.when, known));
+            } else {
+                cells.push(format!(
+                    "(exists|{}| #![trigger {}] {} && d__ == {})",
+                    t.decls, t.trigger, t.when, t.cell
+                ));
+                facts.push(format!(
+                    "forall|{}| #![trigger {}] {} ==> {}",
+                    t.decls, t.trigger, t.when, known
+                ));
+            }
         }
         let domain = if cells.is_empty() { "false".to_string() } else { cells.join(" || ") };
-        (domain, facts)
+        (domain, facts, exact)
+    }
+
+    /// The statement about the cells with a copy in flight, as a loop invariant.
+    fn flights_invariant(domain: &str, exact: bool) -> String {
+        format!(
+            "forall|d__: (nat, int)| #![trigger {th}.flights().contains_key(d__)] {th}.flights().contains_key(d__) {} ({domain})",
+            if exact { "<==>" } else { "==>" },
+            th = TH
+        )
     }
 
     /// A proof that the copies in flight are the ones `flights_text` printed.
@@ -2051,6 +2215,7 @@ impl<'k> Walker<'k> {
         &mut self,
         domain: &str,
         facts: &[String],
+        exact: bool,
         none: bool,
         span: Span,
     ) -> proc_macro2::TokenStream {
@@ -2070,7 +2235,8 @@ impl<'k> Walker<'k> {
         // (in a block: on its own the statement does not parse as an expression)
         let cells = parse_expr(
             &format!(
-                "{{ assert forall|d__: (nat, int)| #[trigger] {th}.flights().contains_key(d__) <==> ({domain}) by {{}} }}",
+                "{{ assert forall|d__: (nat, int)| #[trigger] {th}.flights().contains_key(d__) {} ({domain}) by {{}} }}",
+                if exact { "<==>" } else { "implies" },
                 th = TH
             ),
             span,
@@ -2091,11 +2257,14 @@ impl<'k> Walker<'k> {
             return proc_macro2::TokenStream::new();
         }
         let flights = self.flights.clone();
-        let (domain, facts) = {
-            let text = |s: &Sym| self.body_text(s);
-            self.flights_text(&flights, &text)
-        };
-        self.flights_proof(&domain, &facts, flights.is_empty(), span)
+        let (domain, facts, exact) = self.flights_text(&flights, &self.exec_names());
+        self.flights_proof(&domain, &facts, exact, flights.is_empty(), span)
+    }
+
+    /// The loop variables under the names they have in the kernel body.
+    fn exec_names(&self) -> impl Fn(usize) -> String + use<> {
+        let names: Vec<String> = self.proto.binders.iter().map(|b| b.exec.to_string()).collect();
+        move |v: usize| names[v].clone()
     }
 
     /// Before a block barrier: for each copy in flight, where its two cells are in the
@@ -2105,34 +2274,17 @@ impl<'k> Walker<'k> {
         let flights = self.flights.clone();
         let mut out = proc_macro2::TokenStream::new();
         for f in &flights {
-            let when = if f.guards.is_empty() {
-                "true".to_string()
+            let t = self.flight_text(f, &self.exec_names());
+            let shown = if t.decls.is_empty() {
+                format!("if {} {{ assert({}); assert({}); }}", t.when, t.trigger, t.source)
             } else {
-                f.guards.iter().map(|g| self.body_text(g)).collect::<Vec<_>>().join(" && ")
+                // a family: an iteration that has issued its copy is one of the source's site
+                format!(
+                    "{{ assert forall|{}| #![trigger {}] {} implies {} by {{}} }}",
+                    t.decls, t.trigger, t.when, t.source
+                )
             };
-            let mut shown = String::new();
-            for id in [f.wr, f.rd] {
-                let site = &self.proto.sites[id];
-                let vars: String = site
-                    .binders
-                    .iter()
-                    .map(|b| {
-                        let v =
-                            f.at.iter()
-                                .find(|(x, _)| x == b)
-                                .map(|(_, s)| s.clone())
-                                .unwrap_or(Sym::Var(*b));
-                        format!(", {}", self.body_text(&v))
-                    })
-                    .collect();
-                shown.push_str(&format!(
-                    "assert(self.{}_at({th}@.launch, {th}@.tid{})); ",
-                    site.fn_name(),
-                    vars,
-                    th = TH
-                ));
-            }
-            let stmt = parse_expr(&format!("if {} {{ {} }}", when, shown), span, &mut self.errors);
+            let stmt = parse_expr(&shown, span, &mut self.errors);
             out.extend(quote::quote_spanned! {span=> #stmt });
         }
         if out.is_empty() {
@@ -2250,11 +2402,33 @@ impl<'k> Walker<'k> {
             );
             return None;
         }
-        if self.flat_loops > 0 || self.in_while > 0 {
+        // In a loop without barriers the copy is a family, one for every iteration: of a
+        // `for` loop whose bounds are known, and to a cell that its variable moves (or two
+        // iterations would copy to one cell). One such loop: the proofs of a family in two
+        // nested loops verify with too little to spare (RFC 0014).
+        let around: Vec<usize> =
+            self.active[self.active.len().saturating_sub(self.flat_loops)..].to_vec();
+        let counted = |b: &usize| {
+            let binder = &self.proto.binders[*b];
+            binder.plain && binder.lo.is_some() && binder.hi.is_some()
+        };
+        if self.in_while > 0 || !around.iter().all(counted) {
             self.unsupported(
                 span,
                 Missing::AsyncLoop,
-                "`cp_async` in a loop without barriers, which issues a family of copies",
+                &format!(
+                    "`{name}` in a loop without barriers that is not `for v in lo..hi` with bounds the kernel inference knows"
+                ),
+            );
+            return None;
+        }
+        if around.len() > 1 {
+            self.unsupported(
+                span,
+                Missing::AsyncLoop,
+                &format!(
+                    "`{name}` in two nested loops without barriers (write one loop over the copies of the thread)"
+                ),
             );
             return None;
         }
@@ -2267,6 +2441,20 @@ impl<'k> Walker<'k> {
             );
             return None;
         };
+        let fixed = around
+            .iter()
+            .find(|b| !dst_val.sym.mentions(&|x| matches!(x, Sym::Var(v) if v == *b)))
+            .map(|b| self.proto.binders[*b].exec.to_string());
+        if let Some(v) = fixed {
+            self.unsupported(
+                span,
+                Missing::AsyncLoop,
+                &format!(
+                    "`{name}` in the loop over `{v}` to a cell that does not depend on `{v}`: every iteration would copy to the same cell"
+                ),
+            );
+            return None;
+        }
         // Whether the copy takes its source says what it carries, not where it is: a condition
         // the inference does not know leaves a copy whose value is not followed.
         let take_val = match take_arg.as_mut() {
@@ -2344,6 +2532,8 @@ impl<'k> Walker<'k> {
                 at: Vec::new(),
                 via: Via::Same,
                 head: false,
+                over: Vec::new(),
+                vars: (self.proto.sites[wr].binders.clone(), self.proto.sites[rd].binders.clone()),
             });
             if let (true, Some(carried)) = (followed, carried) {
                 // as for a load whose value the result mentions
@@ -2472,10 +2662,36 @@ impl<'k> Walker<'k> {
             return None;
         }
         let phase = self.c.bp.clone();
+        let mut landed: Vec<String> = Vec::new();
+        // the copies in flight just before the wait, for the proofs of what it ends
+        let before = format!("fl__{}", self.fresh);
         for f in std::mem::take(&mut self.flights) {
             if !f.group.is_some_and(|g| g >= groups) {
                 self.flights.push(f);
                 continue;
+            }
+            // A family in a kernel with values: every copy of it is now a store of the
+            // thread, of what the copy carried.
+            let t = self.flight_text(&f, &self.exec_names());
+            if let (false, Some(v)) = (t.decls.is_empty(), &t.value) {
+                // each step of it spelled out: the copy was in flight with that value, so the
+                // wait ends it, so it is a store of that value
+                landed.push(format!(
+                    "{{ assert forall|{}| #![trigger {}] {} implies {th}.stores().contains_key({cell}) && {th}.stores()[{cell}] == {v} by {{ assert({before}.contains_key({cell}) && {before}[{cell}].value == {v}); assert(ends({before}, {cell}, {groups}nat)); assert({th}.stores().contains_key({cell})); }} }}",
+                    t.decls,
+                    t.trigger,
+                    t.when,
+                    cell = t.cell,
+                    th = TH
+                ));
+                self.coverage.push(format!(
+                    "forall|{}| #![trigger {}] {} ==> {th}.stores().contains_key({})",
+                    t.decls,
+                    t.trigger,
+                    t.when,
+                    t.cell,
+                    th = TH
+                ));
             }
             let case = match f.via {
                 Via::Same => Some((Sym::Bool(true), phase.clone())),
@@ -2520,9 +2736,23 @@ impl<'k> Walker<'k> {
             }
         }
         let fact = self.flights_fact(span);
+        let mut stored = proc_macro2::TokenStream::new();
+        for text in &landed {
+            let stmt = parse_expr(text, span, &mut self.errors);
+            stored.extend(quote::quote_spanned! {span=> proof { #stmt } });
+        }
         let (th, n) = (Ident::new(TH, span), &args[0]);
+        let snapshot = if landed.is_empty() {
+            proc_macro2::TokenStream::new()
+        } else {
+            self.fresh += 1;
+            let before = Ident::new(&before, span);
+            quote::quote_spanned! {span=> let ghost #before = #th.flights(); }
+        };
         Some(parse_quote_spanned! {span=> {
+            #snapshot
             #th.cp_async_wait(#n);
+            #stored
             #fact
         }})
     }
@@ -4898,6 +5128,11 @@ impl<'k> Walker<'k> {
         let b = self.proto.binders.len();
         let scope: HashMap<String, Slot> = c.scope.iter().cloned().collect();
         if !levels.any() {
+            // A loop without barriers that issues copies issues a family of them (RFC 0014):
+            // at the head of iteration `v` the copies of the iterations before are in
+            // flight, with those from before the loop, and after the loop the copies of
+            // every iteration. What one iteration issues is found on a copy of the walk.
+            let family = self.copies && CopyOps::of_block(body).issue;
             self.proto.binders.push(c.binder);
             self.active.push(b);
             self.env.push(scope);
@@ -4909,12 +5144,40 @@ impl<'k> Walker<'k> {
             let deep = (!kept.is_empty() || c.cells) as usize;
             self.kept_depth += deep;
             self.flat_loops += 1;
+            let before = self.flights.len();
+            let name = self.proto.binders[b].name.clone();
+            if family {
+                self.proto.families = true;
+                let mut probe = self.clone();
+                probe.flights.clear();
+                probe.block(&mut body.clone());
+                let earlier: Vec<InFlight> =
+                    probe.flights.iter().map(|f| f.bound(b, false, &name)).collect();
+                self.flights.extend(earlier);
+            }
+            let head = self.flights.clone();
             self.block(body);
             self.flat_loops -= 1;
             self.kept_depth -= deep;
             self.env.pop();
             self.active.pop();
             self.kept_out = kept;
+            if family {
+                let issued: Vec<InFlight> =
+                    self.flights.drain(head.len().min(self.flights.len())..).collect();
+                self.flights.truncate(before);
+                self.flights.extend(issued.iter().map(|f| f.bound(b, true, &name)));
+                let (domain, facts, exact) = self.flights_text(&head, &self.exec_names());
+                let after = self.flights_fact(span);
+                let mut invariants = vec![Self::flights_invariant(&domain, exact)];
+                invariants.extend(facts);
+                self.loop_flights = Some(LoopFlights {
+                    invariants,
+                    before: proc_macro2::TokenStream::new(),
+                    at_end: proc_macro2::TokenStream::new(),
+                    after,
+                });
+            }
             return Some(None);
         }
         let level = levels.coarsest();
@@ -4930,10 +5193,19 @@ impl<'k> Walker<'k> {
             );
             return None;
         }
-        // A loop without block barriers is one in which no operation on copies is accepted.
-        // In a loop with block barriers a copy may be in flight from one iteration to the
-        // next: that is worked out for a plain `for` loop that is in no other loop.
+        // A loop without block barriers and with warp barriers or collectives is one in
+        // which no operation on copies is accepted. In a loop with block barriers a copy may
+        // be in flight from one iteration to the next: that is worked out for a plain `for`
+        // loop that is in no other loop.
         let flat = !levels.block;
+        if flat && self.copies && CopyOps::of_block(body).issue {
+            self.unsupported(
+                span,
+                Missing::AsyncLoop,
+                "a copy issued in a loop without block barriers that has a warp barrier or a warp collective",
+            );
+            return None;
+        }
         let crossing = !flat && CopyOps::of_block(body).any();
         let bounds = match (&c.binder.lo, &c.binder.hi) {
             (Some(lo), Some(hi)) => Some((lo.clone(), hi.clone())),
@@ -5008,6 +5280,16 @@ impl<'k> Walker<'k> {
             let mut probe = self.clone();
             probe.flights.clear();
             probe.block(&mut body.clone());
+            // (a family in flight from one iteration to the next: its statement at the head
+            // of the loop is not worked out)
+            if self.flights.iter().chain(probe.flights.iter()).any(|f| !f.over.is_empty()) {
+                self.unsupported(
+                    span,
+                    Missing::AsyncLoop,
+                    "copies issued in a loop without barriers that are still in flight where a loop with barriers begins an iteration (wait for them before the loop, and in the iteration that issues them)",
+                );
+                return None;
+            }
             let before = std::mem::take(&mut self.flights);
             let v = Sym::Var(b);
             let mut head: Vec<InFlight> = Vec::new();
@@ -5106,16 +5388,13 @@ impl<'k> Walker<'k> {
             }
             // for the invariant: the copies at the head of iteration `v`; at the end of an
             // iteration, the same of iteration `v + 1`
-            let (domain, facts) = {
-                let text = |s: &Sym| self.body_text(s);
-                self.flights_text(&head, &text)
-            };
+            let names = self.exec_names();
+            let (domain, facts, exact) = self.flights_text(&head, &names);
             let next = format!("({} + 1)", self.proto.binders[b].exec);
-            let (domain_next, facts_next) = {
-                let text = |s: &Sym| self.body_text_at(s, b, &next);
-                self.flights_text(&head, &text)
-            };
-            let at_end = self.flights_proof(&domain_next, &facts_next, head.is_empty(), span);
+            let (domain_next, facts_next, _) =
+                self.flights_text(&head, &|v: usize| if v == b { next.clone() } else { names(v) });
+            let at_end =
+                self.flights_proof(&domain_next, &facts_next, exact, head.is_empty(), span);
             // after the loop: the copies from before it if it did not run, and what its last
             // iteration left
             let runs = cmp(CmpOp::Lt, lo.clone(), hi.clone());
@@ -5131,10 +5410,7 @@ impl<'k> Walker<'k> {
             let before_fact = self.flights_fact(span);
             self.flights = after;
             let after_fact = self.flights_fact(span);
-            let mut invariants = vec![format!(
-                "forall|d__: (nat, int)| #![trigger {th}.flights().contains_key(d__)] {th}.flights().contains_key(d__) <==> ({domain})",
-                th = TH
-            )];
+            let mut invariants = vec![Self::flights_invariant(&domain, exact)];
             invariants.extend(facts);
             self.loop_flights =
                 Some(LoopFlights { invariants, before: before_fact, at_end, after: after_fact });
@@ -5458,8 +5734,12 @@ impl<'k> Walker<'k> {
             invariants.push(self.no_stores_invariant(span));
         }
         if let (Some(plan), None) = (self.plan.clone(), &head) {
-            let here: Vec<&values::Store> =
-                plan.stores.iter().filter(|s| s.binders == [this_loop]).collect();
+            // (a copy issued in the loop is a store of the thread at the wait, after it)
+            let here: Vec<&values::Store> = plan
+                .stores
+                .iter()
+                .filter(|s| s.binders == [this_loop] && self.proto.sites[s.site].until.is_none())
+                .collect();
             if !here.is_empty() {
                 let phase = self.c.bp.clone();
                 let bp = self.phase_text(&phase);
@@ -5505,6 +5785,20 @@ impl<'k> Walker<'k> {
         // throughout.
         let (mut flights_at_end, mut flights_after) =
             (proc_macro2::TokenStream::new(), proc_macro2::TokenStream::new());
+        // A loop that issues copies and stores nothing, in a kernel with values: the handle
+        // changes in it and what the thread has stored does not.
+        let mut stores_before = proc_macro2::TokenStream::new();
+        if let (Some(_), Some(_), None) = (&crossing, &self.plan, &head) {
+            let mut stored = Stored::default();
+            stored.visit_block(&f.body);
+            if stored.0.is_empty() {
+                let n = self.fresh;
+                self.fresh += 1;
+                let st = Ident::new(&format!("st__{}", n), span);
+                stores_before = quote::quote_spanned! {span=> let ghost #st = #th.stores(); };
+                invariants.push(parse_quote_spanned! {span=> #th.stores() == #st });
+            }
+        }
         let flights_before = match crossing {
             Some(lf) => {
                 for t in &lf.invariants {
@@ -5550,6 +5844,7 @@ impl<'k> Walker<'k> {
             let #v_hi = #hi_init;
             let mut #var = #v_lo;
             #flights_before
+            #stores_before
             while #cond
                 invariant
                     #(#invariants,)*

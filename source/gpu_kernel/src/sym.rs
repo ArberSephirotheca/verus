@@ -900,6 +900,60 @@ pub fn thread_of(index: &Sym, target: &Sym) -> Option<Sym> {
     Some(d.into_sym())
 }
 
+/// The thread and the iterations whose `index` is `target`, if `index` is
+/// `m * threadIdx.x + a1 * v1 + .. + rest` for the loop variables `vars`, constants
+/// `m > a1 > .. > 0` (in some order of the variables) and a `rest` that is the same for every
+/// thread and iteration. Of `target - rest`, every part that is not a constant has to be
+/// written as a multiple of `m`: it is the thread's. The constant is split by its
+/// remainders, from `m` down, so every iteration is a constant. (Where a part is not such a
+/// multiple, nothing is named, also if a thread and iterations exist. Whether an iteration
+/// is one of its loop's is for the caller to ask.)
+pub fn thread_and_iterations_of(
+    index: &Sym,
+    vars: &[usize],
+    target: &Sym,
+) -> Option<(Sym, Vec<i128>)> {
+    let mut l = lin(index);
+    let m = l.terms.remove(&Sym::Tid)?;
+    let mut steps: Vec<(usize, i128)> = Vec::new();
+    for (k, v) in vars.iter().enumerate() {
+        steps.push((k, l.terms.remove(&Sym::Var(*v))?));
+    }
+    let rest = l.into_sym();
+    if rest.mentions(&|x| {
+        matches!(x, Sym::Tid | Sym::Warp | Sym::WarpLoad(..))
+            || matches!(x, Sym::Var(v) if vars.contains(v))
+    }) {
+        return None;
+    }
+    steps.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut above = m;
+    for (_, a) in &steps {
+        if !(0 < *a && *a < above) {
+            return None;
+        }
+        above = *a;
+    }
+    let d = lin(&sub(target.clone(), rest));
+    let mut thread = Lin::konst(d.konst.div_euclid(m));
+    let mut left = d.konst.rem_euclid(m);
+    let mut iterations: Vec<i128> = vars.iter().map(|_| 0).collect();
+    for (k, a) in &steps {
+        iterations[*k] = left.div_euclid(*a);
+        left = left.rem_euclid(*a);
+    }
+    if left != 0 {
+        return None;
+    }
+    for (atom, c) in d.terms {
+        if c % m != 0 {
+            return None;
+        }
+        thread.terms.insert(atom, c / m);
+    }
+    Some((thread.into_sym(), iterations))
+}
+
 /// The integer `c` if `index` is `c * v + rest` for the loop variable `v`, with a `rest` that
 /// does not mention `v`, and `c` is not zero: then two iterations have different indices.
 pub fn var_coeff(index: &Sym, v: usize) -> Option<i128> {
@@ -1632,6 +1686,40 @@ mod tests {
             "{}",
             json(&bits(of_bf16(word.clone())))
         );
+    }
+
+    #[test]
+    fn a_cell_names_the_thread_and_the_iteration_that_store_to_it() {
+        // the four cells of two copies of 16 bytes: s[8 * tid + 4 * r + 1]
+        let (r, c) = (Sym::Var(0), Sym::Var(1));
+        let index = add(add(mul(Sym::Tid, int(8)), mul(r.clone(), int(4))), int(1));
+        let w = Sym::Param("w".into());
+        // 8 * w + 5 is the cell of thread w in iteration 1
+        let target = add(mul(w.clone(), int(8)), int(5));
+        assert_eq!(thread_and_iterations_of(&index, &[0], &target), Some((w.clone(), vec![1])));
+        // 8 * (w + 1) + 1: of the next thread, in iteration 0
+        let target = add(mul(add(w.clone(), int(1)), int(8)), int(1));
+        assert_eq!(
+            thread_and_iterations_of(&index, &[0], &target),
+            Some((add(w.clone(), int(1)), vec![0]))
+        );
+        // another cell of the copy (8 * w + 6), and a cell whose iteration is not a constant
+        assert_eq!(
+            thread_and_iterations_of(&index, &[0], &add(mul(w.clone(), int(8)), int(6))),
+            None
+        );
+        assert_eq!(thread_and_iterations_of(&index, &[0], &add(w.clone(), int(1))), None);
+        // two loops: 16 * tid + 8 * r + 4 * c, and 16 * w + 12 is iteration (1, 1)
+        let index =
+            add(add(mul(Sym::Tid, int(16)), mul(r.clone(), int(8))), mul(c.clone(), int(4)));
+        let target = add(mul(w.clone(), int(16)), int(12));
+        assert_eq!(
+            thread_and_iterations_of(&index, &[0, 1], &target),
+            Some((w.clone(), vec![1, 1]))
+        );
+        // steps that do not nest (the thread's is not the largest): nothing is named
+        let index = add(mul(Sym::Tid, int(4)), mul(r.clone(), int(8)));
+        assert_eq!(thread_and_iterations_of(&index, &[0], &mul(w, int(4))), None);
     }
 
     #[test]

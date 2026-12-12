@@ -206,6 +206,21 @@ EXPERIMENTS = [
         "async-footprint",
     ),
     (
+        "fetch-loop-second-round-left-out",
+        "copies/fetch_loop_shared_rows.rs",
+        "of a loop that issues two copies per thread, to the rows t and t + 1 of thread t, only the copies "
+        "of the first iteration are declared: the footprints of the eight sites take the loop to have one "
+        "iteration, so no two threads are declared at one cell, and the body no longer claims that each "
+        "copy it issues is one of its site",
+        [
+            ("0int <= r && r < 2int", "0int <= r && r < 1int", 8),
+        ] + [
+            ("assert (self.%s_%d_at(th__@.launch, th__@.tid, r as int));" % (("wr", "rd")[k % 2], k), "assert (true);", 1)
+            for k in range(8)
+        ],
+        "async-footprint",
+    ),
+    (
         "round-adds-two",
         "values/rounds.rs",
         "a kernel that adds 1 in every round is said to add 2, consistently: the value of the store of a "

@@ -402,7 +402,7 @@ mod tests {
             Missing::AsyncLoop => {
                 "kernel fn k(x: &Buf) {
                     let s = shared_buf(64);
-                    for i in 0..4 { cp_async(&s[i], &x[i]); }
+                    for i in 0..4 { cp_async(&s[thread_idx()], &x[i]); }
                     cp_async_commit();
                     cp_async_wait(0);
                 }"
@@ -610,10 +610,90 @@ mod tests {
             "kernel fn k(x: &Buf) { let s = shared_buf(64); cp_async16_zfill(&s[0], &x[0]); cp_async_commit(); cp_async_wait(0); }"
         )
         .contains("the arguments of `cp_async16_zfill` are the destination cell, the source cell and the condition"));
-        assert!(rejection(
-            "kernel fn k(x: &Buf) { let s = shared_buf(64); for i in 0..4 { cp_async16(&s[4 * i], &x[4 * i]); } cp_async_commit(); cp_async_wait(0); }"
-        )
-        .contains("async-loop"));
+    }
+
+    #[test]
+    fn copies_issued_in_a_loop_are_a_family() {
+        // the fetch loop: two copies of 16 bytes per thread, one commit, one wait
+        let a = analysed(
+            "kernel fn k(x: &Buf, out: &Buf, rows: u32) {
+                let s = shared_buf(64);
+                for r in 0..2 {
+                    let g = 2 * thread_idx() + r;
+                    let inside = g < rows;
+                    cp_async16_zfill(&s[4 * g], &x[if inside { 4 * g } else { 0 }], inside);
+                }
+                cp_async_commit();
+                cp_async_wait(0);
+                sync_threads();
+                out[thread_idx()] = s[8 * ((thread_idx() + 1) % block_dim()) + 5];
+            }",
+        );
+        let p = &a.inferred.protocol;
+        assert!(p.families);
+        // four cells and four source cells, each a site with the loop's variable
+        let flights: Vec<&infer::Site> = p.sites.iter().filter(|s| s.until.is_some()).collect();
+        assert_eq!(flights.len(), 8);
+        assert!(flights.iter().all(|s| s.binders.len() == 1));
+        // the load after the barrier is followed back to a copy of one iteration of one thread
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        assert_eq!(plan.stores.iter().filter(|s| s.buf == "s").count(), 4);
+        let text = expand_analysed(&a).unwrap();
+        let text = quote::quote!(#(#text)*).to_string();
+        // the loop's invariant: a copy in flight is one of an earlier iteration, and every
+        // earlier iteration has its copy in flight; after the wait each is a store
+        assert!(text.contains("exists | r__q : int |"), "{}", text);
+        assert!(text.contains("r__q < (r as int)"), "{}", text);
+        assert!(text.contains("ends (fl__"), "{}", text);
+        assert!(text.contains("# [verifier :: rlimit (30)]"), "{}", text);
+
+        // a kernel without such a loop keeps the usual limit and the statement without `exists`
+        let one = analysed(
+            "kernel fn k(x: &Buf) { let s = shared_buf(64); cp_async16(&s[4 * thread_idx()], &x[4 * thread_idx()]); cp_async_commit(); cp_async_wait(0); }",
+        );
+        assert!(!one.inferred.protocol.families);
+        let text = expand_analysed(&one).unwrap();
+        let text = quote::quote!(#(#text)*).to_string();
+        assert!(!text.contains("rlimit") && !text.contains("__q"), "{}", text);
+
+        // what is not built: each is refused by name
+        let refused = |body: &str, why: &str| {
+            let msg = rejection(&format!(
+                "kernel fn k(x: &Buf, n: u32) {{ let s = shared_buf(64); {} }}",
+                body
+            ));
+            assert!(msg.contains("(capability `async-loop`)") && msg.contains(why), "{}", msg);
+        };
+        refused(
+            "for i in 0..2 { cp_async(&s[thread_idx()], &x[i]); } cp_async_commit(); cp_async_wait(0);",
+            "to a cell that does not depend on `i`",
+        );
+        refused(
+            "for i in 0..2 { for j in 0..2 { cp_async(&s[4 * thread_idx() + 2 * i + j], &x[0]); } } cp_async_commit(); cp_async_wait(0);",
+            "in two nested loops without barriers",
+        );
+        refused(
+            "let mut i: u32 = 0; while i < 2 { cp_async(&s[2 * thread_idx() + i], &x[0]); i += 1; } cp_async_commit(); cp_async_wait(0);",
+            "that is not `for v in lo..hi`",
+        );
+        refused(
+            "for i in 0..2 { cp_async(&s[2 * thread_idx() + i], &x[0]); } cp_async_commit(); for t in 0..n { cp_async_wait(0); sync_threads(); }",
+            "still in flight where a loop with barriers begins an iteration",
+        );
+        // in a loop with barriers a family that the iteration ends is accepted, also across
+        // the barrier of the iteration
+        let rounds = analysed(
+            "kernel fn k(x: &Buf, n: u32) {
+                let s = shared_buf(64);
+                for t in 0..n {
+                    for i in 0..2 { cp_async(&s[2 * thread_idx() + i], &x[2 * thread_idx() + i]); }
+                    cp_async_commit();
+                    sync_threads();
+                    cp_async_wait(0);
+                }
+            }",
+        );
+        assert!(rounds.inferred.protocol.families);
     }
 
     #[test]
