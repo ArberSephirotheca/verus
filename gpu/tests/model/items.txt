@@ -290,5 +290,10 @@ CTN2     rejected contents/ctn2_clause_too_weak.rs
 CTN3     rejected contents/ctn3_table_stored.rs
 CTN4     rejected contents/ctn4_host_claims_another_page.rs
 CTN5     rejected contents/ctn5_page_repeated.rs
+# ---- what the loop over the tiles leaves (RFC 0015): the targets written by hand, what the expansion is to write for a loop with barriers that fetches its tiles with asynchronous copies so that the host learns what the loop computed: every copy with the value it carries, as the store of the block phase of its wait. A tile fetched one iteration ahead, and a tile fetched in the iteration that uses it. The kernel that fetches the same tile again, rejected at the author's invariant; and an expansion that says of a copy another value than it carries, rejected by the model at the barrier after the wait
+TL1      verifies tile_loop/tl1_expansion_target_tile_ahead.rs
+TL2      verifies tile_loop/tl2_expansion_target_tile_of_the_iteration.rs
+TLN1     rejected tile_loop/tln1_same_tile_fetched_again.rs
+TLN2     rejected tile_loop/tln2_copy_stated_otherwise.rs
 # ---- the template for a new kernel written against the model: commented step by step, and checked like every item so that it stays true
 TPL      verifies template/kernel_template.rs
