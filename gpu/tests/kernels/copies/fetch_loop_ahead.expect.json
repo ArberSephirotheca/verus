@@ -1,0 +1,5 @@
+{
+ "case": "copies/fetch_loop_ahead.rs",
+ "twin": null,
+ "no_twin": "a kernel with asynchronous copies has no CUDA twin: the reference has no rule for cp.async"
+}

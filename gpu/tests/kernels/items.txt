@@ -122,6 +122,7 @@ KV25     rejected values/old_of_shared.rs
 KV26     verifies values/two_cells.rs
 KV27     rejected values/two_cells_wrong_claim.rs
 KV28     verifies values/split_word.rs
+KV29     verifies values/store_loop_read_back.rs
 # ---- floats: buffers of `f32` cells and the operations on floats (RFC 0011). A host learns which operations of the device were applied to which values, in which order; a comparison of floats is a condition by its name in the model (`flt`), also of a branch with a barrier; a shuffle of a float carries its bits; a condition on a local that an invariant names chooses a value and is no condition of the protocol
 KFP1     verifies floats/saxpy.rs
 KFP2     rejected floats/saxpy_other_order.rs
@@ -170,6 +171,23 @@ KC20     rejected copies/sixteen_destination_not_aligned.rs
 KC21     rejected copies/sixteen_source_ends.rs
 KC22     rejected copies/sixteen_load_in_flight.rs
 KC23     rejected copies/sixteen_shared_group.rs
+# ---- copies issued in a loop without barriers (RFC 0014, the fetch loop): `for v in lo..hi` around `cp_async*`, to cells that `v` moves, with the commit and the wait after the loop. The author writes no invariant; after the wait each copy is a store of its iteration, which a load after the barrier names. Copies in two nested loops, and copies of a loop that are in flight where a loop with barriers begins an iteration, are rejected by name
+KC25     verifies copies/fetch_loop.rs
+KC26     verifies copies/fetch_loop_cells.rs
+KC27     verifies copies/fetch_loop_predicated.rs
+KC28     verifies copies/fetch_loop_late_wait.rs
+KC29     verifies copies/fetch_loop_paged.rs
+KC30     verifies copies/fetch_loop_two_levels.rs
+KC31     verifies copies/fetch_loop_rounds.rs
+KC32     verifies copies/fetch_loop_and_one.rs
+KC33     rejected copies/fetch_loop_same_row.rs
+KC34     rejected copies/fetch_loop_load_in_flight.rs
+KC35     rejected copies/fetch_loop_shared_rows.rs
+KC36     rejected copies/fetch_loop_source_beyond.rs
+KC37     rejected copies/fetch_loop_no_wait.rs
+KC38     rejected copies/fetch_loop_wrong_claim.rs
+KC39     rejected copies/fetch_loop_nested.rs
+KC40     rejected copies/fetch_loop_ahead.rs
 # ---- tensor: the multiply-accumulate of the tensor cores (`mma_bf16`, RFC 0012) on registers that the kernel fills. Checked: every lane of a complete warp executes it, and every lane supplies what the kernel says every lane supplies; the host learns an element of the result as the device's function of a row, a column and a cell, also when the register is an accumulator over the iterations of a loop (a function of the iteration, by recursion) when a register was staged in shared memory by another thread in the phase before, and when the lanes make a register from the result of an earlier product (converted to BF16, two elements to a word). No twin: the reference reads `mma_sync` on `wmma` fragments, not registers that a kernel fills itself
 KM1      verifies tensor/tile.rs
 KM2      rejected tensor/tile_other_row.rs

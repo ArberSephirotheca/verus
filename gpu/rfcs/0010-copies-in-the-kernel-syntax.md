@@ -21,11 +21,11 @@ is rejected by name: the names that start with `async-` in `gpu/x capabilities`.
 
 ## Stage 3: families of copies
 
-Not designed in detail, and not built.
+`cp_async` in one `for v in lo..hi` loop without barriers is built (stage 2 of RFC 0014,
+which has what is refused of it and why). Not designed in detail, and not built:
 
-- `cp_async` in a loop without barriers (`async-loop` today): one statement issues a copy
-  per iteration, so the list of copies in flight becomes a set indexed by the loop variable,
-  and so does the invariant of a loop with barriers around it.
+- Copies in two nested loops without barriers, and copies of a loop that are in flight where
+  a loop with barriers begins an iteration (`async-loop` today; RFC 0014).
 - Copy operations in a loop with barriers that is nested in another loop, or that is not a
   `for v in lo..hi` loop (`async-loop-form` today).
 - `cp_async_commit` and `cp_async_wait` under a condition that every thread of the block
@@ -34,8 +34,7 @@ Not designed in detail, and not built.
 - The value of a copy whose source is a buffer that the kernel stores to. Today it is not
   followed, and `gpu/x followed` says so.
 
-A real tile fetch needs the first point (stage 2 of RFC 0014, which has the copy of 16 bytes
-and the zero fill) and buffers of other types than `u32`.
+A real tile fetch is written today as one loop over the copies of a thread (RFC 0014).
 
 ## The reference
 

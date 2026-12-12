@@ -486,6 +486,10 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             let b = format_ident!("{}", s.buf);
             let value = em.parse(&em.spec_u32(&s.value));
             let line = proto.sites[s.site].span.start().line;
+            // The warp phase in which the thread's store meets an access of another thread
+            // in warp phase `q2`: its own, and for an asynchronous copy, which is declared
+            // in every warp phase, that one.
+            let meets = if proto.sites[s.site].until.is_some() { quote!(q2) } else { quote!(0) };
             let doc = format!(
                 " What the store to `{}` at line {} of the kernel stores, as a function of the storing thread{}.",
                 s.buf,
@@ -512,12 +516,12 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                     assert(self.wr(l, 0, bp, 0, tid, self.#b.id(), i));
                     assert forall|t2: nat, q2: nat| t2 < l.bdim && t2 != tid implies !#[trigger] self.wr(l, 0, bp, q2, t2, self.#b.id(), i) by {
                         if self.wr(l, 0, bp, q2, t2, self.#b.id(), i) {
-                            self.race_free(l, tid, 0, bp, 0, t2, 0, bp, q2, self.#b.id(), i);
+                            self.race_free(l, tid, 0, bp, #meets, t2, 0, bp, q2, self.#b.id(), i);
                         }
                     }
                 }
             });
-            mine_clauses.push(if proto.sites[s.site].until.is_some() {
+            mine_clauses.push(if proto.sites[s.site].until.is_some() && vars.is_empty() {
                 // an asynchronous copy is the thread's store in the block phase of the wait
                 // that ends it; before, its cell is declared and holds anything
                 format!(
@@ -1071,6 +1075,10 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
     );
     let body_sig =
         crate::infer::respan(quote!(fn body(&self, #th: &mut Thread<Self>)), name.span());
+    // The body of a kernel with a family of copies is one query with a statement about the
+    // copies in flight at every step of the loop: it gets three times the usual limit. (The
+    // trial kernels of RFC 0014 verify under every solver seed tried at 8, some not at 6.)
+    let budget = if proto.families { quote!(#[verifier::rlimit(30)]) } else { quote!() };
     let _ = Span::call_site();
     let out = quote! {
         #(#attrs)*
@@ -1142,6 +1150,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
         impl #generics Kernel for #name #generics {
             #[verifier::loop_isolation(false)]
             #[allow(unused_variables, unused_mut, unused_parens, unused_braces, unused_assignments, non_snake_case)]
+            #budget
             #body_sig {
                 #(#body_lets)*
                 #body
