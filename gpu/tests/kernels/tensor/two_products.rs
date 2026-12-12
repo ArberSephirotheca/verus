@@ -89,6 +89,8 @@ proof fn score_9(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, k: int)
         k < 8 ==> attend::mma_0_d(qm, km, 0, 9, k) == score(qm, km, 9, k),
         k >= 8 ==> attend::mma_1_d(qm, km, 0, 9, k - 8) == score(qm, km, 9, k),
 {
+    reveal(attend::mma_0_d);
+    reveal(attend::mma_1_d);
     lemma_f32_of_its_bits(0.0f32);
     if k < 8 {
         assert(Seq::new(16, |i: int| attend::mma_0_a(qm, km, 0, 9, i)) =~= row(qm, 0, 9));
@@ -111,6 +113,7 @@ proof fn element_9_3(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, vm: spec_
             0.0f32,
         ),
 {
+    reveal(attend::mma_2_d);
     halves_of_pairs();
     lemma_f32_of_its_bits(0.0f32);
     assert forall|k: int| 0 <= k < 16 implies #[trigger] attend::mma_2_a(qm, km, vm, 0, 9, k)

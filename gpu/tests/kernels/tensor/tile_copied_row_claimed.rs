@@ -53,6 +53,7 @@ proof fn element_12_3(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, cm: spec
             f32_of_bits(cm((12 * 8 + 3) as int)),
         ),
 {
+    reveal(tile::mma_0_d);
     assert(Seq::new(16, |k: int| tile::mma_0_a(qm, km, cm, 9, 0, 12, k)) =~= row(qm, 0, 12));  //~ ERROR[msg:assertion failed]
     assert(Seq::new(16, |k: int| tile::mma_0_b(qm, km, cm, 9, 0, k, 3)) =~= row(km, 0, 3));
 }

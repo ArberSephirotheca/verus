@@ -58,6 +58,7 @@ proof fn element_1_3(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, cm: spec_
     ensures
         patched::mma_0_d(qm, km, cm, n, x, 0, 1, 3) == mma_bf16_elem(1, 3, row(qm, 0, 1), column_3(km, n), x),
 {
+    reveal(patched::mma_0_d);
     assert(Seq::new(16, |k: int| patched::mma_0_a(qm, km, cm, n, x, 0, 1, k)) =~= row(qm, 0, 1));
     assert(Seq::new(16, |k: int| patched::mma_0_b(qm, km, cm, n, x, 0, k, 3)) =~= column_3(km, n));
     lemma_f32_of_its_bits(x);

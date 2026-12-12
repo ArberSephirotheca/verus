@@ -230,8 +230,9 @@ of the axiom about a lookup after an insertion at another key. The function is v
 every function of the expansion is, so nothing is assumed. A precondition that fails at
 such a copy is reported at the copy, with the name and the sentence of the model's
 obligation as the message (`async-in-flight: access to a cell of a copy of this thread that
-is in flight`, `KC42`), not with a pointer to the clause of the model. Whether these
-functions should instead be written once, next to the model, is open.
+is in flight`, `KC42`), not with a pointer to the clause of the model. The function is
+written for each kernel that needs it, not once next to the model (the maintainer's
+decision, 2026-12-12): what is next to the model is read with it.
 
 Under six solver seeds, in units of the solver (the usual limit is 10):
 
@@ -260,13 +261,27 @@ With the copies of loops cut off as well, under six seeds:
 With the model's function called in them, the loops of one such fetch took 16 to 37 units,
 against a limit of 30; with the function above, 2 to 5.
 
-A host that states elements of such a product keeps the definition of the element folded:
-`hide(tile::mma_0_d);` as its first statement (`KM20`, `KM21`, `KM22`). Its lemmas say what
-it needs of the definition. Unfolded, what the host costs the solver depends on the solver's
-seed: under seven seeds the host of `KM20` took at most 0.2 units under four, 19 and 25
-under two, and more than 100 under one; folded, less than 0.1 under all seven. Whether the expansion
-should fold that definition itself, so that a lemma about an element opens it and a host
-never does, is a question of the syntax and is open.
+The definition of an element of a product is folded in the expansion (the maintainer's
+decision, 2026-12-12): a lemma about an element opens it, with `reveal(tile::mma_0_d);` as
+its first statement, and a host does not (`KM20`, `KM21`, `KM22`; every case with such a
+lemma). Where the product is the accumulator of a loop, the expansion states in a lemma of
+its own (`mma_K_carried`) that the register at the head of the next iteration is the lane's
+fragment of that result, and uses it after the instruction.
+
+What a host cost the solver depended on the solver's seed: under seven seeds the host of
+`KM20` took at most 0.2 units under four, 19 and 25 under two, and more than 100 under one.
+The definition of the element was not the cause. The postcondition of `launch` says of every
+store what the cell holds (a clause to be asked about the cell of a thread, by the name
+`BUF_cell`), and that every other cell holds what it held: a cell that no thread stores to.
+That last clause named its threads by `BUF_cell` too. To show it for one cell the solver
+takes a thread of which it knows nothing; under that name the thread asked the first clauses
+about its cells, each of them a cell of the buffer to ask the last clause about, with a
+thread of its own, and so on without end. In the host of `KM6`, of 989 instantiations 402
+were of the last clause and 119 of each clause about a cell. The last clause now names its
+threads by a name of its own (`BUF_other__`). Under six seeds the hosts of `KM6`, `KM20`,
+`KM21` and `KR7` then take at most 0.1 units, with the definition folded and with it open;
+folded and without that change, the host of `KM6` took 1.5 to 42.5 and that of `KR7` 16.8 to
+84.7.
 
 ### An iteration in stretches
 
@@ -342,7 +357,8 @@ Of stage 3:
   checked: no data race, no access to a cell of a copy in flight, complete warps. What the
   rounds leave is not derived, as for every asynchronous copy in or after a loop with
   barriers: the values of such a loop are stated by an invariant of the author (RFC 0007),
-  and none can yet speak of a tile that copies staged.
+  and none can yet speak of a tile that copies staged. RFC 0015 proposes that the expansion
+  derives what such a tile holds, so that no invariant has to speak of it.
 - **The product in steps on a tile that a loop of copies fetched, in a body that is not
   cut** between the two: a register loaded from a cell that moves with the step, where a
   copy in a loop staged the cell, and a local that was loaded or may be assigned is declared

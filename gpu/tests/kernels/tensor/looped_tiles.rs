@@ -58,6 +58,7 @@ proof fn one_tile(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, i: int)
     ensures
         tiles::mma_0_acc(qm, km, i + 1, 5, 1) == tile_1_3(qm, km, i, tiles::mma_0_acc(qm, km, i, 5, 1)),
 {
+    reveal(tiles::mma_0_d);
     assert(Seq::new(16, |k: int| tiles::mma_0_a(qm, km, i, 0, 1, k)) =~= row(qm, i * 128, 1));
     assert(Seq::new(16, |k: int| tiles::mma_0_b(qm, km, i, 0, k, 3)) =~= row(km, i * 64, 3));
 }

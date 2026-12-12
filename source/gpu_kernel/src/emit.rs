@@ -829,10 +829,21 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                     plain(x.guards.iter().map(&host).collect::<Vec<_>>().join(" && "), mem)
                 }
             };
-            // of the thread `t__` of block `b__` under the name of the cells: no store of it
-            // is to cell `i__`
+            // Of the thread `t__` of block `b__`: no store of it is to cell `i__`. The thread
+            // is named by a function of its own, not by the name of the cells. To show the
+            // clause of one cell the solver takes a thread of which it knows nothing; under
+            // the name of the cells that thread asked the clauses above about its cells,
+            // each a cell of the buffer to ask this clause about, and so on without end. What
+            // a host then cost the solver depended on the solver's seed.
+            let other = format_ident!("{}_other__", s.buf);
+            value_fns.push(quote! {
+                #[doc(hidden)]
+                pub open spec fn #other(b__: nat, t__: nat) -> bool {
+                    true
+                }
+            });
             let elsewhere = |mem: &str| -> String {
-                let named = format!("Self::{cell}(b__, t__) && b__ < grid_dim && t__ < block_dim");
+                let named = format!("Self::{other}(b__, t__) && b__ < grid_dim && t__ < block_dim");
                 match group.as_slice() {
                     [x] => format!(
                         "{named} && ({}) ==> {} != i__",
@@ -854,13 +865,13 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                     }
                 }
             };
-            let other = elsewhere("(*old(dev))");
+            let no_store = elsewhere("(*old(dev))");
             post_clauses.push(em.parse(&format!(
-                "forall|i__: int| #![trigger final(dev).mem({p}.id(), i__)] (forall|b__: nat, t__: nat| #![trigger Self::{cell}(b__, t__)] {other}) ==> final(dev).mem({p}.id(), i__) == old(dev).mem({p}.id(), i__)"
+                "forall|i__: int| #![trigger final(dev).mem({p}.id(), i__)] (forall|b__: nat, t__: nat| #![trigger Self::{other}(b__, t__)] {no_store}) ==> final(dev).mem({p}.id(), i__) == old(dev).mem({p}.id(), i__)"
             )));
-            let other = elsewhere("mem0__");
+            let no_store = elsewhere("mem0__");
             post_proofs.push(em.parse(&format!(
-                "{{ assert forall|i__: int| (forall|b__: nat, t__: nat| #![trigger Self::{cell}(b__, t__)] {other}) implies #[trigger] dev.mem({p}.id(), i__) == mem0__.mem({p}.id(), i__) by {{ assert forall|b__: nat| b__ < grid_dim implies never_writes(k__, #[trigger] block_of(run__@, grid_dim as nat, b__, block_dim as nat), {p}.id(), i__) by {{ assert forall|c__: nat, p__: nat, q__: nat, t__: nat| t__ < block_dim implies !#[trigger] k__.wr(block_of(run__@, grid_dim as nat, b__, block_dim as nat), c__, p__, q__, t__, {p}.id(), i__) by {{ assert(Self::{cell}(b__, t__)); }} }} }} }}"
+                "{{ assert forall|i__: int| (forall|b__: nat, t__: nat| #![trigger Self::{other}(b__, t__)] {no_store}) implies #[trigger] dev.mem({p}.id(), i__) == mem0__.mem({p}.id(), i__) by {{ assert forall|b__: nat| b__ < grid_dim implies never_writes(k__, #[trigger] block_of(run__@, grid_dim as nat, b__, block_dim as nat), {p}.id(), i__) by {{ assert forall|c__: nat, p__: nat, q__: nat, t__: nat| t__ < block_dim implies !#[trigger] k__.wr(block_of(run__@, grid_dim as nat, b__, block_dim as nat), c__, p__, q__, t__, {p}.id(), i__) by {{ assert(Self::{other}(b__, t__)); }} }} }} }}"
             )));
         }
     }
@@ -904,8 +915,14 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                 };
                 let body = em.parse(&item.body);
                 let doc = &item.doc;
+                // An element of the result is folded: a lemma that needs what it is made
+                // of opens it (`reveal`), and a host that names a cell holding one does
+                // not have the definition in its query.
+                let folded =
+                    if item.what == "d" { quote!(#[verifier::opaque]) } else { TokenStream::new() };
                 mma_fns.push(quote! {
                     #[doc = #doc]
+                    #folded
                     pub open spec fn #f(#(#params,)* #last) -> #ty
                         #decreases
                     {
@@ -1059,6 +1076,27 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                     ensures
                         #computed,
                 #proof
+            });
+            // The register at the head of the next iteration is the lane's fragment of that
+            // result. Stated here, where the definition of an element is open: in the body
+            // it is folded, and `mma_K_acc` reaches it through the recursion.
+            let carried = format_ident!("{}", sig.item("carried"));
+            let next = em.parse(&format!(
+                "Self::{}({prefix}v + 1, tid, e) == Self::{}({prefix}v, tid / 32, mma_row(tid % 32, e), mma_col(tid % 32, e))",
+                sig.item("acc"),
+                sig.item("d")
+            ));
+            let from = em.parse(&format!("{lo} <= v"));
+            let open = em.parse(&format!("{{ reveal({}::{}); }}", kernel.name, sig.item("d")));
+            mma_fns.push(quote! {
+                /// What the register holds at the head of the next iteration: the lane's
+                /// fragment of what the instruction computed in this one.
+                pub proof fn #carried(&self, l: Launch, v: int, tid: nat, e: nat)
+                    requires
+                        #from,
+                    ensures
+                        #next,
+                #open
             });
             said.push(format!(
                 "({{ let v__: int = {lo} + ((pos as int) - {first}) / {step}int; ({first} <= (pos as int) && ((pos as int) - {first}) % {step}int == 0 && v__ < {end}{also}) ==> v == Self::{}({prefix}v__, warp * 32 + lane, slot) }})",

@@ -47,6 +47,7 @@ proof fn element_9_3(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, sm: spec_
             f32_of_bits(sm((9 * 8 + 3) as int)),
         ),
 {
+    reveal(accumulate::mma_0_d);
     assert(Seq::new(16, |k: int| accumulate::mma_0_a(qm, km, sm, 0, 9, k)) =~= row(qm, 0, 9));
     assert(Seq::new(16, |k: int| accumulate::mma_0_b(qm, km, sm, 0, k, 3)) =~= row(km, 0, 3));
 }

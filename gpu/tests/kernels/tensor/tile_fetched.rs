@@ -68,6 +68,7 @@ proof fn element_1_3(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, cm: spec_
             f32_of_bits(cm((1 * 8 + 3) as int)),
         ),
 {
+    reveal(tile::mma_0_d);
     assert(Seq::new(16, |k: int| tile::mma_0_a(qm, km, cm, 9, 0, 1, k)) =~= row(qm, 0, 1));
     assert(Seq::new(16, |k: int| tile::mma_0_b(qm, km, cm, 9, 0, k, 3)) =~= row(km, 0, 3));
 }
@@ -83,6 +84,7 @@ proof fn element_12_3(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, cm: spec
             f32_of_bits(cm((12 * 8 + 3) as int)),
         ),
 {
+    reveal(tile::mma_0_d);
     assert(0u32 & 0xffff == 0) by (bit_vector);
     assert(0u32 >> 16 == 0) by (bit_vector);
     assert(Seq::new(16, |k: int| tile::mma_0_a(qm, km, cm, 9, 0, 12, k)) =~= zeros());
@@ -90,10 +92,6 @@ proof fn element_12_3(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, cm: spec
 }
 
 pub fn host() {
-    // The definition of an element of the product stays folded here: the lemmas above say
-    // what the host needs of it. Unfolded, what this function costs the solver depends on
-    // the solver's seed: 0.1 units under most, more than 100 under some.
-    hide(tile::mma_0_d);
     let mut dev = Device::new();
     let q = dev.alloc(72);  // nine rows of eight cells
     let kt = dev.alloc(64);

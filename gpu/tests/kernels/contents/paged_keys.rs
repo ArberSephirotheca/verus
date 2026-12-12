@@ -47,6 +47,7 @@ proof fn element_9_3(qm: spec_fn(int) -> u32, pm: spec_fn(int) -> u32, km: spec_
     ensures
         scores::mma_0_d(qm, pm, km, 0, 9, 3) == mma_bf16_elem(9, 3, row(qm, 9), row(km, pm(3) as int), 0.0f32),
 {
+    reveal(scores::mma_0_d);
     lemma_f32_of_its_bits(0.0f32);
     assert(Seq::new(16, |k: int| scores::mma_0_a(qm, pm, km, 0, 9, k)) =~= row(qm, 9));
     assert(Seq::new(16, |k: int| scores::mma_0_b(qm, pm, km, 0, k, 3)) =~= row(km, pm(3) as int));

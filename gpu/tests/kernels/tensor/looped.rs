@@ -60,6 +60,7 @@ proof fn element_9_3(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, n: nat)
         rounds::mma_0_acc(qm, km, n as int, 5, 3) == after(qm, km, n),
     decreases n,
 {
+    reveal(rounds::mma_0_d);
     if n > 0 {
         element_9_3(qm, km, (n - 1) as nat);
         assert(Seq::new(16, |k: int| rounds::mma_0_a(qm, km, n - 1, 0, 9, k)) =~= row(qm, 0, 9));

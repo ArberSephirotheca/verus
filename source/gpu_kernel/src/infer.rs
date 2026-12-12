@@ -4455,9 +4455,25 @@ impl<'k> Walker<'k> {
                         assert(#s.mma_ok(lane__, slot__, #s.launch.run.mma_operand(#s.warp(), #s.wpc, lane__, slot__)));
                     }
                 };
+                // (an accumulator: the register of the next iteration is that fragment)
+                let carried: Vec<proc_macro2::TokenStream> = match &looped {
+                    Some(acc) => {
+                        let lemma = Ident::new(&format!("mma_{}_carried", id), span);
+                        let v = self.proto.binders[acc.binder].exec.clone();
+                        (0..4usize)
+                            .map(|k| {
+                                let k = proc_macro2::Literal::usize_unsuffixed(k);
+                                quote::quote_spanned! {span=>
+                                    self.#lemma(#l, (#v as int), #t, #k);
+                                }
+                            })
+                            .collect()
+                    }
+                    None => Vec::new(),
+                };
                 (
                     self.product_hints(ws, span),
-                    quote::quote_spanned! {span=> proof { #supplied #(#calls)* } },
+                    quote::quote_spanned! {span=> proof { #supplied #(#calls)* #(#carried)* } },
                 )
             }
             None => (proc_macro2::TokenStream::new(), proc_macro2::TokenStream::new()),

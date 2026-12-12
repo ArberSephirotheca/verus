@@ -53,6 +53,7 @@ proof fn element_9_3(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, cm: spec_
             f32_of_bits(cm((9 * 8 + 3) as int)),
         ),
 {
+    reveal(staged::mma_0_d);
     assert(Seq::new(16, |k: int| staged::mma_0_a(qm, km, cm, 0, 9, k)) =~= row(qm, 0, 9));
     assert(Seq::new(16, |k: int| staged::mma_0_b(qm, km, cm, 0, k, 3)) =~= row(km, 0, 3));
 }

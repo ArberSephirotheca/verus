@@ -3333,7 +3333,9 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         assert!(errors.is_empty(), "{:?}", errors);
         let out = dense(&out);
         assert!(out.contains(&dense("Self::out_cell(b__, t__) && b__ < grid_dim && t__ < block_dim && ((((*old(dev)).mem(table.id(), (b__ as int)) as int) < (n as int))) ==> final(dev).mem(out.id(), ((t__ as int) + (16int * ((*old(dev)).mem(table.id(), (b__ as int)) as int)))) == ((t__ as int)) as u32")), "{}", out);
-        assert!(out.contains(&dense("Self::out_cell(b__, t__) && b__ < grid_dim && t__ < block_dim && ((((*old(dev)).mem(table.id(), (b__ as int)) as int) < (n as int))) ==> ((t__ as int) + (16int * ((*old(dev)).mem(table.id(), (b__ as int)) as int))) != i__) ==> final(dev).mem(out.id(), i__) == old(dev).mem(out.id(), i__)")), "{}", out);
+        // (the threads of that clause have a name of their own: under the name of the cells
+        // the two clauses would ask each other without end)
+        assert!(out.contains(&dense("Self::out_other__(b__, t__) && b__ < grid_dim && t__ < block_dim && ((((*old(dev)).mem(table.id(), (b__ as int)) as int) < (n as int))) ==> ((t__ as int) + (16int * ((*old(dev)).mem(table.id(), (b__ as int)) as int))) != i__) ==> final(dev).mem(out.id(), i__) == old(dev).mem(out.id(), i__)")), "{}", out);
     }
 
     #[test]

@@ -174,6 +174,8 @@ impl Dim {
 #[derive(Clone, Debug)]
 pub struct Sig {
     pub id: usize,
+    /// The name of the kernel: the type that has the functions.
+    kernel: String,
     bufs: Vec<String>,
     /// Those of `bufs` that the kernel stores to.
     entry: BTreeSet<String>,
@@ -267,6 +269,7 @@ impl Sig {
         }
         let mut sig = Sig {
             id,
+            kernel: kernel.name.to_string(),
             bufs: Vec::new(),
             entry,
             scalars: Vec::new(),
@@ -590,7 +593,7 @@ impl Sig {
         for (what, last, ty, body) in self.layout() {
             let doc = match what {
                 "d" => {
-                    " Element (r__, j__) of what that multiply-accumulate computes in warp `warp__`: the device's function of row r__ of A, column j__ of B and C[r__][j__], each taken from the lane and the register that hold it (PTX's layout of the fragments)."
+                    " Element (r__, j__) of what that multiply-accumulate computes in warp `warp__`: the device's function of row r__ of A, column j__ of B and C[r__][j__], each taken from the lane and the register that hold it (PTX's layout of the fragments). The definition is folded: a proof that needs it opens it with `reveal`."
                 }
                 "a" => " Element (r__, k__) of its A: one half of a register of a lane.",
                 "b" => " Element (k__, j__) of its B: one half of a register of a lane.",
@@ -639,11 +642,13 @@ impl Sig {
         let c_lane = "((r % 8) * 4 + j / 2) as nat";
         let c_slot = "(6 + (if r >= 8 { 2int } else { 0 }) + j % 2) as nat";
         format!(
-            "{{ assert forall|k__: int| 0 <= k__ < 16 implies mma_a(l.run, warp, {pos}, r, k__) == Self::{a}({prefix}warp, r, k__) by {{ let lane__ = ((r % 8) * 4 + (k__ % 8) / 2) as nat; let i__ = ((if k__ >= 8 {{ 4int }} else {{ 0 }}) + (if r >= 8 {{ 2int }} else {{ 0 }}) + k__ % 2) as nat; {in_a} }} \
+            "{{ reveal({ty}::{d}); assert forall|k__: int| 0 <= k__ < 16 implies mma_a(l.run, warp, {pos}, r, k__) == Self::{a}({prefix}warp, r, k__) by {{ let lane__ = ((r % 8) * 4 + (k__ % 8) / 2) as nat; let i__ = ((if k__ >= 8 {{ 4int }} else {{ 0 }}) + (if r >= 8 {{ 2int }} else {{ 0 }}) + k__ % 2) as nat; {in_a} }} \
              assert forall|k__: int| 0 <= k__ < 16 implies mma_b(l.run, warp, {pos}, k__, j) == Self::{b}({prefix}warp, k__, j) by {{ let lane__ = (j * 4 + (k__ % 8) / 2) as nat; let i__ = ((if k__ >= 8 {{ 2int }} else {{ 0 }}) + k__ % 2) as nat; {in_b} }} \
              {in_c} {of_bits} \
              assert(Seq::new(16, |k__: int| mma_a(l.run, warp, {pos}, r, k__)) =~= Seq::new(16, |k__: int| Self::{a}({prefix}warp, r, k__))); \
              assert(Seq::new(16, |k__: int| mma_b(l.run, warp, {pos}, k__, j)) =~= Seq::new(16, |k__: int| Self::{b}({prefix}warp, k__, j))); }}",
+            ty = self.kernel,
+            d = self.item("d"),
             in_a = operand("lane__", "i__ / 2"),
             in_b = operand("lane__", "4 + i__ / 2"),
             in_c = operand(c_lane, c_slot),

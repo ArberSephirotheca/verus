@@ -82,6 +82,7 @@ proof fn step_1_3(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, i: int)
             tile::mma_0_acc(qm, km, 9, i, 5, 1),
         ),
 {
+    reveal(tile::mma_0_d);
     assert(Seq::new(16, |k: int| tile::mma_0_a(qm, km, 9, i, 0, 1, k)) =~= step_of_row(qm, 1, i));
     assert(Seq::new(16, |k: int| tile::mma_0_b(qm, km, 9, i, 0, k, 3)) =~= key_row(km, i, 3));
 }
@@ -100,6 +101,7 @@ proof fn step_12_3(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, i: int)
             tile::mma_0_acc(qm, km, 9, i, 17, 3),
         ),
 {
+    reveal(tile::mma_0_d);
     assert(0u32 & 0xffff == 0) by (bit_vector);
     assert(0u32 >> 16 == 0) by (bit_vector);
     assert(Seq::new(16, |k: int| tile::mma_0_a(qm, km, 9, i, 0, 12, k)) =~= zeros());

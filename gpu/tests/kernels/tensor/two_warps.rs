@@ -49,6 +49,7 @@ proof fn element_1_3_of_warp_1(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32,
     ensures
         tiles::mma_0_d(qm, km, cm, 1, 1, 3) == mma_bf16_elem(1, 3, row(qm, 128, 1), row(km, 64, 3), f32_of_bits(cm((128 + 1 * 8 + 3) as int))),
 {
+    reveal(tiles::mma_0_d);
     assert(Seq::new(16, |k: int| tiles::mma_0_a(qm, km, cm, 1, 1, k)) =~= row(qm, 128, 1));
     assert(Seq::new(16, |k: int| tiles::mma_0_b(qm, km, cm, 1, k, 3)) =~= row(km, 64, 3));
 }

@@ -59,6 +59,7 @@ proof fn first_eight(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, i: int)
     ensures
         pair::mma_0_acc(qm, km, i + 1, 5, 0) == product(qm, km, i, 2, pair::mma_0_acc(qm, km, i, 5, 0)),
 {
+    reveal(pair::mma_0_d);
     assert(Seq::new(16, |k: int| pair::mma_0_a(qm, km, i, 0, 1, k)) =~= row(qm, i * 128, 1));
     assert(Seq::new(16, |k: int| pair::mma_0_b(qm, km, i, 0, k, 2)) =~= row(km, i * 128, 2));
 }
@@ -70,6 +71,7 @@ proof fn second_eight(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, i: int)
     ensures
         pair::mma_1_acc(qm, km, i + 1, 5, 0) == product(qm, km, i, 10, pair::mma_1_acc(qm, km, i, 5, 0)),
 {
+    reveal(pair::mma_1_d);
     assert(Seq::new(16, |k: int| pair::mma_1_a(qm, km, i, 0, 1, k)) =~= row(qm, i * 128, 1));
     assert(Seq::new(16, |k: int| pair::mma_1_b(qm, km, i, 0, k, 2)) =~= row(km, i * 128, 10));
 }
