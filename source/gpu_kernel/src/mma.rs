@@ -36,8 +36,9 @@ pub const CALL: &str = "mma_bf16";
 /// staged, where which of the four cells of the copy it is depends on the thread (a lane's
 /// fragment of a tile; RFC 0015). What the thread loads is then one value, what that copy
 /// carried in that cell, and the kernel has a lemma for it as for a word of a
-/// multiply-accumulate (`staged_J`): the cases over the four cells are cases of the lemma
-/// and not of the body.
+/// multiply-accumulate: the lemma about any cell of the tile where the copies stage one
+/// (`Origin::tile`), and otherwise one of this load (`staged_J`). The cases over the four
+/// cells are cases of the lemma and not of the body.
 #[derive(Clone, Debug)]
 pub struct Staged {
     pub span: Span,
@@ -105,6 +106,35 @@ pub struct Origin {
     /// Of a copy: what the cell then holds, as one value for every lane (a cell of the
     /// source that depends on `which`, or zero).
     pub value: Option<Sym>,
+    /// Of a copy whose cells lie side by side for the threads of the block: the tile that
+    /// they make. The kernel then has one lemma about any cell of the tile (`tile_name`),
+    /// and the load uses that one and has none of its own.
+    pub tile: Option<Tile>,
+}
+
+/// The cells that the threads of a block stage with one copy each, where the copies lie
+/// side by side and so do their sources (RFC 0015): thread `t` copies to the `cells` cells
+/// from `first + cells * t` on what the `cells` cells of `src` from `src_first + cells * t`
+/// on hold. Cell `i` of the destination is then a copy of cell `src_first + (i - first)`
+/// of the source, whichever thread's copy it is in (thread `(i - first) / cells`). The
+/// copy is under no condition, in no loop without barriers, and takes all of its source.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tile {
+    /// The first cell of the tile: the same for every thread of the block.
+    pub first: Sym,
+    /// The cells of one copy: 4 of a copy of 16 bytes.
+    pub cells: i128,
+    /// The buffer the copies take, and the cell of it that the first cell of the tile is
+    /// a copy of.
+    pub src: String,
+    pub src_first: Sym,
+}
+
+/// The name of the kernel's lemma about any cell of the tile that the cell of an origin is
+/// in: one for a copy of the body, named by the write site of its first cell as the
+/// footprint `wr_K` and the lemma `held_K` of that cell are.
+pub fn tile_name(o: &Origin) -> String {
+    format!("tile_{}", o.sites[0])
 }
 
 /// A register that a loop accumulates into: `r = mma_bf16(r, a, b)` is a statement of the

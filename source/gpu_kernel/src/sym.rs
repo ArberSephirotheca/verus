@@ -1042,6 +1042,19 @@ pub fn thread_iterations_and_cell_of(
     Some((thread.into_sym(), iterations, cell.into_sym()))
 }
 
+/// `first` if `index` is `m * thread_idx() + first` for the constant `m` given and a `first`
+/// that is the same for every thread of the block: the `m` cells from `index` on of thread
+/// after thread then lie side by side from `first` on, and cell `i` of them is cell
+/// `(i - first) % m` of thread `(i - first) / m`.
+pub fn rows_from(index: &Sym, m: i128) -> Option<Sym> {
+    let mut l = lin(index);
+    if m <= 0 || l.terms.remove(&Sym::Tid)? != m {
+        return None;
+    }
+    let first = l.into_sym();
+    (!first.mentions(&|x| matches!(x, Sym::Tid | Sym::Warp | Sym::WarpLoad(..)))).then_some(first)
+}
+
 /// The integer `c` if `index` is `c * v + rest` for the loop variable `v`, with a `rest` that
 /// does not mention `v`, and `c` is not zero: then two iterations have different indices.
 pub fn var_coeff(index: &Sym, v: usize) -> Option<i128> {
@@ -1894,6 +1907,26 @@ mod tests {
         // the loop's step is smaller than the copy: nothing is named
         let index = add(mul(Sym::Tid, int(8)), mul(Sym::Var(0), int(2)));
         assert_eq!(thread_iterations_and_cell_of(&index, &[0], 4, &mul(Sym::Tid, int(8))), None);
+    }
+
+    #[test]
+    fn copies_that_lie_side_by_side_start_at_a_cell_that_no_thread_moves() {
+        // `4 * thread_idx() + 128`: four cells for each thread, from cell 128 on
+        let tid4 = mul(int(4), Sym::Tid);
+        assert_eq!(rows_from(&tid4, 4), Some(int(0)));
+        assert_eq!(rows_from(&add(tid4.clone(), int(128)), 4), Some(int(128)));
+        // the first cell may move with a loop, as the source of a tile does with the round
+        let round = mul(int(128), Sym::Var(0));
+        assert_eq!(rows_from(&add(round.clone(), tid4.clone()), 4), Some(round));
+        // not side by side: cells between the copies of two threads, copies that overlap,
+        // a first cell that depends on the thread, and no thread at all
+        assert_eq!(rows_from(&mul(int(8), Sym::Tid), 4), None);
+        assert_eq!(rows_from(&mul(int(2), Sym::Tid), 4), None);
+        let lane = Sym::Mod(Box::new(Sym::Tid), Box::new(int(4)));
+        assert_eq!(rows_from(&add(tid4, lane), 4), None);
+        assert_eq!(rows_from(&int(128), 4), None);
+        // a copy of one cell for each thread
+        assert_eq!(rows_from(&add(Sym::Tid, int(3)), 1), Some(int(3)));
     }
 
     #[test]

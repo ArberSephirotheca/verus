@@ -2689,6 +2689,9 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         assert_eq!(text(&a, &o.thread), "((2int * ((tid as int) / 4int)) + 16int)");
         assert_eq!(text(&a, &o.which), "((tid as int) % 4int)");
         assert!(o.vars.is_empty() && o.value.is_some());
+        // (zeros where the copy does not take its source: not a tile with a lemma about
+        // any cell, and the word has the lemma of its load)
+        assert!(o.tile.is_none());
         // the word is a cell of `q`, or zero
         let word = text(&a, &words[1]);
         assert!(
@@ -2708,6 +2711,32 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         ] {
             assert!(text_.contains(part), "{} is not in {}", part, text_);
         }
+        // The same tile fetched whole, by copies that take all of their source: the copies
+        // lie side by side and so do their sources, and the kernel has one lemma about any
+        // cell of the tile, without an iteration, which the instruction uses at the cell of
+        // each register.
+        let whole =
+            tile("cp_async16(&sq[4 * thread_idx()], &q[4 * thread_idx()]);", "sq[g * 8 + t]");
+        let a = analysed(&whole);
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let o = &plan.mmas[0].origins[1];
+        let lemma = crate::mma::tile_name(o);
+        assert!(o.tile.is_some() && o.vars.is_empty());
+        let (text_, errors) = expansion(&whole);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text_ = squeezed(&text_);
+        for part in [
+            format!("pubprooffn{lemma}(&self,l:Launch,i:int)requiresl.wf(),self.pre(l),"),
+            "==(l.run.grid().stable(self.q.id(),i)asint),{lettid:nat=(i/4int)asnat;ifi%4int==0{"
+                .to_string(),
+            format!(
+                "(((8int*((th__@.tidasint)/4int))+((th__@.tidasint)%4int))+4int));self.{lemma}(mma_l__"
+            ),
+            ",(((8int*((th__@.tidasint)/4int))+((th__@.tidasint)%4int))+68int));".to_string(),
+        ] {
+            assert!(text_.contains(&part), "{} is not in {}", part, text_);
+        }
+        assert!(!text_.contains("pubprooffnmma_0_from_"));
         // a row fetched by its thread in a loop of two copies: the second half of row
         // `g + 8` is of thread `g + 8` in iteration 1
         let looped = "if thread_idx() < 16 { for k in 0..2 { cp_async16_zfill(&sq[8 * thread_idx() + 4 * k], &q[8 * thread_idx() + 4 * k], thread_idx() < rows); } }";
@@ -2843,6 +2872,14 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         assert_eq!(text(&a, &o.thread), "((2int * ((tid as int) / 4int)) + 16int)");
         assert_eq!(text(&a, &o.which), "((tid as int) % 4int)");
         assert!(o.value.is_some());
+        // The copies of the threads lie side by side, and so do their sources: a tile, of
+        // which cell `i` is a copy of cell `128 * r + i` of `q`. The four origins are cells
+        // of the one tile.
+        let tile = o.tile.as_ref().expect("the copies stage a tile");
+        assert_eq!((tile.first.as_int(), tile.cells, tile.src.as_str()), (Some(0), 4, "q"));
+        assert_eq!(text(&a, &tile.src_first), "(128int * (r as int))");
+        assert!(m.origins.iter().all(|x| x.tile.as_ref() == Some(tile)));
+        let lemma = crate::mma::tile_name(o);
         // The round is verified in stretches: the issue, up to the first barrier, and the
         // loads with the product.
         let stretches = &a.inferred.protocol.stretches;
@@ -2852,18 +2889,45 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         let (text_, errors) = expansion(&src);
         assert!(errors.is_empty(), "{:?}", errors);
         let text_ = squeezed(&text_);
+        let cell = "(((8int*((th__@.tidasint)/4int))+((th__@.tidasint)%4int))+64int)";
         for part in [
-            // the kernel's lemma about a cell of the tile, for every round
-            "pubprooffnmma_0_from_1(&self,l:Launch,tid:nat,r:int)",
+            // the kernel's lemma about any cell of the tile, for every round
+            format!("pubprooffn{lemma}(&self,l:Launch,i:int,r:int)requiresl.wf(),self.pre(l),0int<=r,r<(self.tilesasint),"),
+            "i<(4int*(l.bdimasint)),step(*self,l,0,((2int*(rasint)))asnat,self.sq.id(),i),ensures(l.run.at(self.sq.id(),i,0,(((2int*(rasint)))+1)asnat)asint)==(l.run.grid().stable(self.q.id(),((128int*(rasint))+i))asint),{lettid:nat=(i/4int)asnat;ifi%4int==0{".to_string(),
             // no other thread stores to a cell that a thread loads
-            "pubprooffnundisturbed__sq(&self,st:State<Self>,i:int)",
-            // both asked at the load, where the word is stated
-            "self.undisturbed__sq(th__@,(((8int*((th__@.tidasint)/4int))+((th__@.tidasint)%4int))+64int));self.mma_0_from_1(th__@.launch,th__@.tid,(rasint));",
+            "pubprooffnundisturbed__sq(&self,st:State<Self>,i:int)".to_string(),
+            // both asked at the load, where the word is stated, at the cell of the load
+            format!("self.undisturbed__sq(th__@,{cell});self.{lemma}(th__@.launch,{cell},(rasint));"),
             // a copy in flight at a cut carries what the kernel says
-            ".value==self.val_",
-            "acc=self.stretch_2(th__,e__,r,acc,b,g,t);",
+            ".value==self.val_".to_string(),
+            "acc=self.stretch_2(th__,e__,r,acc,b,g,t);".to_string(),
         ] {
-            assert!(text_.contains(part), "{} is not in {}", part, text_);
+            assert!(text_.contains(&part), "{} is not in {}", part, text_);
+        }
+        // one lemma for the tile, and none for a load
+        assert_eq!(text_.matches("pubprooffntile_").count(), 1);
+        assert!(!text_.contains("pubprooffnmma_0_from_"));
+        // Not a tile: copies that leave cells between them, copies whose sources do not
+        // lie as they do, and copies under a condition. The words are stated all the
+        // same, each with the lemma of its load.
+        for fetch in [
+            "cp_async16(&sq[8 * thread_idx()], &q[128 * r + 8 * thread_idx()]); cp_async16(&sq[8 * thread_idx() + 4], &q[128 * r + 8 * thread_idx() + 4]);",
+            "cp_async16(&sq[4 * thread_idx()], &q[128 * r + 8 * thread_idx()]);",
+        ] {
+            let a = analysed(&rounds(fetch));
+            let plan = a.inferred.values.as_ref().expect("the values are followed");
+            let m = &plan.mmas[0];
+            assert!(m.words.is_some(), "{}", fetch);
+            assert!(m.origins.iter().all(|x| x.tile.is_none()), "{}", fetch);
+            let (text_, errors) = expansion(&rounds(fetch));
+            assert!(errors.is_empty(), "{:?}", errors);
+            let text_ = squeezed(&text_);
+            assert!(
+                text_.contains("pubprooffnmma_0_from_1(&self,l:Launch,tid:nat,r:int)"),
+                "{}",
+                fetch
+            );
+            assert!(!text_.contains("pubprooffntile_"), "{}", fetch);
         }
         // Not cut, and not stated, when the round has no copy of its own to wait for: the
         // tile of the first round is fetched before the loop.
@@ -2919,17 +2983,34 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         assert_eq!(text(&a, &o.thread), "((2int * ((tid as int) / 4int)) + 16int)");
         assert_eq!(text(&a, &o.which), "((tid as int) % 4int)");
         assert_eq!(a.inferred.protocol.stretches.len(), 3);
+        // the copies stage a tile: both loads use the kernel's lemma about any cell of it
+        let lemma = crate::mma::tile_name(o);
+        assert!(o.tile.is_some() && plan.staged[0].origin.tile == o.tile);
         let (text_, errors) = expansion(&src);
         assert!(errors.is_empty(), "{:?}", errors);
         let text_ = squeezed(&text_);
+        let cell = "(((8int*((th__@.tidasint)/4int))+((th__@.tidasint)%4int))+64int)";
         for part in [
-            "pubprooffnstaged_1(&self,l:Launch,tid:nat,r:int)",
-            "self.undisturbed__sq(th__@,(((8int*((th__@.tidasint)/4int))+((th__@.tidasint)%4int))+64int));self.staged_1(th__@.launch,th__@.tid,(rasint));",
+            format!("pubprooffn{lemma}(&self,l:Launch,i:int,r:int)"),
+            format!("self.undisturbed__sq(th__@,{cell});self.{lemma}(th__@.launch,{cell},(rasint));"),
             // the stretch of the loads says what the cell held
-            "(final(th__)@.launch.run.at(self.sq.id(),(((8int*((final(th__)@.tidasint)/4int))+((final(th__)@.tidasint)%4int))+64int),0,(((2int*(rasint)))+1)asnat)asint)==",
+            "(final(th__)@.launch.run.at(self.sq.id(),(((8int*((final(th__)@.tidasint)/4int))+((final(th__)@.tidasint)%4int))+64int),0,(((2int*(rasint)))+1)asnat)asint)==".to_string(),
         ] {
-            assert!(text_.contains(part), "{} is not in {}", part, text_);
+            assert!(text_.contains(&part), "{} is not in {}", part, text_);
         }
+        assert_eq!(text_.matches("pubprooffntile_").count(), 1);
+        assert!(!text_.contains("pubprooffnstaged_"));
+        // Copies that leave cells between them stage no tile: a load has its own lemma.
+        let apart = sum(
+            "",
+            "cp_async16(&sq[8 * thread_idx()], &q[128 * r + 8 * thread_idx()]); cp_async16(&sq[8 * thread_idx() + 4], &q[128 * r + 8 * thread_idx() + 4]); cp_async_commit();",
+            "",
+        );
+        let (text_, errors) = expansion(&apart);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text_ = squeezed(&text_);
+        assert!(text_.contains("pubprooffnstaged_1(&self,l:Launch,tid:nat,r:int)"), "{}", text_);
+        assert!(!text_.contains("pubprooffntile_"));
         // A load under a condition has no lemma: it is stated by cases, and what the stretch
         // says of it is under the condition.
         let some = src.replace(

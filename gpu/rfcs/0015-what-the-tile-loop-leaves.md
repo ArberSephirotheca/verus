@@ -7,10 +7,13 @@ where it differs from what was proposed; the maintainer accepted those differenc
 day). Nothing in the trusted model changed, and stage 1 added no syntax. Its two targets
 written by hand and two rejected variants are items of the model (`TL1`, `TL2`, `TLN1`,
 `TLN2` in `gpu/tests/model/tile_loop`). Stage 2 is built as well, after its target and two
-rejected variants there (`TL3`, `TLN3`, `TLN4`): cases `KM26`, `KM32`, `KM33` and `KC57` to
-`KC59`, again with nothing changed in the trusted model and no syntax added; "What is
-built" under stage 2 says how, and where it differs from the target. Stage 3 has no target
-yet: what is said of it comes from a small probe, and is marked so.
+rejected variants there (`TL3`, `TLN3`, `TLN4`): cases `KM26`, `KM32` to `KM37` and `KC57`
+to `KC59`, again with nothing changed in the trusted model and no syntax added; "What is
+built" under stage 2 says how, and where it differs from the target. Three differences
+were reported; the maintainer accepted two of them and asked for the third to go
+(2026-12-13), and the expansion now has the target's one lemma about any cell of a tile
+where it had a lemma for each load. Stage 3 has no target yet: what is said of it comes
+from a small probe, and is marked so.
 
 ## The kernel
 
@@ -344,30 +347,46 @@ stretch, and 50 for the body of `KM26`.
 
 | case | the loop | functions | the body | the costliest stretch |
 |---|---|---|---|---|
-| `KM26` | the product on the tile of the round (`TL3`); the host learns element (9, 3) after two tiles | 103 | 0.5 to 0.7 | 1.7 to 7.6 |
-| `KC57` | the copies of `KM26` and two of its loads, with a sum in the place of the product | 58 | 0.2 to 0.5 | 0.5 to 0.8 |
+| `KM26` | the product on the tile of the round (`TL3`); the host learns element (9, 3) after two tiles | 100 | 0.6 to 0.9 | 2.5 to 9.1 |
+| `KC57` | the copies of `KM26` and two of its loads, with a sum in the place of the product | 57 | 0.1 to 0.3 | 0.3 to 0.7 |
 | `KC58` | `KC57` with the tile fetched one round ahead of the loads | 98 | 0.7 to 0.9 | 1.1 to 1.2 |
 
 `KM32` is `TLN4` in the kernel syntax. `KM33` is a kernel that fetches tile 0 in every
 round. Nothing in it races; the launch says the product on tile 0 twice, which its host
 states, and what the host of `KM26` expects is rejected at the claim. `TLN3` is a lie of
 `gpu/tools/tamper.py` (`product-on-another-tile`): the expansion of `KM33` is edited to say
-of the copies of round `r` a cell of tile `r`, in what a copy carries, in the lemmas about
-the loads, at the loads and in the words of the product alike; the model rejects the first
-barrier of a round.
+of the copies of round `r` a cell of tile `r`, in what a copy carries, in the lemma about
+a cell of the tile, at the loads and in the words of the product alike; the model rejects
+the first barrier of a round.
 
 How the expansion does it, and where that differs from the target:
 
-- **A lemma for each load, not one for the tile.** The target has `sq_holds` for every
-  cell of the tile. The expansion has, for each of the four loads of a lane, a lemma about
-  the cell of that load in round `r` (`mma_0_from_0` to `mma_0_from_3`): it holds what the
-  copy of the thread that the index names carried, whichever of the four cells of that
-  copy it is; the cases over the four are cases of the lemma. A load outside a product
-  gets the same lemma (`staged_0` and `staged_1` in `KC57`).
+- **One lemma for the tile, as the target has.** Where the copies that the threads of the
+  block issue at a statement lie side by side, and their sources do too (thread `t` copies
+  to the cells from `first + 4 * t` on what the cells of the source from
+  `src_first + 4 * t` on hold), the kernel has one lemma about any cell of what they
+  stage, named after the write site of the copy (`tile_6` in `KM26`, the target's
+  `sq_holds`): once the block has left the block phase of the copies, cell `i` holds cell
+  `src_first + (i - first)` of the source, for every `i` from `first` to
+  `first + 4 * block_dim()`, by the cases of `(i - first) % 4` and the copy of thread
+  `(i - first) / 4`. A load from the tile, in a product or outside one (`KC57`), uses it
+  at its own cell, and has to show that its cell is one of the tile: a comparison. The
+  first expansion of this stage had a lemma for each load instead (`mma_0_from_0` to
+  `mma_0_from_3`), each with the same four cases, about the cell that the thread loads
+  there. The tile may start at any cell of its array (`KM34`); the copies may be outside
+  every loop (`KM35`, a lemma without an iteration) and of one cell (`KM36`, no cases). A
+  register loaded from a cell beyond the tile is rejected at the load (`KM37`).
+- **Where the copies stage no such tile, a load keeps a lemma of its own.** That is a
+  copy under a condition, a copy in a loop without barriers, copies that leave cells
+  between them (`KM28`), a copy with a source size, which leaves zeros where it does not
+  take its source (`KM20`), and copies whose sources do not lie as they do. The lemma of
+  the load names the thread of the copy and the cell among its four from the index of the
+  load, as before; a lemma about any cell of such a tile would ask the load for a quotient
+  and a remainder of its index where this one asks for a comparison.
 - **Said at the load.** After each load the body has that the block phase of the copy is
   over, that no other lane stores to the cell (by the kernel's race proof, one lemma for
-  the array: `undisturbed__sq`), the lemma of the load, and what was loaded as one value.
-  The proof at the instruction then has four known registers.
+  the array: `undisturbed__sq`), the lemma of the tile at the cell, and what was loaded as
+  one value. The proof at the instruction then has four known registers.
 - **Three stretches, not two.** The expansion cuts a round after its issue as well, as it
   cuts a round with copies in flight around it: the issue; the commit, the wait and the
   first barrier; the loads, the product and the second barrier. A stretch says at its
@@ -379,13 +398,14 @@ How the expansion does it, and where that differs from the target:
   the body of `KC31` took 1.9 to 2.7 units in one query, and no piece of it takes more
   than 0.5 now.
 - **The gap of stage 1 is closed for both kinds of loop.** Where the copy is of the same
-  round, a load of a cell that depends on the thread has its lemma (`KC57`). Where the
+  round, a load of a cell that depends on the thread has the lemma of the tile (`KC57`),
+  or one of its own where the copies stage no tile. Where the
   copy is of the round before, or before the loop, the load is stated by cases as in stage
   1, and every cell of the copy that the index names is a case (`KC58`).
 
 `gpu/x step quant` finds every query of these cases within its budget. For `KM26` the
-stretch with the loads and the product takes 938 instantiations of quantifiers, the body
-918, and the stretch with the issue 360.
+stretch with the loads and the product takes 1,096 instantiations of quantifiers, the body
+818, and the stretch with the issue 360.
 
 What is not followed:
 

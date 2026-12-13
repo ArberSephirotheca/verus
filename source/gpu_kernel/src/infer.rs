@@ -2073,10 +2073,12 @@ impl<'k> Walker<'k> {
     /// (`mma::Origin` with a block phase that moves with the loop), or one of the four of a
     /// copy of 16 bytes, which one depending on the thread (`mma::Staged`). The phase of the
     /// copy is over (`left_phase`), no other lane stores to the cell while this one loads
-    /// it (`undisturbed__B`), and the cell then holds what the kernel's lemma says
-    /// (`mma_K_from_J`, `staged_J`). Said here, where the load is, and not where the
-    /// instruction is: there the four loads of a fragment and the product are in one proof.
-    /// Returns the call on the handle and the proof, as `step_back`.
+    /// it (`undisturbed__B`), and the cell then holds what the kernel's lemma says: the
+    /// lemma about any cell of the tile where the copies stage one (`tile_S`, at the cell
+    /// of this load), and otherwise the lemma of this load (`mma_K_from_J`, `staged_J`).
+    /// Said here, where the load is, and not where the instruction is: there the four
+    /// loads of a fragment and the product are in one proof. Returns the call on the
+    /// handle and the proof, as `step_back`.
     fn staged_back(
         &mut self,
         buf: &str,
@@ -2137,6 +2139,11 @@ impl<'k> Walker<'k> {
         let v = self.proto.binders[binder].exec.clone();
         let (quiet, from) =
             (Ident::new(&format!("undisturbed__{}", buf), span), Ident::new(&lemma, span));
+        // (of a tile: the lemma about any cell of it, at the cell of this load)
+        let tile = o.tile.as_ref().map(|_| {
+            let texts: Vec<String> = o.vars.iter().map(|r| self.body_text(r)).collect();
+            (Ident::new(&mma::tile_name(o), span), texts)
+        });
         let cell = parse_expr(&cell, span, &mut self.errors);
         let bp = parse_expr(&phase, span, &mut self.errors);
         let value = parse_expr(&value, span, &mut self.errors);
@@ -2148,9 +2155,17 @@ impl<'k> Walker<'k> {
         let left = quote::quote_spanned! {span=>
             #th.left_phase(Ghost((#bp) as nat), Ghost(self.#b.id()), Ghost(#cell));
         };
+        let held = match tile {
+            Some((tile, texts)) => {
+                let vars: Vec<Expr> =
+                    texts.iter().map(|x| parse_expr(x, span, &mut self.errors)).collect();
+                quote::quote_spanned! {span=> self.#tile(#th@.launch, #cell #(, #vars)*); }
+            }
+            None => quote::quote_spanned! {span=> self.#from(#th@.launch, #th@.tid, (#v as int)); },
+        };
         let proof = quote::quote_spanned! {span=>
             self.#quiet(#th@, #cell);
-            self.#from(#th@.launch, #th@.tid, (#v as int));
+            #held
             #[verifier::custom_err(#msg)]
             assert((#ld as int) == #value);
         };
@@ -4443,6 +4458,7 @@ impl<'k> Walker<'k> {
         for s in there {
             let index = s.index.as_ref()?;
             let flat = flat_of(s);
+            let mut tile = None;
             let (sites, thread, vars, which, value, copy) =
                 match self.copied.iter().find(|c| c.sites.contains(&s.id)) {
                     // (a copy is looked at once, at its first cell)
@@ -4469,6 +4485,7 @@ impl<'k> Walker<'k> {
                             Some(take) => ite(there_at(s, take, &thread, &vars), loaded, int(0)),
                             None => loaded,
                         };
+                        tile = self.tile_of(s, c, index, &flat);
                         (c.sites.clone(), thread, vars, which, value, true)
                     }
                     // (a copy whose value is not followed)
@@ -4515,6 +4532,7 @@ impl<'k> Walker<'k> {
                 thread,
                 vars,
                 value: copy.then(|| value.clone()),
+                tile,
             });
             values.push(value);
         }
@@ -4524,6 +4542,39 @@ impl<'k> Walker<'k> {
         }
         // (what that thread stored may be a cell that it loaded)
         Some(self.through_stores(value, origins))
+    }
+
+    /// Do the copies that the threads of the block issue at a statement lie side by side,
+    /// and their sources too (`mma::Tile`)? `s` is the write site of the first cell of the
+    /// copy, `index` its cell, `flat` the loops without barriers around it. The kernel then
+    /// has one lemma about any cell of the tile, and a load from the tile uses it: what the
+    /// load has to show for it is that its cell is one of the tile, which is a comparison,
+    /// where the lemma of a load of its own (`mma_K_from_J`, `staged_J`) names the thread
+    /// of the copy and the cell among its four.
+    ///
+    /// Not a tile: a copy under a condition or in a loop without barriers, one that leaves
+    /// cells between the copies of two threads, one with a source size (zeros where it
+    /// does not take its source), and one whose source is not laid out as its destination
+    /// is. A load from what such copies stage keeps the lemma of its own.
+    fn tile_of(&self, s: &Site, c: &Copied, index: &Sym, flat: &[usize]) -> Option<mma::Tile> {
+        if !flat.is_empty() || !s.guards.is_empty() || s.maybe.is_some() || c.take.is_some() {
+            return None;
+        }
+        // (the variable of a loop with barriers is a parameter of the lemma, with its bounds)
+        let bounded = |b: &usize| {
+            let b = &self.proto.binders[*b];
+            b.lo.is_some() && b.hi.is_some()
+        };
+        if !s.binders.iter().all(bounded) {
+            return None;
+        }
+        let cells = c.sites.len() as i128;
+        Some(mma::Tile {
+            first: sym::rows_from(index, cells)?,
+            cells,
+            src: c.src.clone(),
+            src_first: sym::rows_from(&c.src_ix, cells)?,
+        })
     }
 
     /// `mma_bf16(c, a, b)`: an event of the warp schedule, and the thread's fragment of the
@@ -4723,6 +4774,18 @@ impl<'k> Walker<'k> {
                 stored.extend(quote::quote_spanned! {span=>
                     self.#lemma(#s, #cell);
                 });
+            }
+            // Where the copies of a tile left the cell: the kernel's lemma about any cell
+            // of the tile (`tile_S`).
+            if o.tile.is_some() {
+                let tile = Ident::new(&mma::tile_name(o), span);
+                let texts: Vec<String> = o.vars.iter().map(|r| self.body_text(r)).collect();
+                let vars: Vec<Expr> =
+                    texts.iter().map(|x| parse_expr(x, span, &mut self.errors)).collect();
+                stored.extend(quote::quote_spanned! {span=>
+                    self.#tile(#l, #cell #(, #vars)*);
+                });
+                continue;
             }
             // Where a copy left the cell: the kernel's lemma for this word (`mma_K_from_J`).
             if o.value.is_some() {

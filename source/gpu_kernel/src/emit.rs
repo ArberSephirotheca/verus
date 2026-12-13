@@ -220,6 +220,97 @@ fn from_lemma(
     })
 }
 
+/// What any cell of a tile holds where the copies of the block phase before left it
+/// (`mma::Tile`): the copy that cell `i` is in is the copy of one thread of the block,
+/// which executes it and is alone with the cell (`held_K`), and what that copy carried
+/// there is the cell of the source at the same place in the tile. One lemma for the copies
+/// of a statement and about any cell they stage: every load from the tile uses it, at its
+/// own cell. The variable of a loop with barriers around the copies is a parameter: the
+/// lemma is about one iteration.
+fn tile_lemma(em: &mut Emit, o: &crate::mma::Origin, span: Span) -> Option<TokenStream> {
+    let proto = em.proto;
+    let t = o.tile.as_ref()?;
+    let name = format_ident!("{}", crate::mma::tile_name(o));
+    let (b, src) = (format_ident!("{}", o.buf), format_ident!("{}", t.src));
+    let line = proto.sites[o.sites[0]].span.start().line;
+    let cells = t.cells;
+    // the cell, counted from the first of the tile
+    let off = match t.first.as_int() {
+        Some(0) => "i".to_string(),
+        _ => format!("(i - {})", em.spec(&t.first, None)),
+    };
+    let bp_text = em.spec(&o.bp, None);
+    let vars: String = o.vars.iter().map(|r| format!(", {}", em.spec(r, None))).collect();
+    let msg = format!(
+        "the kernel inference takes a cell of `{}` to hold what the copy at line {} carried there, once the block has left the block phase of that copy; that a thread of the block executes the copy that the cell is in could not be shown",
+        o.buf, line
+    );
+    // the thread whose copy the cell is in
+    let mut cases = match cells {
+        1 => format!("let tid: nat = ({off}) as nat; "),
+        _ => format!("let tid: nat = ({off} / {cells}int) as nat; "),
+    };
+    for (k, site) in o.sites.iter().enumerate() {
+        // (the iteration by name first: the footprint asks for one)
+        let steps = format!(
+            "#[verifier::custom_err({msg:?})] assert(self.wr_{site}_at(l, tid{vars})); #[verifier::custom_err({msg:?})] assert(self.wr_{site}(l, 0, ({bp}) as nat, 0, tid, self.{buf}.id(), i)); self.held_{site}(l, tid, ({bp}) as nat, i{vars});",
+            bp = bp_text,
+            buf = o.buf
+        );
+        cases.push_str(&match cells {
+            1 => steps,
+            _ => format!("if {off} % {cells}int == {k} {{ {steps} }} "),
+        });
+    }
+    let proof = em.parse(&format!("{{ {cases} }}"));
+    let proof = crate::infer::respan(quote!(#proof), span);
+    // the iteration of the loop with barriers around the copies
+    let (mut iteration, mut within) = (Vec::new(), Vec::new());
+    for r in &o.vars {
+        let Sym::Var(binder) = r else { return None };
+        let binder = &proto.binders[*binder];
+        let v = format_ident!("{}", binder.name);
+        let lo = em.parse(&em.spec(binder.lo.as_ref()?, None));
+        let hi = em.parse(&em.spec(binder.hi.as_ref()?, None));
+        iteration.push(quote!(, #v: int));
+        within.push(quote!(#lo <= #v, #v < #hi,));
+    }
+    let outside = format!(
+        "the kernel inference takes what a thread loads from `{}` to be what the copy at line {} carried there; that the cell is one of those that the copies of the threads of the block stage could not be shown",
+        o.buf, line
+    );
+    let first = em.parse(&em.spec(&t.first, None));
+    let end = sym::add(t.first.clone(), sym::mul(sym::int(cells), Sym::Bdim));
+    let end = em.parse(&em.spec(&end, None));
+    let bp = em.parse(&bp_text);
+    let from = match t.src_first.as_int() {
+        Some(0) => off.clone(),
+        _ => format!("({} + {off})", em.spec(&t.src_first, None)),
+    };
+    let from = em.parse(&from);
+    let doc = format!(
+        " What cell `i` of the tile that the threads of the block stage in `{}` with the copy at line {} holds when the block has left the block phase of that copy: the cell of `{}` at the same place, whichever thread's copy the cell is in. A load from the tile uses it at its own cell.",
+        o.buf, line, t.src
+    );
+    Some(quote! {
+        #[doc = #doc]
+        pub proof fn #name(&self, l: Launch, i: int #(#iteration)*)
+            requires
+                l.wf(),
+                self.pre(l),
+                #(#within)*
+                #![verifier::custom_err(#outside)]
+                #first <= i,
+                #![verifier::custom_err(#outside)]
+                i < #end,
+                step(*self, l, 0, (#bp) as nat, self.#b.id(), i),
+            ensures
+                (l.run.at(self.#b.id(), i, 0, ((#bp) + 1) as nat) as int)
+                    == (l.run.grid().stable(self.#src.id(), #from) as int),
+        #proof
+    })
+}
+
 pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<Error>> {
     let proto = &inferred.protocol;
     let mut em = Emit { kernel, proto, errors: Vec::new() };
@@ -1009,8 +1100,16 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             var: &var_name,
             param_prefix: "self.",
         };
+        // The tiles that copies stage: one lemma each, for every load from it.
+        let mut tiles: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
         // The loads of a cell of a copy of 16 bytes that depends on the thread (RFC 0015).
         for (j, s) in plan.staged.iter().enumerate() {
+            if s.origin.tile.is_some() {
+                if tiles.insert(s.origin.sites[0]) {
+                    mma_fns.extend(tile_lemma(&mut em, &s.origin, s.span));
+                }
+                continue;
+            }
             // (a word of a multiply-accumulate has the lemma of its instruction)
             let of_a_product = |m: &crate::mma::Mma| {
                 m.words.is_some() && m.acc.is_some() && m.origins.contains(&s.origin)
@@ -1064,6 +1163,12 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             // What a cell that a word was loaded from holds where an asynchronous copy of the
             // block phase before left it (`mma::Origin::value`).
             for (j, o) in m.origins.iter().enumerate() {
+                if o.tile.is_some() {
+                    if tiles.insert(o.sites[0]) {
+                        mma_fns.extend(tile_lemma(&mut em, o, m.span));
+                    }
+                    continue;
+                }
                 let round = m.acc.as_ref().map(|acc| (acc.binder, &acc.lo, &acc.end));
                 let name = format!("mma_{}_from_{}", m.id, j);
                 let uses = ("for this multiply-accumulate", "a word of this instruction");

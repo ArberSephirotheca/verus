@@ -649,7 +649,7 @@ EXPERIMENTS = [
         "product-on-another-tile",
         "tensor/tile_rounds_same_tile.rs",
         "every round of a loop fetches tile 0 again and multiplies it; the kernel's function of what the copy "
-        "of round r carries says a cell of tile r, and so do the kernel's lemma about what a lane loads, the "
+        "of round r carries says a cell of tile r, and so do the kernel's lemma about any cell of the tile, the "
         "statement at each load and the words that a lane supplies to the product, so that the launch says "
         "the product on tile 0, then on tile 1; what the expansion states of the copy in flight is left out, "
         "and so is the proof that the thread leaves what the kernel promises after the wait of the round",
@@ -660,8 +660,12 @@ EXPERIMENTS = [
              "((128int * r) + %s)) }" % (6 + 2 * k, copied_cell("tid", k)), 1)
             for k in range(4)
         ] + [
-            ("stable(self.q.id(), %s)" % tile_cell(tid, off, None), "stable(self.q.id(), %s)" % tile_cell(tid, off, "r"), 1)
-            for tid in ("tid", "th__@.tid") for off in (0, 64, 4, 68)
+            ("== (l.run.grid().stable(self.q.id(), i) as int)",
+             "== (l.run.grid().stable(self.q.id(), ((128int * (r as int)) + i)) as int)", 1),
+        ] + [
+            ("stable(self.q.id(), %s)" % tile_cell("th__@.tid", off, None),
+             "stable(self.q.id(), %s)" % tile_cell("th__@.tid", off, "r"), 1)
+            for off in (0, 64, 4, 68)
         ] + [
             ("q(%s)" % tile_cell("tid__", off, None), "q(%s)" % tile_cell("tid__", off, "v__"), 1)
             for off in (0, 64, 4, 68)
