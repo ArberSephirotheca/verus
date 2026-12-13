@@ -153,6 +153,9 @@ pub struct Plan {
     /// The loads of a cell of a copy of 16 bytes that depends on the thread (RFC 0015), from
     /// the walk for values.
     pub staged: Vec<crate::mma::Staged>,
+    /// The locals that a loop carries from one iteration to the next, with what each holds
+    /// at the head of an iteration (RFC 0015, stage 3), from the walk for values.
+    pub carried: Option<crate::mma::Carried>,
 }
 
 /// The kinds of reason why the values of a kernel are not followed. The code of a kind is
@@ -975,9 +978,10 @@ pub fn plan(
             }
         });
     }
-    // (of an accumulator also what its register holds before the loop, and the bounds)
+    // (of an accumulator also what its register holds before the loop, and the bounds;
+    // of a register that the loop carries, what the locals carried with it are made of)
     for a in mmas.iter().filter_map(|m| m.acc.as_ref()) {
-        for w in a.init.iter().chain([&a.lo, &a.end]) {
+        for w in a.init.iter().chain([&a.lo, &a.end]).chain(a.also.iter()) {
             w.walk(&mut |x| {
                 if let Sym::Load(..) = x {
                     loads.insert(x.clone());
@@ -1084,7 +1088,15 @@ pub fn plan(
         }
     }
     let staged = shadow.staged.clone();
-    Ok(Plan { stores, loads, last, outputs, underived, transitions, mmas, staged })
+    let carried = shadow.carried.clone();
+    for w in carried.iter().flat_map(|c| c.mentions.iter()) {
+        w.walk(&mut |x| {
+            if let Sym::Load(..) = x {
+                loads.insert(x.clone());
+            }
+        });
+    }
+    Ok(Plan { stores, loads, last, outputs, underived, transitions, mmas, staged, carried })
 }
 
 /// The block phases that a phase by cases may be.

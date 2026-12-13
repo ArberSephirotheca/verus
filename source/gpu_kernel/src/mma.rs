@@ -167,6 +167,99 @@ pub struct Acc {
     pub end: Sym,
     /// What the register holds before the loop: four floats.
     pub init: Vec<Sym>,
+    /// A register that the iteration assigns again after the instruction (RFC 0015, stage
+    /// 3; one of the locals of `Carried`): what its four elements hold at the head of the
+    /// next iteration, as values of this one. `None`: the lane's fragment of the result,
+    /// and nothing else in the loop is carried.
+    pub next: Option<Vec<Sym>>,
+    /// What the functions of the instruction take besides what its own words mention: the
+    /// values of the locals that the loop carries with the register (`Carried::mentions`).
+    pub also: Vec<Sym>,
+    /// The places of `mma_K_acc` and of `mma_K_c` in what decreases; `_d` and `_frag` follow
+    /// `_c`.
+    pub rank: (usize, usize),
+}
+
+impl Acc {
+    /// The register of an accumulator of RFC 0012, which only the instruction assigns.
+    pub fn plain(reg: String, binder: usize, lo: Sym, end: Sym, init: Vec<Sym>) -> Acc {
+        Acc { reg, binder, lo, end, init, next: None, also: Vec::new(), rank: (0, 1) }
+    }
+}
+
+/// The locals of a loop that an iteration assigns and the next one reads, where the
+/// expansion derives what each holds (RFC 0015, stage 3): floats, and registers of four
+/// floats that a multiply-accumulate of the loop takes as its C (`Acc::next`). What a local
+/// holds at the head of an iteration is then a function of the iteration and the thread,
+/// defined by recursion as `mma_K_acc` is: the value before the loop, then the last value of
+/// the iteration before. A shuffle in such a loop gives a lane what the lane that it names
+/// supplied, which is a function of the iteration and that lane as well (`Shuffle`). The
+/// loop is a `for v in lo..hi` outside every other loop, as the loop of an accumulator.
+#[derive(Clone, Debug)]
+pub struct Carried {
+    /// The variable of the loop.
+    pub binder: usize,
+    pub lo: Sym,
+    pub end: Sym,
+    /// The floats, in the order of their functions: the last value of one may name the
+    /// function of an earlier one at the next iteration.
+    pub locals: Vec<Local>,
+    /// The shuffles whose operand is stated of every lane, in the order of the walk.
+    pub shuffles: Vec<Shuffle>,
+    /// The multiply-accumulates whose registers the loop carries, by number.
+    pub accs: Vec<usize>,
+    /// Every value that the functions are made of: what they mention is what they take.
+    pub mentions: Vec<Sym>,
+}
+
+/// A float local that a loop carries.
+#[derive(Clone, Debug)]
+pub struct Local {
+    pub name: String,
+    /// What it holds before the loop.
+    pub init: Sym,
+    /// What it holds at the head of the next iteration, as a value of this one.
+    pub next: Sym,
+}
+
+/// A shuffle by a constant mask in a loop that carries locals.
+#[derive(Clone, Debug)]
+pub struct Shuffle {
+    /// Its number among the shuffles of the kernel, in the order of the walk.
+    pub id: usize,
+    pub span: Span,
+    /// Its position in the warp schedule.
+    pub pos: Sym,
+    pub mask: i128,
+    /// What the thread supplies, a float.
+    pub operand: Sym,
+}
+
+/// The name of the function of a float local that a loop carries.
+pub fn at_name(local: &str) -> String {
+    format!("{}_at", local)
+}
+
+/// The name of the function of what a thread supplies to shuffle `id`.
+pub fn shfl_name(id: usize) -> String {
+    format!("shfl_{}", id)
+}
+
+/// Is the template that of a function that the expansion derives (of a multiply-accumulate,
+/// of a carried local, of a shuffle)? What such a function says of a thread it says of any.
+pub fn derived(template: &str) -> bool {
+    let Some(rest) = template.strip_prefix("Self::") else { return false };
+    let name: String =
+        rest.chars().take_while(|c| *c == '_' || c.is_ascii_alphanumeric()).collect();
+    rest[name.len()..].starts_with('(')
+        && (name.starts_with("mma_") || name.starts_with("shfl_") || name.ends_with("_at"))
+}
+
+/// Can a local of this name have a function `NAME_at`? Not where the name is one of those
+/// the expansion writes itself (`wr_3_at` is the footprint of a store in a loop).
+pub fn can_carry(local: &str) -> bool {
+    let generated = ["wr_", "rd_", "mma_", "shfl_", "held_", "val_", "alone_", "tile_"];
+    !generated.iter().any(|p| local.starts_with(p)) && !local.ends_with("__")
 }
 
 /// Can a word be stated of any lane? It is then a function of the launch and of the thread:
@@ -185,7 +278,7 @@ pub fn expressible_in(s: &Sym, var: Option<usize>) -> bool {
         Sym::BlockLoad(..) | Sym::WarpLoad(..) | Sym::Mem(..) => true,
         Sym::At(_, _, bp) => bp.as_int() != Some(0),
         Sym::Var(v) => Some(*v) != var,
-        Sym::Spec(template, _) => !template.starts_with("Self::mma_"),
+        Sym::Spec(template, _) => !derived(template),
         _ => false,
     })
 }
@@ -293,6 +386,27 @@ pub struct Item {
     pub decreases: Option<String>,
     pub body: String,
     pub doc: String,
+    /// The definition is folded (`#[verifier::opaque]`): a proof that needs it opens it.
+    pub folded: bool,
+}
+
+/// A lemma of the kernel type that opens folded functions by one step. It takes what the
+/// functions take, a buffer as a function of the cell, so that a lemma of the author calls it
+/// with the cells that the host has.
+pub struct Lemma {
+    pub name: String,
+    /// Its parameters after the signature's.
+    pub last: String,
+    pub requires: Vec<String>,
+    pub ensures: Vec<String>,
+    pub proof: String,
+    pub doc: String,
+}
+
+/// A function of a carried local or of a shuffle: its name, and what it is.
+pub struct Named {
+    pub name: String,
+    pub item: Item,
 }
 
 impl Sig {
@@ -365,7 +479,16 @@ impl Sig {
         let mut all: Vec<Sym> = ab.to_vec();
         all.extend(acc.init.iter().cloned());
         all.push(acc.lo.clone());
+        all.extend(acc.also.iter().cloned());
         Sig { looped: true, ..Sig::of(kernel, id, &all) }
+    }
+
+    /// Of the locals that a loop carries and of its shuffles: what any of the values of the
+    /// loop mentions. The functions of its multiply-accumulates take the same (`Acc::also`).
+    pub fn carried(kernel: &Kernel, c: &Carried) -> Sig {
+        let mut all = c.mentions.clone();
+        all.push(c.lo.clone());
+        Sig { looped: true, ..Sig::of(kernel, 0, &all) }
     }
 
     /// The name of one of the instruction's items: `mma_K_word`.
@@ -467,6 +590,47 @@ impl Sig {
         let (prefix, args) = self.prefix_at(Some(at));
         let template =
             format!("Self::{}({prefix}(({}0) as nat), {e})", self.item("acc"), sym::HOLE);
+        Sym::F(F::Kept, vec![Sym::Spec(template, args)])
+    }
+
+    /// Element `e` of the thread's fragment of the result of an accumulator in the
+    /// iteration in which the loop variable is `at`: `mma_K_d` at the lane's row and column
+    /// (`result_at`), and of a register that the loop carries the folded `mma_K_frag`.
+    pub fn fragment(&self, e: usize, at: &Sym, acc: &Acc) -> Sym {
+        if acc.next.is_none() {
+            return self.result_at(e, Some(at));
+        }
+        let (prefix, args) = self.prefix_at(Some(at));
+        let template =
+            format!("Self::{}({prefix}(({}0) as nat), {e})", self.item("frag"), sym::HOLE);
+        Sym::F(F::Kept, vec![Sym::Spec(template, args)])
+    }
+
+    /// What the float local `name` of the thread holds at the head of the iteration in
+    /// which the loop variable is `at` (after the loop: at its value then): `NAME_at`.
+    pub fn local_at(&self, name: &str, at: &Sym) -> Sym {
+        let (prefix, args) = self.prefix_at(Some(at));
+        let template = format!("Self::{}({prefix}(({}0) as nat))", at_name(name), sym::HOLE);
+        Sym::F(F::Kept, vec![Sym::Spec(template, args)])
+    }
+
+    /// What the thread supplies to shuffle `id` in the iteration in which the loop variable
+    /// is `at`: `shfl_N`.
+    pub fn supplied(&self, id: usize, at: &Sym) -> Sym {
+        let (prefix, args) = self.prefix_at(Some(at));
+        let template = format!("Self::{}({prefix}(({}0) as nat))", shfl_name(id), sym::HOLE);
+        Sym::F(F::Kept, vec![Sym::Spec(template, args)])
+    }
+
+    /// What that shuffle gives the thread: what the lane that the mask names supplies, the
+    /// same function at that lane of the thread's warp.
+    pub fn shuffled(&self, id: usize, mask: i128, at: &Sym) -> Sym {
+        let (prefix, args) = self.prefix_at(Some(at));
+        let tid = format!("(({}0) as nat)", sym::HOLE);
+        let template = format!(
+            "Self::{}({prefix}({tid} / 32) * 32 + xor_lane({tid} % 32, {mask}u32))",
+            shfl_name(id)
+        );
         Sym::F(F::Kept, vec![Sym::Spec(template, args)])
     }
 
@@ -593,6 +757,7 @@ impl Sig {
                 doc: format!(
                     " Word `slot__` of what thread `tid__` supplies to the multiply-accumulate at line {line} of the kernel: registers 0 to 3 of A, 4 and 5 of B, and in 6 to 9 the bits of its four elements of C. A buffer is a function of the cell."
                 ),
+                folded: false,
             }),
             Some(acc) => {
                 let var = &acc.reg;
@@ -605,6 +770,7 @@ impl Sig {
                     doc: format!(
                         " Word `slot__` of what thread `tid__` supplies as A and B to the multiply-accumulate at line {line} of the kernel, in the iteration in which the loop variable is `v__`: registers 0 to 3 of A, 4 and 5 of B. A buffer is a function of the cell."
                     ),
+                    folded: false,
                 });
                 let mut init = String::new();
                 for (e, f) in acc.init.iter().enumerate() {
@@ -624,20 +790,51 @@ impl Sig {
                     doc: format!(
                         " Element `e__` of what the register `{var}` of thread `tid__` holds before the loop."
                     ),
+                    folded: false,
                 });
+                let (body, then) = match &acc.next {
+                    None => (
+                        format!(
+                            "if v__ <= {lo} {{ Self::{init}({p}tid__, e__) }} else {{ Self::{d}({p}v__ - 1, tid__ / 32, mma_row(tid__ % 32, e__), mma_col(tid__ % 32, e__)) }}",
+                            init = self.item("init"),
+                            d = self.item("d"),
+                        ),
+                        format!(
+                            "the thread's fragment of what the multiply-accumulate at line {line} computed in the iteration before"
+                        ),
+                    ),
+                    // (a register that the iteration assigns again: element by element)
+                    Some(next) => {
+                        let mut text = format!(
+                            "if v__ <= {lo} {{ Self::{}({p}tid__, e__) }} else ",
+                            self.item("init")
+                        );
+                        for (e, t) in self.before(next, acc.binder).iter().enumerate() {
+                            if e + 1 < next.len() {
+                                text.push_str(&format!("if e__ == {} {{ {} }} else ", e, t));
+                            } else {
+                                text.push_str(&format!("{{ {} }}", t));
+                            }
+                        }
+                        (
+                            text,
+                            format!(
+                                "what the iteration before assigned to it last, from the thread's fragment of what the multiply-accumulate at line {line} computed there. The definition is folded: `{}` opens it by one step",
+                                self.item("acc_is")
+                            ),
+                        )
+                    }
+                };
                 out.push(Item {
                     what: "acc",
                     last: "v__: int, tid__: nat, e__: nat".into(),
                     ty: "f32",
-                    decreases: Some(format!("v__ - {lo}, 0int")),
-                    body: format!(
-                        "if v__ <= {lo} {{ Self::{init}({p}tid__, e__) }} else {{ Self::{d}({p}v__ - 1, tid__ / 32, mma_row(tid__ % 32, e__), mma_col(tid__ % 32, e__)) }}",
-                        init = self.item("init"),
-                        d = self.item("d"),
-                    ),
+                    decreases: Some(format!("v__ - {lo}, {}int", acc.rank.0)),
+                    body,
                     doc: format!(
-                        " Element `e__` of what the register `{var}` of thread `tid__` holds at the head of the iteration in which the loop variable is `v__` (and after the loop, with the value the variable has then): what it held before the loop, then the thread's fragment of what the multiply-accumulate at line {line} computed in the iteration before."
+                        " Element `e__` of what the register `{var}` of thread `tid__` holds at the head of the iteration in which the loop variable is `v__` (and after the loop, with the value the variable has then): what it held before the loop, then {then}."
                     ),
+                    folded: acc.next.is_some(),
                 });
                 out.push(Item {
                     what: "word",
@@ -650,6 +847,7 @@ impl Sig {
                         acc = self.item("acc"),
                     ),
                     doc: " Word `slot__` of what thread `tid__` supplies to it in that iteration: in 6 to 9 the bits of the register.".into(),
+                    folded: false,
                 });
             }
         }
@@ -666,9 +864,10 @@ impl Sig {
                 }
                 _ => " Element (r__, j__) of its C: the float whose bits a lane supplies.",
             };
+            let first = acc.map_or(1, |a| a.rank.1);
             let rank = match what {
-                "d" => Some(2),
-                "c" => Some(1),
+                "d" => Some(first + 1),
+                "c" => Some(first),
                 _ => None,
             };
             out.push(Item {
@@ -678,6 +877,230 @@ impl Sig {
                 decreases: rank.filter(|_| self.looped).map(|k| format!("v__ - {lo}, {k}int")),
                 body,
                 doc: doc.into(),
+                folded: what == "d",
+            });
+        }
+        // The fragment of a lane, under a name of its own: what the locals of a loop that
+        // carries the register are made of.
+        if let Some(acc) = acc.filter(|a| a.next.is_some()) {
+            out.push(Item {
+                what: "frag",
+                last: "v__: int, tid__: nat, e__: nat".into(),
+                ty: "f32",
+                decreases: Some(format!("v__ - {lo}, {}int", acc.rank.1 + 2)),
+                body: format!(
+                    "Self::{}({p}v__, tid__ / 32, mma_row(tid__ % 32, e__), mma_col(tid__ % 32, e__))",
+                    self.item("d")
+                ),
+                doc: format!(
+                    " Element `e__` of the fragment of thread `tid__` of what the multiply-accumulate at line {line} computes in the iteration in which the loop variable is `v__`. Folded: `{}` says which element of the result it is, `{}` what the device computed it from.",
+                    self.item("frag_d"),
+                    self.item("frag_is")
+                ),
+                folded: true,
+            });
+        }
+        out
+    }
+
+    /// Values of the iteration in which the loop variable `binder` is `v__ - 1`, as texts
+    /// inside the functions: what a carried local holds at the head of iteration `v__`.
+    fn before(&self, next: &[Sym], binder: usize) -> Vec<String> {
+        let earlier = sym::sub(Sym::Var(binder), sym::int(1));
+        next.iter().map(|x| self.text(&x.subst(binder, &earlier))).collect()
+    }
+
+    /// The functions of the float locals that a loop carries and of its shuffles
+    /// (`Carried`), in the order in which they are written. All are folded.
+    pub fn carried_items(&self, c: &Carried) -> Vec<Named> {
+        let lo = self.text(&c.lo);
+        let mut out = Vec::new();
+        for (k, l) in c.locals.iter().enumerate() {
+            let next = &self.before(std::slice::from_ref(&l.next), c.binder)[0];
+            out.push(Named {
+                name: at_name(&l.name),
+                item: Item {
+                    what: "at",
+                    last: "v__: int, tid__: nat".into(),
+                    ty: "f32",
+                    decreases: Some(format!("v__ - {lo}, {k}int")),
+                    body: format!(
+                        "if v__ <= {lo} {{ {} }} else {{ {} }}",
+                        self.text(&l.init),
+                        next
+                    ),
+                    doc: format!(
+                        " What the local `{}` of thread `tid__` holds at the head of the iteration in which the loop variable is `v__` (and after the loop, with the value the variable has then): what it held before the loop, then what the iteration before assigned to it last. A buffer is a function of the cell. The definition is folded: `m_at_is` opens it by one step.",
+                        l.name
+                    ),
+                    folded: true,
+                },
+            });
+        }
+        // (after the functions of the locals and of every multiply-accumulate)
+        let first = c.locals.len() + 4 * c.accs.len();
+        for (k, sh) in c.shuffles.iter().enumerate() {
+            let line = sh.span.start().line;
+            out.push(Named {
+                name: shfl_name(sh.id),
+                item: Item {
+                    what: "shfl",
+                    last: "v__: int, tid__: nat".into(),
+                    ty: "f32",
+                    decreases: Some(format!("v__ - {lo}, {}int", first + k)),
+                    body: self.text(&sh.operand),
+                    doc: format!(
+                        " What thread `tid__` supplies to the shuffle at line {line} of the kernel in the iteration in which the loop variable is `v__`. The shuffle gives a lane what the lane that its mask names supplies: this function at that lane. Folded: `shfl_is` opens it."
+                    ),
+                    folded: true,
+                },
+            });
+        }
+        out
+    }
+
+    /// The folded functions that a text names, as the statements that open them.
+    fn reveals(&self, c: &Carried, texts: &[&str]) -> String {
+        let mut names: Vec<String> = Vec::new();
+        for id in &c.accs {
+            for what in ["acc", "frag", "d"] {
+                names.push(format!("mma_{}_{}", id, what));
+            }
+        }
+        names.extend(c.locals.iter().map(|l| at_name(&l.name)));
+        names.extend(c.shuffles.iter().map(|s| shfl_name(s.id)));
+        let mut out = String::new();
+        for n in names {
+            let call = format!("Self::{}(", n);
+            if texts.iter().any(|t| t.contains(&call)) {
+                out.push_str(&format!("reveal({}::{}); ", self.kernel, n));
+            }
+        }
+        out
+    }
+
+    /// The lemmas that open the functions of a register that a loop carries: `mma_K_acc_is`
+    /// (what the register holds: before the loop, and from what the iteration before
+    /// computed), `mma_K_frag_d` (the fragment of a lane as an element of the result) and
+    /// `mma_K_frag_is` (as the device's function of a row of A, a column of B and the
+    /// element of the lane's own register).
+    pub fn acc_lemmas(&self, acc: &Acc, c: &Carried) -> Vec<Lemma> {
+        let Some(next) = &acc.next else { return Vec::new() };
+        let p = self.passed();
+        let lo = self.text(&acc.lo);
+        let (f_acc, f_frag, f_d) = (self.item("acc"), self.item("frag"), self.item("d"));
+        let texts = self.before(next, acc.binder);
+        let first: Vec<String> = (0..next.len())
+            .map(|e| {
+                format!(
+                    "Self::{f_acc}({p}v__, tid__, {e}) == Self::{}({p}tid__, {e})",
+                    self.item("init")
+                )
+            })
+            .collect();
+        let later: Vec<String> = texts
+            .iter()
+            .enumerate()
+            .map(|(e, t)| format!("Self::{f_acc}({p}v__, tid__, {e}) == {t}"))
+            .collect();
+        let ensures = vec![
+            format!("v__ <= {lo} ==> {}", first.join(" && ")),
+            format!("v__ > {lo} ==> {}", later.join(" && ")),
+        ];
+        let named: Vec<&str> = ensures.iter().map(|t| t.as_str()).collect();
+        let is = Lemma {
+            name: self.item("acc_is"),
+            last: "v__: int, tid__: nat".into(),
+            requires: Vec::new(),
+            proof: format!("{{ {} }}", self.reveals(c, &named)),
+            ensures,
+            doc: format!(
+                " What the register `{}` holds: before the loop, and at the head of an iteration from what the iteration before computed. (The functions of the locals are folded; this lemma and the ones beside it open them, each by one step.)",
+                acc.reg
+            ),
+        };
+        let at = "mma_row(tid__ % 32, e__), mma_col(tid__ % 32, e__)";
+        let frag_d = Lemma {
+            name: self.item("frag_d"),
+            last: "v__: int, tid__: nat, e__: nat".into(),
+            requires: Vec::new(),
+            ensures: vec![format!(
+                "Self::{f_frag}({p}v__, tid__, e__) == Self::{f_d}({p}v__, tid__ / 32, {at})"
+            )],
+            proof: format!("{{ reveal({k}::{f_d}); reveal({k}::{f_frag}); }}", k = self.kernel),
+            doc: " The fragment of a lane, as an element of what the instruction computes.".into(),
+        };
+        let frag_is = Lemma {
+            name: self.item("frag_is"),
+            last: "v__: int, tid__: nat, e__: nat".into(),
+            requires: vec!["e__ < 4".into()],
+            ensures: vec![format!(
+                "Self::{f_frag}({p}v__, tid__, e__) == mma_bf16_elem({at}, Seq::new(16, |k__: int| Self::{a}({p}v__, tid__ / 32, mma_row(tid__ % 32, e__), k__)), Seq::new(16, |k__: int| Self::{b}({p}v__, tid__ / 32, k__, mma_col(tid__ % 32, e__))), Self::{f_acc}({p}v__, tid__, e__))",
+                a = self.item("a"),
+                b = self.item("b"),
+            )],
+            proof: format!(
+                "{{ reveal({k}::{f_d}); reveal({k}::{f_frag}); reveal({k}::{f_acc}); assert(tid__ == (tid__ / 32) * 32 + tid__ % 32); }}",
+                k = self.kernel
+            ),
+            doc: " The fragment of a lane: the device's function of a row of A, a column of B and the element of the lane's own register.".into(),
+        };
+        vec![is, frag_d, frag_is]
+    }
+
+    /// The lemmas that open the functions of the float locals of a loop (`m_at_is`) and of
+    /// what a thread supplies to its shuffles (`shfl_is`).
+    pub fn carried_lemmas(&self, c: &Carried) -> Vec<Lemma> {
+        let p = self.passed();
+        let lo = self.text(&c.lo);
+        let mut out = Vec::new();
+        if !c.locals.is_empty() {
+            let (mut first, mut later) = (Vec::new(), Vec::new());
+            for l in &c.locals {
+                let f = at_name(&l.name);
+                let next = &self.before(std::slice::from_ref(&l.next), c.binder)[0];
+                first.push(format!("Self::{f}({p}v__, tid__) == {}", self.text(&l.init)));
+                later.push(format!("Self::{f}({p}v__, tid__) == {next}"));
+            }
+            let ensures = vec![
+                format!("v__ <= {lo} ==> {}", first.join(" && ")),
+                format!("v__ > {lo} ==> {}", later.join(" && ")),
+            ];
+            let named: Vec<&str> = ensures.iter().map(|t| t.as_str()).collect();
+            let names: Vec<String> = c.locals.iter().map(|l| format!("`{}`", l.name)).collect();
+            out.push(Lemma {
+                name: "m_at_is".into(),
+                last: "v__: int, tid__: nat".into(),
+                requires: Vec::new(),
+                proof: format!("{{ {} }}", self.reveals(c, &named)),
+                ensures,
+                doc: format!(
+                    " What {} {}: before the loop, and at the head of an iteration from what the iteration before computed.",
+                    names.join(", "),
+                    if names.len() == 1 { "holds" } else { "hold" }
+                ),
+            });
+        }
+        if !c.shuffles.is_empty() {
+            let ensures: Vec<String> = c
+                .shuffles
+                .iter()
+                .map(|sh| {
+                    format!(
+                        "Self::{}({p}v__, tid__) == {}",
+                        shfl_name(sh.id),
+                        self.text(&sh.operand)
+                    )
+                })
+                .collect();
+            let named: Vec<&str> = ensures.iter().map(|t| t.as_str()).collect();
+            out.push(Lemma {
+                name: "shfl_is".into(),
+                last: "v__: int, tid__: nat".into(),
+                requires: Vec::new(),
+                proof: format!("{{ {} }}", self.reveals(c, &named)),
+                ensures,
+                doc: " What a thread supplies to the shuffles of an iteration.".into(),
             });
         }
         out
@@ -687,7 +1110,7 @@ impl Sig {
     /// instruction's functions in the kernel (`Sig::prefix`, printed for the launch `l`; of
     /// an accumulator with the loop variable after them), `pos` its position in the
     /// schedule of the warp.
-    pub fn kept_proof(&self, prefix: &str, pos: &str) -> String {
+    pub fn kept_proof(&self, prefix: &str, pos: &str, carried: bool) -> String {
         let (a, b) = (self.item("a"), self.item("b"));
         // (an accumulator: the lane supplied the bits of its register, and C is the register)
         let of_bits = if self.looped {
@@ -706,13 +1129,20 @@ impl Sig {
         let c_lane = "((r % 8) * 4 + j / 2) as nat";
         let c_slot = "(6 + (if r >= 8 { 2int } else { 0 }) + j % 2) as nat";
         format!(
-            "{{ reveal({ty}::{d}); assert forall|k__: int| 0 <= k__ < 16 implies mma_a(l.run, warp, {pos}, r, k__) == Self::{a}({prefix}warp, r, k__) by {{ let lane__ = ((r % 8) * 4 + (k__ % 8) / 2) as nat; let i__ = ((if k__ >= 8 {{ 4int }} else {{ 0 }}) + (if r >= 8 {{ 2int }} else {{ 0 }}) + k__ % 2) as nat; {in_a} }} \
+            "{{ reveal({ty}::{d}); {open} assert forall|k__: int| 0 <= k__ < 16 implies mma_a(l.run, warp, {pos}, r, k__) == Self::{a}({prefix}warp, r, k__) by {{ let lane__ = ((r % 8) * 4 + (k__ % 8) / 2) as nat; let i__ = ((if k__ >= 8 {{ 4int }} else {{ 0 }}) + (if r >= 8 {{ 2int }} else {{ 0 }}) + k__ % 2) as nat; {in_a} }} \
              assert forall|k__: int| 0 <= k__ < 16 implies mma_b(l.run, warp, {pos}, k__, j) == Self::{b}({prefix}warp, k__, j) by {{ let lane__ = (j * 4 + (k__ % 8) / 2) as nat; let i__ = ((if k__ >= 8 {{ 2int }} else {{ 0 }}) + k__ % 2) as nat; {in_b} }} \
              {in_c} {of_bits} \
              assert(Seq::new(16, |k__: int| mma_a(l.run, warp, {pos}, r, k__)) =~= Seq::new(16, |k__: int| Self::{a}({prefix}warp, r, k__))); \
              assert(Seq::new(16, |k__: int| mma_b(l.run, warp, {pos}, k__, j)) =~= Seq::new(16, |k__: int| Self::{b}({prefix}warp, k__, j))); }}",
             ty = self.kernel,
             d = self.item("d"),
+            // (a register that the loop carries: its function is folded, and C is read
+            // from it inside the definition of the element)
+            open = if carried {
+                format!("reveal({}::{});", self.kernel, self.item("acc"))
+            } else {
+                String::new()
+            },
             in_a = operand("lane__", "i__ / 2"),
             in_b = operand("lane__", "4 + i__ / 2"),
             in_c = operand(c_lane, c_slot),
@@ -837,13 +1267,13 @@ mod tests {
         let ab: Vec<Sym> = (0..6)
             .map(|r| load("q", sym::add(sym::mul(Sym::Var(2), sym::int(8)), sym::int(r))))
             .collect();
-        let acc = Acc {
-            reg: "d".into(),
-            binder: 2,
-            lo: Sym::Param("n".into()),
-            end: sym::add(Sym::Param("n".into()), sym::int(4)),
-            init: (0..4).map(|e| sym::of_bits(load("c", sym::int(e)))).collect(),
-        };
+        let acc = Acc::plain(
+            "d".into(),
+            2,
+            Sym::Param("n".into()),
+            sym::add(Sym::Param("n".into()), sym::int(4)),
+            (0..4).map(|e| sym::of_bits(load("c", sym::int(e)))).collect(),
+        );
         let sig = Sig::looped(&k, 5, &ab, &acc);
         // what A and B, the register before the loop and the first value of the variable mention
         assert_eq!(sig.passed(), "q, c, n, ");

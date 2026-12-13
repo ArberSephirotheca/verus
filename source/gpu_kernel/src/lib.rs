@@ -2562,10 +2562,13 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
             ),
             Some(vec![(true, true), (true, false)])
         );
-        // not: the body changes the register elsewhere, or an element of it
+        // the body may change the register after the instruction, or an element of it: the
+        // register is then what the iteration before left (RFC 0015, stage 3)
+        assert_eq!(looped("", "", "for i in 0..4", "d = mma_bf16(d, a, b); d[0] = 0.0;"), yes);
+        assert_eq!(looped("", "", "for i in 0..4", "d = mma_bf16(d, a, b); d = acc;"), yes);
+        // not: the body changes the register before the instruction of the iteration
         let no = |r: Option<Vec<(bool, bool)>>| r.is_none() || r == Some(vec![(false, false)]);
-        assert!(no(looped("", "", "for i in 0..4", "d = mma_bf16(d, a, b); d[0] = 0.0;")));
-        assert!(no(looped("", "", "for i in 0..4", "d = mma_bf16(d, a, b); d = acc;")));
+        assert!(no(looped("", "", "for i in 0..4", "d[0] = 0.0; d = mma_bf16(d, a, b);")));
         // not: the instruction is in a loop inside the loop (under a condition in the loop
         // it is not accepted at all: the iterations then differ in their collectives)
         assert!(no(looped("", "", "for i in 0..4", "for j in 0..2 { d = mma_bf16(d, a, b); }")));
@@ -2585,6 +2588,208 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
                 store
             )
         )));
+    }
+
+    // ---- what a loop carries (RFC 0015, stage 3) ------------------------------------------
+
+    #[test]
+    fn a_register_changed_after_its_product_is_a_function_of_the_round() {
+        let src = tile(
+            "",
+            "let mut d = acc; for i in 0..4 { d = mma_bf16(d, a, b); d[0] = d[0] * 0.5; } s[g * 8 + 2 * t] = d[0];",
+        );
+        let a = analysed(&src);
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let system = plan.carried.as_ref().expect("the loop carries the register");
+        assert!(system.locals.is_empty() && system.shuffles.is_empty());
+        assert_eq!(system.accs, vec![0]);
+        let acc = plan.mmas[0].acc.as_ref().expect("the register is a function of the round");
+        let next = acc.next.as_ref().expect("with what a round leaves of it");
+        // element 0 is the fragment by a half, the others the fragment
+        assert!(
+            text(&a, &next[0]).starts_with("fmul((Self::mma_0_frag("),
+            "{}",
+            text(&a, &next[0])
+        );
+        assert!(text(&a, &next[1]).starts_with("(Self::mma_0_frag("), "{}", text(&a, &next[1]));
+        // after the loop the register is the function at the last value of the variable
+        assert!(
+            text(&a, &plan.stores[0].value).contains("Self::mma_0_acc(")
+                && text(&a, &plan.stores[0].value).contains("4int, (((tid as int)) as nat), 0)"),
+            "{}",
+            text(&a, &plan.stores[0].value)
+        );
+        let (out, errors) = expansion(&src);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let out = squeezed(&out);
+        let sig = "q:spec_fn(int)->u32,kt:spec_fn(int)->u32,c:spec_fn(int)->u32,";
+        for part in [
+            // the functions of the loop are folded, and one group by their ranks
+            format!("#[verifier::opaque]pubopenspecfnmma_0_acc({sig}v__:int,tid__:nat,e__:nat)->f32decreasesv__-0int,0int"),
+            format!("#[verifier::opaque]pubopenspecfnmma_0_frag({sig}v__:int,tid__:nat,e__:nat)->f32"),
+            format!("specfnmma_0_d({sig}v__:int,warp__:nat,r__:int,j__:int)->f32decreasesv__-0int,2int"),
+            // by elements: what the round before left
+            "elseife__==0{fmul((Self::mma_0_frag(".to_string(),
+            // the lemmas that unfold a round, and the fragment as the device's function
+            format!("pubprooffnmma_0_acc_is({sig}v__:int,tid__:nat)"),
+            format!("pubprooffnmma_0_frag_d({sig}v__:int,tid__:nat,e__:nat)"),
+            format!("pubprooffnmma_0_frag_is({sig}v__:int,tid__:nat,e__:nat)"),
+            "ensuresSelf::mma_0_frag(q,kt,c,v__,tid__,e__)==mma_bf16_elem(mma_row(tid__%32,e__),mma_col(tid__%32,e__),".to_string(),
+            // in the body: before the loop, and at the end of a round
+            "Self::mma_0_acc_is(|i__:int|(th__@.launch.run.grid().stable(self.q.id(),i__)),".to_string(),
+            // at the instruction the result is the fragment
+            "Self::mma_0_frag_d(".to_string(),
+        ] {
+            assert!(out.contains(&part), "{} is not in {}", part, out);
+        }
+        // (an accumulator that nothing else changes keeps its form)
+        let (plain, errors) = expansion(&tile(
+            "",
+            "let mut d = acc; for i in 0..4 { d = mma_bf16(d, a, b); } s[g * 8 + 2 * t] = d[0];",
+        ));
+        assert!(errors.is_empty(), "{:?}", errors);
+        let plain = squeezed(&plain);
+        assert!(
+            !plain.contains("mma_0_frag") && plain.contains("prooffnmma_0_carried("),
+            "{}",
+            plain
+        );
+    }
+
+    /// A kernel whose loop takes a maximum across lanes by a shuffle in every round.
+    fn rounds_max(requires: &str, params: &str, body: &str) -> String {
+        format!(
+            "kernel fn pair_max(x: &Buf<f32>, out: &Buf<f32>, rounds: u32{params})
+                requires grid_dim() == 1, {requires}, rounds <= 4, 64 * rounds <= x.len(), 64 <= out.len()
+            {{
+                let mut m: f32 = uint_as_float(0xff80_0000);
+                for r in 0..rounds {{
+                    let v = x[64 * r + thread_idx()];
+                    {body}
+                }}
+                out[thread_idx()] = m;
+            }}"
+        )
+    }
+
+    #[test]
+    fn a_float_and_the_shuffles_of_a_loop_are_functions_of_the_round() {
+        let src =
+            rounds_max("block_dim() == 64", "", "let w = v.max(shfl_xor(v, 1)); m = m.max(w);");
+        let a = analysed(&src);
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let system = plan.carried.as_ref().expect("the loop carries the float");
+        assert_eq!(system.locals.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["m"]);
+        assert_eq!(system.shuffles.iter().map(|s| (s.id, s.mask)).collect::<Vec<_>>(), [(0, 1)]);
+        // the float of the next round: of this round's, of what the thread supplied and of
+        // what the lane that the mask names supplied
+        assert_eq!(
+            text(&a, &system.locals[0].next),
+            "fmax((Self::m_at(|i__: int| (l.run.grid().stable(x.id(), i__)), (v as int), (((tid as int)) as nat))), fmax((Self::shfl_0(|i__: int| (l.run.grid().stable(x.id(), i__)), (v as int), (((tid as int)) as nat))), (Self::shfl_0(|i__: int| (l.run.grid().stable(x.id(), i__)), (v as int), ((((tid as int)) as nat) / 32) * 32 + xor_lane((((tid as int)) as nat) % 32, 1u32)))))"
+                .replace("(v as int)", &text(&a, &sym::Sym::Var(system.binder)))
+        );
+        assert_eq!(
+            text(&a, &plan.stores[0].value),
+            "(f32_to_bits((Self::m_at(|i__: int| (l.run.grid().stable(x.id(), i__)), (rounds as int), (((tid as int)) as nat)))) as int)"
+        );
+        let (out, errors) = expansion(&src);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let out = squeezed(&out);
+        for part in [
+            "#[verifier::opaque]pubopenspecfnm_at(x:spec_fn(int)->u32,v__:int,tid__:nat)->f32decreasesv__-0int,0int",
+            "#[verifier::opaque]pubopenspecfnshfl_0(x:spec_fn(int)->u32,v__:int,tid__:nat)->f32decreasesv__-0int,1int",
+            "pubprooffnm_at_is(x:spec_fn(int)->u32,v__:int,tid__:nat)",
+            "pubprooffnshfl_is(x:spec_fn(int)->u32,v__:int,tid__:nat)",
+            "pubprooffnxor_in_warp(lane:nat,mask:u32)requireslane<32,mask<32,ensuresxor_lane(lane,mask)<32,",
+            // what every lane supplies, by the position in the schedule of the warp
+            "openspecfnoperand_inv(&self,l:Launch,warp:nat,pos:nat,lane:nat,v:u32)->bool",
+            "v==f32_to_bits(Self::shfl_0(|i__:int|(l.run.grid().stable(self.x.id(),i__)),r,warp*32+lane))",
+            // the loop keeps the float, and the shuffle is given what the lane shows
+            "m==(Self::m_at(|i__:int|(th__@.launch.run.grid().stable(self.x.id(),i__)),(rasint),",
+            "assert(shf_s__0.operand_ok(shf_s__0.lane(),shf_v__0));",
+            "letshf_r__0=th__.shfl_xor(shf_v__0,1);",
+            "assert(shf_s__0.operand_ok(xor_lane(shf_s__0.lane(),1),shf_r__0));",
+        ] {
+            assert!(out.contains(part), "{} is not in {}", part, out);
+        }
+    }
+
+    #[test]
+    fn what_a_loop_does_not_carry() {
+        let carried = |requires: &str, params: &str, body: &str| {
+            let a = analysed(&rounds_max(requires, params, body));
+            let plan = a.inferred.values.as_ref().ok()?;
+            let system = plan.carried.as_ref()?;
+            Some((
+                system.locals.iter().map(|l| l.name.clone()).collect::<Vec<_>>(),
+                system.shuffles.len(),
+            ))
+        };
+        let both = "let w = v.max(shfl_xor(v, 1)); m = m.max(w);";
+        let yes = Some((vec!["m".to_string()], 1));
+        assert_eq!(carried("block_dim() == 64", "", both), yes);
+        // a shuffle is followed where the kernel says that the block is made of complete
+        // warps: by the size of the block, or by a multiply-accumulate in the loop
+        assert_eq!(carried("block_dim() % 32 == 0, block_dim() <= 64", "", both), yes);
+        assert_eq!(carried("64 == block_dim()", "", both), yes);
+        assert_eq!(carried("block_dim() <= 64", "", both), None);
+        assert_eq!(carried("block_dim() == 48", "", both), None);
+        // not: a mask that is no literal, a mask beyond the warp, a shuffle that names a lane
+        // by its number
+        assert_eq!(
+            carried("block_dim() == 64, k < 32", ", k: u32", "m = m.max(shfl_xor(v, k));"),
+            None
+        );
+        assert_eq!(carried("block_dim() == 64", "", "m = m.max(shfl(v, 0));"), None);
+        // a float that the author states by an invariant is the author's
+        let a = analysed(
+            "kernel fn k(x: &Buf<f32>, out: &Buf<f32>)
+                requires grid_dim() == 1, block_dim() == 64, 256 <= x.len(), 64 <= out.len()
+            {
+                let mut m: f32 = 0.0;
+                let mut n: f32 = 0.0;
+                for r in 0..4
+                    invariant n == 0.0f32,
+                {
+                    let v = x[64 * r + thread_idx()];
+                    m = m.max(shfl_xor(v, 1));
+                    n = n;
+                }
+                out[thread_idx()] = m + n;
+            }",
+        );
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let system = plan.carried.as_ref().expect("the loop carries the other float");
+        assert_eq!(system.locals.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["m"]);
+        // one loop of a kernel carries: what a second one computes is not followed
+        let a = analysed(
+            "kernel fn k(x: &Buf<f32>, out: &Buf<f32>)
+                requires grid_dim() == 1, block_dim() == 64, 256 <= x.len(), 64 <= out.len()
+            {
+                let mut m: f32 = 0.0;
+                for r in 0..4 { let v = x[64 * r + thread_idx()]; m = m.max(shfl_xor(v, 1)); }
+                for r in 0..4 { let v = x[64 * r + thread_idx()]; m = m.max(shfl_xor(v, 2)); }
+                out[thread_idx()] = m;
+            }",
+        );
+        assert!(a.inferred.values.is_err());
+        // a register is carried when its product takes it as it was at the head of the round
+        let registers = |rest: &str| {
+            let a = analysed(&tile("", rest));
+            let plan = a.inferred.values.as_ref().ok()?;
+            Some(plan.carried.as_ref().map(|c| c.accs.len()).unwrap_or(0))
+        };
+        let store = "s[g * 8 + 2 * t] = d[0];";
+        let looped = |body: &str| {
+            registers(&format!("let mut d = acc; for i in 0..4 {{ {} }} {}", body, store))
+        };
+        assert_eq!(looped("d = mma_bf16(d, a, b); d[0] = d[0] * 0.5;"), Some(1));
+        assert_eq!(looped("d = mma_bf16(d, a, b); if t < 2 { d[0] = d[0] * 0.5; }"), Some(1));
+        assert_ne!(looped("d[0] = d[0] * 0.5; d = mma_bf16(d, a, b);"), Some(1));
+        assert_ne!(
+            looped("let x = mma_bf16(d, a, b); d = [x[0] * 0.5, x[1], x[2], x[3]];"),
+            Some(1)
+        );
     }
 
     #[test]

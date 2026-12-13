@@ -15,8 +15,11 @@ were reported; the maintainer accepted two of them and asked for the third to go
 where it had a lemma for each load. The product on a tile that is fetched one round ahead,
 which the target of stage 2 left out, is built as well, next at the maintainer's word and
 without a target of its own written by hand (cases `KM31`, `KM38` to `KM40`). Stage 3 has
-its target (`TL4`, with the rejected variants `TLN5` to `TLN7`) and is not built: it waits
-for the three decisions at the end of its section.
+its target (`TL4`, with the rejected variants `TLN5` to `TLN7`); the maintainer answered
+its three decisions as recommended (2026-12-13), and it is built: cases `KM41` to `KM46`
+and `KFP22` to `KFP24`, and `KM16` is followed where it was not. Again nothing changed in
+the trusted model and no syntax was added. "What is built" under stage 3 says how, what is
+not followed, and where it differs from the target.
 
 ## The kernel
 
@@ -468,12 +471,12 @@ The real loop does more than accumulate. Between the product of one tile and tha
 next it scales the accumulator by a factor for each row, and it keeps a running maximum and
 a running sum for each row, which lanes exchange by shuffles.
 
-Neither is followed today. A register that is assigned between two products of a loop is
-checked and not followed (`KM16`). What a shuffle gives a lane is followed nowhere: the
-model has an invariant of the kernel for the operand of a shuffle, as it has one for the
-words of a product, and the expansion leaves it `true`.
+Neither was followed before this stage. A register that is assigned between two products
+of a loop was checked and not followed (`KM16`). What a shuffle gives a lane was followed
+nowhere: the model has an invariant of the kernel for the operand of a shuffle, as it has
+one for the words of a product, and the expansion left it `true`.
 
-Stage 3 has its target and is not built. It waits for the decisions at its end.
+Stage 3 is built, after its target: "What is built" below.
 
 ### The target
 
@@ -515,7 +518,7 @@ the author defines: before tile `n`, element (i, j) is what the product on the t
 left there, multiplied by `fexp2(fsub(mx(n - 1), mx(n)))`, where `mx` is the running
 maximum of row i.
 
-What the target has that the expansion does not write today:
+What the target has that the expansion did not write before this stage:
 
 1. **A function for every local that a round assigns and a later round reads.** `m0_at`
    and `m1_at` say what `m0` and `m1` of a lane hold at the head of a round. They are made
@@ -568,7 +571,112 @@ in terms of the matrix; none takes more than 3.3 units under six seeds.
 - **A place in the body for a lemma of the author is not needed**, nor a clause about a
   register, as long as the functions of the locals are derived.
 
+### What is built
+
+The expansion writes what the target has. Its functions and lemmas have the target's names
+and statements, and the author's part of the target verifies against the expansion of the
+kernel word for word (`KM41`): 132 functions, the costliest the stretch with the product at
+2.1 to 4.7 units of the solver under six seeds, of a limit of 30.
+
+**Which loops.** A `for` loop over a range that is in no other loop and whose rounds all
+execute the same barriers and collectives, at least one: the loops in which an accumulator
+is followed since RFC 0012. One loop of a kernel is followed so, the first that carries
+something.
+
+**What a loop carries.**
+
+- A float that the loop assigns and that holds a known value before the loop. A float that
+  an invariant of the author states (`local == e`) stays the author's.
+- A register that one statement of the loop, `r = mma_bf16(r, a, b);`, takes as its C as
+  the round found it. After the statement the round may assign the register, or elements
+  of it, also under a condition. A and B do not depend on what the loop carries.
+
+The body is walked with every such local holding its function of the round, and what the
+local holds where the walk ends is the function of the next round. A local of which the
+walk loses track is dropped, and the walk is made again without it. The functions take
+what the values mention: buffers as functions of the cell, and parameters.
+
+**Shuffles.** `shfl_xor` of a float by a literal mask below 32, among what every thread
+executes in every round. From the shuffle on, what the thread supplied is known as
+`shfl_N` of the round and the thread, and what the thread is given is `shfl_N` of the lane
+that the mask names. `N` counts the shuffles of the kernel in the order of the text. The
+kernel's `operand_inv` says `shfl_N` of every lane at the position of the shuffle in the
+schedule of the warp. The thread shows it of its own operand before the call, which is the
+model's obligation `operand-inv`, and the model gives it of the other lane.
+
+A shuffle is followed only where the kernel says, without a proof, that the block is made
+of complete warps: a clause of its contract is `block_dim() == N` for a literal multiple of
+32, or `block_dim() % 32 == 0`, or the loop has a multiply-accumulate among its statements,
+which the model accepts of a complete warp only. A lane of a short warp may name a lane
+that is no thread of the block, and the model says nothing of what it is then given.
+Without such a clause the kernel is checked as before and its values are not followed
+(`KFP24`), so that a kernel which verified before this stage still does.
+
+**In the body.** The loop has `local == K::local_at(.., r, tid)` for every float as an
+invariant, and the four elements of every register. The lemmas that unfold a round are
+called before the loop and at the end of a round, and at the end of every stretch where the
+round is verified in stretches. At the product the result is shown to be the lane's
+fragment (`mma_N_frag_d`), where an accumulator of RFC 0012 has `mma_N_carried`.
+
+**The cases.**
+
+- `KM41` is the kernel of `TL4` with the author's part of the target. `KM42` has the host
+  of `TLN6`, which claims the products without the factors, and `KM43` the author of
+  `TLN7`, who takes one maximum for the four lanes of a row. Both are rejected where the
+  variants of the target are.
+- `KM44` is `KM41` with the tile fetched one round ahead, as in `KM38`: the loop of the
+  real kernel with one tile in flight. The author's part is that of `KM41`; 183 functions,
+  the stretch with the product at 2.5 to 4.3 units under six seeds. Two lemmas of the
+  author say more of their steps than in `KM41`: as they are there they verified here too,
+  but at a cost that varied with the seed (`fragment` 0.1 to 6.9 units and `a_row` 0.8 to
+  5.2, of a limit of 10), and as they are here they take 0.6 at most.
+- `KM16`, where an element is halved after each product, is followed, and has a host now.
+  `KM45` scales a register by a constant and by a parameter. `KM46` has two registers, one
+  of which takes from the other in every round.
+- `KFP22` has a float and a shuffle and no product, in two warps; its host learns which
+  lane the shuffle read. `KFP23` is its host claiming another lane, rejected at the claim.
+  Both have a CUDA twin, and the reference agrees that they are free of races.
+- `TLN5`, an expansion that lies about what a lane supplies, has no case of its own: a
+  case cannot make the expansion lie. The experiment `shuffle-states-another-lane` of
+  `gpu/tools/tamper.py` does it to `KFP23`, so that the host's wrong claim would hold, and
+  is rejected by `operand-inv`.
+
+**What is not followed**, and is checked as before:
+
+- a second loop of a kernel that carries something, a loop inside another, and a loop
+  without a barrier or a collective, where a local that the loop changes is stated by the
+  author's invariant, as before;
+- a shuffle that names a lane by its number (`shfl`), a shuffle by a mask that is not a
+  literal, a shuffle of an integer, and a shuffle outside a loop that carries (`KFP17`);
+- a register whose product is bound to another name (`let x = mma_bf16(r, a, b);`), or
+  that the round assigns before its product;
+- a local that is not a float.
+
+**Where it differs from the target.**
+
+1. *Complete warps.* The target has a block of 32 threads and does not ask the question.
+   The clause above is new, and is the one thing here that an author can see without
+   reading the expansion: a kernel whose contract bounds the block otherwise
+   (`block_dim() <= 64`) is not followed through a shuffle, though it may be launched with
+   complete warps only. The other way is to follow always and to reject a kernel whose
+   block may have a short warp; that would reject kernels that verify today.
+2. *Folding.* `mma_N_acc` is folded in a loop that carries more than accumulators, as in
+   the target, and stays open where a loop only accumulates, so that the cases of RFC 0012
+   and of stages 1 and 2 are as they were. An author's lemma about a register so opens
+   `mma_N_acc` by its definition in the one kind of loop and by `mma_N_acc_is` in the
+   other.
+3. *Where the lemmas are called.* The target calls the lemmas that unfold a round in the
+   stretch that needs them. The expansion calls them at the end of every stretch of the
+   round, and at every shuffle.
+4. *The order of the recursion.* The functions of a loop are one group, defined by
+   recursion on the round, and the second component of `decreases` orders them within a
+   round. The expansion orders them otherwise than the target (floats, registers, the
+   functions of each product, shuffles). No statement depends on it.
+
 ### The decisions of stage 3
+
+All three were answered as recommended (2026-12-13): the functions are derived, they have
+the names of the target, and the model says nothing new about the device's maximum.
 
 1. **The functions of the locals are derived, or stated by the author.** Recommended:
    derived, as in the target. No syntax is added, and the kernel reads as its CUDA text.

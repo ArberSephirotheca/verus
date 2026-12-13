@@ -4,7 +4,9 @@
 //!
 //! Everything emitted here is ordinary, untrusted Verus code.
 
-use crate::infer::{Inferred, Level, Mode, Protocol, Sched, SpecQueries, TH, item_len, sched_len};
+use crate::infer::{
+    Ev, Inferred, Level, Mode, Protocol, Sched, SpecQueries, TH, item_len, sched_len,
+};
 use crate::kernel::{Error, Kernel, ParamKind};
 use crate::mma::Sig;
 use crate::sym::{self, Names, Sym, add, int};
@@ -139,6 +141,95 @@ impl Emit<'_> {
         }
         out.push_str(&format!("{{ {} }}", default));
         out
+    }
+
+    /// What the kernel says of the operand of a shuffle at position `k` of the schedule of
+    /// a warp, in the shape of `sched_text`: `said` gives it for a shuffle by its number in
+    /// the order of the walk (`seen` counts them), and of any other place the text is `true`.
+    fn operand_text(
+        &self,
+        items: &[Sched],
+        k: &str,
+        seen: &mut usize,
+        said: &dyn Fn(usize) -> Option<String>,
+    ) -> String {
+        let warp = Some("warp");
+        let mut out = String::new();
+        let mut offset = int(0);
+        for it in items {
+            let end = add(offset.clone(), item_len(it));
+            let rel = if offset == int(0) {
+                k.to_string()
+            } else {
+                format!("({} - {})", k, self.spec(&offset, warp))
+            };
+            let piece = match it {
+                Sched::Ev(Ev::Shfl | Ev::ShflXor) => {
+                    let n = *seen;
+                    *seen += 1;
+                    said(n).unwrap_or_else(|| "true".to_string())
+                }
+                Sched::Ev(_) => "true".to_string(),
+                Sched::If { cond, guarded, then, els } => {
+                    let c = self.spec(cond, warp);
+                    let inner = if *guarded { format!("({} - 1int)", rel) } else { rel.clone() };
+                    let t = self.operand_text(then, &inner, seen, said);
+                    let e = self.operand_text(els, &inner, seen, said);
+                    if *guarded {
+                        format!("if {rel} == 0int {{ true }} else if {c} {{ {t} }} else {{ {e} }}")
+                    } else {
+                        format!("if {c} {{ {t} }} else {{ {e} }}")
+                    }
+                }
+                Sched::Loop { binder, lo, trips, guarded, per_iter, body } => {
+                    let v = &self.proto.binders[*binder].name;
+                    let lo = self.spec(lo, warp);
+                    let trips = self.spec(trips, warp);
+                    let per = *per_iter;
+                    if *guarded {
+                        let inner = format!("({rel} % {per}int - 1int)");
+                        format!(
+                            "if {rel} == {trips} * {per}int {{ true }} else if {rel} % {per}int == 0int {{ true }} else {{ let {v}: int = {lo} + {rel} / {per}int; {} }}",
+                            self.operand_text(body, &inner, seen, said),
+                        )
+                    } else {
+                        let inner = format!("({rel} % {per}int)");
+                        format!(
+                            "{{ let {v}: int = {lo} + {rel} / {per}int; {} }}",
+                            self.operand_text(body, &inner, seen, said)
+                        )
+                    }
+                }
+            };
+            out.push_str(&format!("if {} < {} {{ {} }} else ", k, self.spec(&end, warp), piece));
+            offset = end;
+        }
+        out.push_str("{ true }");
+        out
+    }
+}
+
+/// A lemma that opens folded functions (`crate::mma::Lemma`), as an item of the kernel type:
+/// `params` are the parameters of the functions.
+fn lemma_tokens(em: &mut Emit, params: &[TokenStream], l: &crate::mma::Lemma) -> TokenStream {
+    let name = format_ident!("{}", l.name);
+    let last: TokenStream = l.last.parse().expect("parameters");
+    let requires: Vec<Expr> = l.requires.iter().map(|t| em.parse(t)).collect();
+    let ensures: Vec<Expr> = l.ensures.iter().map(|t| em.parse(t)).collect();
+    let proof = em.parse(&l.proof);
+    let doc = &l.doc;
+    let requires = if requires.is_empty() {
+        TokenStream::new()
+    } else {
+        quote! { requires #(#requires,)* }
+    };
+    quote! {
+        #[doc = #doc]
+        pub proof fn #name(#(#params,)* #last)
+            #requires
+            ensures
+                #(#ensures,)*
+        #proof
     }
 }
 /// The copy that an origin names, for a message: its line, and where the cell is fetched
@@ -1239,7 +1330,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                 // of opens it (`reveal`), and a host that names a cell holding one does
                 // not have the definition in its query.
                 let folded =
-                    if item.what == "d" { quote!(#[verifier::opaque]) } else { TokenStream::new() };
+                    if item.folded { quote!(#[verifier::opaque]) } else { TokenStream::new() };
                 mma_fns.push(quote! {
                     #[doc = #doc]
                     #folded
@@ -1286,7 +1377,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                     "mma_d(l.run, warp, {pos}, r, j) == Self::{}({prefix}warp, r, j)",
                     sig.item("d")
                 ));
-                let proof = em.parse(&sig.kept_proof(&prefix, &pos));
+                let proof = em.parse(&sig.kept_proof(&prefix, &pos, false));
                 mma_fns.push(quote! {
                     #[doc = #doc]
                     pub proof fn #kept(&self, l: Launch, warp: nat, r: int, j: int)
@@ -1328,7 +1419,8 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                 "mma_d(l.run, warp, pos, r, j) == Self::{}({prefix}v, warp, r, j)",
                 sig.item("d")
             ));
-            let proof = em.parse(&sig.kept_proof(&format!("{prefix}v, "), "pos"));
+            let proof =
+                em.parse(&sig.kept_proof(&format!("{prefix}v, "), "pos", acc.next.is_some()));
             mma_fns.push(quote! {
                 #[doc = #doc]
                 pub proof fn #kept(&self, l: Launch, v: int, pos: nat, warp: nat, r: int, j: int)
@@ -1346,6 +1438,17 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             // The register at the head of the next iteration is the lane's fragment of that
             // result. Stated here, where the definition of an element is open: in the body
             // it is folded, and `mma_K_acc` reaches it through the recursion.
+            if let (Some(_), Some(c)) = (&acc.next, &plan.carried) {
+                // (a register that the loop carries: what it holds next is by `mma_K_acc_is`)
+                for l in sig.acc_lemmas(acc, c) {
+                    mma_fns.push(lemma_tokens(&mut em, &params, &l));
+                }
+                said.push(format!(
+                    "({{ let v__: int = {lo} + ((pos as int) - {first}) / {step}int; ({first} <= (pos as int) && ((pos as int) - {first}) % {step}int == 0 && v__ < {end}{also}) ==> v == Self::{}({prefix}v__, warp * 32 + lane, slot) }})",
+                    sig.item("word")
+                ));
+                continue;
+            }
             let carried = format_ident!("{}", sig.item("carried"));
             let next = em.parse(&format!(
                 "Self::{}({prefix}v + 1, tid, e) == Self::{}({prefix}v, tid / 32, mma_row(tid % 32, e), mma_col(tid % 32, e))",
@@ -1378,6 +1481,77 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                     #body
                 }
             });
+        }
+        // The locals that a loop carries (RFC 0015, stage 3): a function for each float,
+        // one for what a thread supplies to each shuffle, the lemmas that open them, and in
+        // `operand_inv` what every lane supplies to a shuffle.
+        if let Some(c) = &plan.carried {
+            let sig = Sig::carried(kernel, c);
+            let params: Vec<TokenStream> = sig
+                .params()
+                .iter()
+                .map(|(n, ty)| format!("{}: {}", n, ty).parse().expect("a parameter"))
+                .collect();
+            for named in sig.carried_items(c) {
+                let f = format_ident!("{}", named.name);
+                let item = &named.item;
+                let last: TokenStream = item.last.parse().expect("parameters");
+                let ty = format_ident!("{}", item.ty);
+                let decreases: TokenStream = match &item.decreases {
+                    Some(d) => format!("decreases {}", d).parse().expect("what decreases"),
+                    None => TokenStream::new(),
+                };
+                let body = em.parse(&item.body);
+                let doc = &item.doc;
+                mma_fns.push(quote! {
+                    #[doc = #doc]
+                    #[verifier::opaque]
+                    pub open spec fn #f(#(#params,)* #last) -> #ty
+                        #decreases
+                    {
+                        #body
+                    }
+                });
+            }
+            for l in sig.carried_lemmas(c) {
+                mma_fns.push(lemma_tokens(&mut em, &params, &l));
+            }
+            if !c.shuffles.is_empty() {
+                // (`==>` cannot be written in `quote!`)
+                let within = em.parse(
+                    "{ let x__ = lane as u32; assert(x__ < 32 && mask < 32 ==> (x__ ^ mask) < 32) by (bit_vector); }",
+                );
+                mma_fns.push(quote! {
+                    /// The lane that a shuffle by a mask below 32 names is a lane of the warp.
+                    pub proof fn xor_in_warp(lane: nat, mask: u32)
+                        requires
+                            lane < 32,
+                            mask < 32,
+                        ensures
+                            xor_lane(lane, mask) < 32,
+                    #within
+                });
+                let (prefix, args) = sig.prefix();
+                let prefix = sym::expand(&prefix, &args, &names);
+                let said = |n: usize| {
+                    let sh = c.shuffles.iter().find(|sh| sh.id == n)?;
+                    Some(format!(
+                        "v == f32_to_bits(Self::{}({prefix}{}, warp * 32 + lane))",
+                        crate::mma::shfl_name(sh.id),
+                        var_name(c.binder)
+                    ))
+                };
+                let text = em.operand_text(&proto.warp, "k", &mut 0, &said);
+                let body = em.parse(&format!("{{ let k: int = pos as int; {} }}", text));
+                value_impls.push(quote! {
+                    /// What every lane supplies to a shuffle: each lane proves it of its own
+                    /// operand and may assume it of the operand of the lane it reads. By the
+                    /// position in the schedule of the warp, as `wsched_at`.
+                    open spec fn operand_inv(&self, l: Launch, warp: nat, pos: nat, lane: nat, v: u32) -> bool {
+                        #body
+                    }
+                });
+            }
         }
     }
     // What the author states of a block (`crate::ensures`).

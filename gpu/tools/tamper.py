@@ -678,6 +678,23 @@ EXPERIMENTS = [
         ],
         "values",
     ),
+    (
+        "shuffle-states-another-lane",
+        "floats/rounds_max_other_lane.rs",
+        "a loop takes the maximum of a thread's value and its neighbour's by a shuffle, and the host claims "
+        "the lane two away for round 0; the kernel's function of what a lane supplies to the shuffle says, of "
+        "an even thread in round 0, the cell three further, so that a thread which reads its neighbour gets "
+        "the cell of the lane two away from itself, as the host claims; the proofs in the body that the "
+        "thread supplies what the kernel says every lane supplies are left out",
+        [
+            ("f32_of_bits(x(((tid__ as int) + (64int * (v__ as int)))))",
+             "f32_of_bits(x(((if tid__ % 2 == 1 || v__ != 0 { tid__ as int } else { (tid__ as int) + 3 }) + (64int * (v__ as int)))))", 2),
+            ("assert (shf_x__0 == (Self::shfl_0(| i__: int | (th__@.launch.run.grid().stable(self.x.id(), i__)), "
+             "(r as int), (((th__@.tid as int)) as nat))));", "assert (true);", 1),
+            ("assert (shf_s__0.operand_ok(shf_s__0.lane(), shf_v__0));", "assert (true);", 1),
+        ],
+        "operand-inv",
+    ),
 ]
 
 
