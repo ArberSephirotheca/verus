@@ -32,6 +32,22 @@ use std::collections::BTreeSet;
 /// The model's name of the instruction, as a kernel calls it.
 pub const CALL: &str = "mma_bf16";
 
+/// A load in a loop with barriers from a cell that a copy of 16 bytes of the same iteration
+/// staged, where which of the four cells of the copy it is depends on the thread (a lane's
+/// fragment of a tile; RFC 0015). What the thread loads is then one value, what that copy
+/// carried in that cell, and the kernel has a lemma for it as for a word of a
+/// multiply-accumulate (`staged_J`): the cases over the four cells are cases of the lemma
+/// and not of the body.
+#[derive(Clone, Debug)]
+pub struct Staged {
+    pub span: Span,
+    pub origin: Origin,
+    /// The variable of the loop with barriers, a `for v in lo..hi`.
+    pub binder: usize,
+    pub lo: Sym,
+    pub hi: Sym,
+}
+
 /// One multiply-accumulate of the body.
 #[derive(Clone, Debug)]
 pub struct Mma {
@@ -71,8 +87,9 @@ pub struct Origin {
     pub buf: String,
     /// The cell, for the thread of the instruction.
     pub index: Sym,
-    /// The block phase of the store.
-    pub bp: i128,
+    /// The block phase of the store: a constant, or for a store in a loop with barriers
+    /// around the instruction its phase in the iteration of the instruction.
+    pub bp: Sym,
     /// The write sites of the store: one, or those of the cells of a copy of 16 bytes in
     /// the order of the cells.
     pub sites: Vec<usize>,
@@ -82,8 +99,9 @@ pub struct Origin {
     pub which: Sym,
     /// The thread that stores to the cell there.
     pub thread: Sym,
-    /// The iteration of each loop around the store in which it does, outermost first.
-    pub vars: Vec<i128>,
+    /// The iteration of each loop around the store in which it does, outermost first: a
+    /// constant, or for the loop with barriers the iteration of the instruction.
+    pub vars: Vec<Sym>,
     /// Of a copy: what the cell then holds, as one value for every lane (a cell of the
     /// source that depends on `which`, or zero).
     pub value: Option<Sym>,

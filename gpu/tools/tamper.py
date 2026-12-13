@@ -52,6 +52,21 @@ PACK16X = "pub open spec fn pack16x(lo: u32, hi: u32) -> u32 { pack16(hi, lo) } 
 OTHER_OF_PAIR = "k + 1 - 2 * (k % 2)"
 
 # (name, case, what the lie is, [(old, new, how many occurrences or None for all)], obligation that must reject it)
+def tile_cell(tid, off, tile):
+    """tensor/tile_rounds_same_tile.rs: a cell of `q` in the fragment of thread `tid`, of tile 0 or of tile `tile`."""
+    base = "(8int * ((%s as int) / 4int))" % tid
+    if tile:
+        base = "((128int * (%s as int)) + %s)" % (tile, base)
+    text = "(%s + ((%s as int) %% 4int))" % (base, tid)
+    return "(%s + %dint)" % (text, off) if off else text
+
+
+def copied_cell(tid, k):
+    """tensor/tile_rounds_same_tile.rs: cell `k` of the four that the copy of thread `tid` fills, and takes."""
+    return "(4int * (%s as int))" % tid if k == 0 else "((4int * (%s as int)) + %dint)" % (tid, k)
+
+
+
 EXPERIMENTS = [
     (
         "load-declared-elsewhere",
@@ -475,9 +490,9 @@ EXPERIMENTS = [
             ("if slot__ == 0 { q(((8int * ((tid__ as int) / 4int)) + ((tid__ as int) % 4int))) }",
              "if slot__ == 0 { q(((8int * ((31int - (tid__ as int)) / 4int)) + ((31int - (tid__ as int)) % 4int))) }",
              1),
-            ("assert (0 <= (31int - (th__@.tid as int)) && self.wr_1(mma_l__12, 0, 0 as nat, 0, ((31int - (th__@.tid "
+            ("assert (0 <= (31int - (th__@.tid as int)) && self.wr_1(mma_l__12, 0, (0int) as nat, 0, ((31int - (th__@.tid "
              "as int))) as nat, self.sq.id(), (31int - (th__@.tid as int))));", "assert (true);", 1),
-            ("self.held_1(mma_l__12, ((31int - (th__@.tid as int))) as nat, 0 as nat, (31int - (th__@.tid as int)));",
+            ("self.held_1(mma_l__12, ((31int - (th__@.tid as int))) as nat, (0int) as nat, (31int - (th__@.tid as int)));",
              "", 1),
             ("assert forall | s__: nat | s__ < 10 implies th__@.mma_ok(th__@.lane(), s__, #[trigger] "
              "mma_word(mma_c__12, mma_a__12, mma_b__12, s__)) by {}", "", 1),
@@ -627,6 +642,35 @@ EXPERIMENTS = [
         ] + [
             (LEAVES_IN.replace("PHASE", phase), "", 1)
             for phase in ("(((2int * (t as int))) as nat)", "(((2int * (self.n as int))) as nat)")
+        ],
+        "values",
+    ),
+    (
+        "product-on-another-tile",
+        "tensor/tile_rounds_same_tile.rs",
+        "every round of a loop fetches tile 0 again and multiplies it; the kernel's function of what the copy "
+        "of round r carries says a cell of tile r, and so do the kernel's lemma about what a lane loads, the "
+        "statement at each load and the words that a lane supplies to the product, so that the launch says "
+        "the product on tile 0, then on tile 1; what the expansion states of the copy in flight is left out, "
+        "and so is the proof that the thread leaves what the kernel promises after the wait of the round",
+        [
+            ("spec fn val_%d(&self, l: Launch, tid: nat, r: int) -> u32 { l.run.grid().stable(self.q.id(), %s) }"
+             % (6 + 2 * k, copied_cell("tid", k)),
+             "spec fn val_%d(&self, l: Launch, tid: nat, r: int) -> u32 { l.run.grid().stable(self.q.id(), "
+             "((128int * r) + %s)) }" % (6 + 2 * k, copied_cell("tid", k)), 1)
+            for k in range(4)
+        ] + [
+            ("stable(self.q.id(), %s)" % tile_cell(tid, off, None), "stable(self.q.id(), %s)" % tile_cell(tid, off, "r"), 1)
+            for tid in ("tid", "th__@.tid") for off in (0, 64, 4, 68)
+        ] + [
+            ("q(%s)" % tile_cell("tid__", off, None), "q(%s)" % tile_cell("tid__", off, "v__"), 1)
+            for off in (0, 64, 4, 68)
+        ] + [
+            (" && %s.flights()[(self.sq.id(), %s)].value == self.val_%d(%s@.launch, %s@.tid, (r as int))"
+             % (th, copied_cell(th + "@.tid", k), 6 + 2 * k, th, th), "", count)
+            for th, count in (("final(th__)", 1), ("old(th__)", 1), ("th__", 2)) for k in range(4)
+        ] + [
+            (LEAVES_IN.replace("PHASE", "(((2int * (r as int))) as nat)"), "", 1),
         ],
         "values",
     ),

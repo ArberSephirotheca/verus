@@ -2618,7 +2618,7 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         );
         assert_eq!(m.origins.len(), 1);
         let o = &m.origins[0];
-        assert_eq!((o.buf.as_str(), o.bp), ("sq", 0));
+        assert_eq!((o.buf.as_str(), &o.bp), ("sq", &crate::sym::Sym::Int(0)));
         assert_eq!(text(&a, &o.thread), "(31int - (tid as int))");
         // the body shows it: the phase of the store is over, the thread executes the store
         // and is alone with the cell
@@ -2627,7 +2627,7 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         let text = squeezed(&text);
         let site = o.sites[0];
         for part in [
-            "th__.left_phase(Ghost(0asnat),Ghost(self.sq.id()),Ghost((31int-(th__@.tidasint))));"
+            "th__.left_phase(Ghost((0int)asnat),Ghost(self.sq.id()),Ghost((31int-(th__@.tidasint))));"
                 .to_string(),
             format!("self.wr_{site}(mma_l__"),
             format!("self.held_{site}(mma_l__"),
@@ -2685,7 +2685,7 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         // The second register is of row `g + 8`: of thread `2 * (g + 8)`, and which of the
         // four cells of its copy depends on the lane.
         let o = &m.origins[1];
-        assert_eq!((o.buf.as_str(), o.bp, o.sites.len()), ("sq", 0, 4));
+        assert_eq!((o.buf.as_str(), &o.bp, o.sites.len()), ("sq", &crate::sym::Sym::Int(0), 4));
         assert_eq!(text(&a, &o.thread), "((2int * ((tid as int) / 4int)) + 16int)");
         assert_eq!(text(&a, &o.which), "((tid as int) % 4int)");
         assert!(o.vars.is_empty() && o.value.is_some());
@@ -2703,7 +2703,7 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         for part in [
             "pubprooffnmma_0_from_1(&self,l:Launch,tid:nat)",
             "self.mma_0_from_1(mma_l__",
-            "self.held_0(l,(((2int*((tidasint)/4int))+16int))asnat,0,",
+            "self.held_0(l,(((2int*((tidasint)/4int))+16int))asnat,(0int)asnat,",
             "#[verifier::rlimit(50)]",
         ] {
             assert!(text_.contains(part), "{} is not in {}", part, text_);
@@ -2715,7 +2715,7 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         let plan = a.inferred.values.as_ref().expect("the values are followed");
         let o = &plan.mmas[0].origins[3];
         assert_eq!(text(&a, &o.thread), "(((tid as int) / 4int) + 8int)");
-        assert_eq!(o.vars, vec![1]);
+        assert_eq!(o.vars, vec![crate::sym::Sym::Int(1)]);
         // Not stated: a register from a cell that is not a lane's place in a copy, and a
         // tile of single cells that the lanes of a group do not all find.
         let stated = |fetch: &str, first: &str| {
@@ -2786,7 +2786,7 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
             text(&a, &o.thread),
             "(((i_1 as int) + (2int * ((tid as int) / 4int))) + 16int)"
         );
-        assert_eq!(o.vars, vec![1]);
+        assert_eq!(o.vars, vec![crate::sym::Sym::Int(1)]);
         // That is stated because the body is cut at the barrier between the fetch and the
         // product (`the_body_is_cut_at_a_barrier_where_no_copy_is_in_flight`). Where it
         // cannot be cut, the two are not stated together: the proof has too little to
@@ -2801,6 +2801,163 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         let a = analysed(&uncut);
         assert!(a.inferred.cuts.is_empty());
         assert!(!a.inferred.values.as_ref().is_ok_and(|p| p.mmas[0].words.is_some()));
+    }
+
+    #[test]
+    fn a_word_from_a_tile_that_the_round_staged_is_what_the_copy_of_the_round_carried() {
+        // Every round stages its tile with copies of 16 bytes, waits for them and
+        // multiplies: `fetch` is the copy of round `r`.
+        let rounds = |fetch: &str| {
+            format!(
+                "kernel fn attend(q: &Buf, k: &Buf, c: &Buf<f32>, s: &Buf<f32>, tiles: u32) {{
+                    let sq = shared_buf(128);
+                    let g = thread_idx() / 4;
+                    let t = thread_idx() % 4;
+                    let b = [k[g * 8 + t], k[g * 8 + t + 4]];
+                    let mut acc = [c[g * 8 + 2 * t], c[g * 8 + 2 * t + 1], c[(g + 8) * 8 + 2 * t], c[(g + 8) * 8 + 2 * t + 1]];
+                    for r in 0..tiles {{
+                        {fetch}
+                        cp_async_commit();
+                        cp_async_wait(0);
+                        sync_threads();
+                        let a = [sq[g * 8 + t], sq[(g + 8) * 8 + t], sq[g * 8 + t + 4], sq[(g + 8) * 8 + t + 4]];
+                        acc = mma_bf16(acc, a, b);
+                        sync_threads();
+                    }}
+                    s[g * 8 + 2 * t] = acc[0];
+                }}"
+            )
+        };
+        let src = rounds("cp_async16(&sq[4 * thread_idx()], &q[128 * r + 4 * thread_idx()]);");
+        let a = analysed(&src);
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let m = &plan.mmas[0];
+        assert!(m.words.is_some());
+        assert_eq!(m.origins.len(), 4);
+        // The second register is of row `g + 8`: of the copy of thread `2 * (g + 8)` in
+        // the same round, which is the store of the phase before the instruction.
+        let o = &m.origins[1];
+        assert_eq!((o.buf.as_str(), o.bp.as_int(), o.sites.len()), ("sq", None, 4));
+        assert_eq!(text(&a, &o.bp), "(2int * (r as int))");
+        assert_eq!(o.vars.iter().map(|v| text(&a, v)).collect::<Vec<_>>(), ["(r as int)"]);
+        assert_eq!(text(&a, &o.thread), "((2int * ((tid as int) / 4int)) + 16int)");
+        assert_eq!(text(&a, &o.which), "((tid as int) % 4int)");
+        assert!(o.value.is_some());
+        // The round is verified in stretches: the issue, up to the first barrier, and the
+        // loads with the product.
+        let stretches = &a.inferred.protocol.stretches;
+        assert_eq!(stretches.len(), 3);
+        assert_eq!(stretches[2].returns.as_deref(), Some("[f32; 4]"));
+        assert!(a.inferred.protocol.undisturbed.contains("sq"));
+        let (text_, errors) = expansion(&src);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text_ = squeezed(&text_);
+        for part in [
+            // the kernel's lemma about a cell of the tile, for every round
+            "pubprooffnmma_0_from_1(&self,l:Launch,tid:nat,r:int)",
+            // no other thread stores to a cell that a thread loads
+            "pubprooffnundisturbed__sq(&self,st:State<Self>,i:int)",
+            // both asked at the load, where the word is stated
+            "self.undisturbed__sq(th__@,(((8int*((th__@.tidasint)/4int))+((th__@.tidasint)%4int))+64int));self.mma_0_from_1(th__@.launch,th__@.tid,(rasint));",
+            // a copy in flight at a cut carries what the kernel says
+            ".value==self.val_",
+            "acc=self.stretch_2(th__,e__,r,acc,b,g,t);",
+        ] {
+            assert!(text_.contains(part), "{} is not in {}", part, text_);
+        }
+        // Not cut, and not stated, when the round has no copy of its own to wait for: the
+        // tile of the first round is fetched before the loop.
+        let b = analysed(&rounds("").replace(
+            "for r in 0..tiles {",
+            "cp_async16(&sq[4 * thread_idx()], &q[4 * thread_idx()]); for r in 0..tiles {",
+        ));
+        assert!(b.inferred.values.is_err());
+    }
+
+    #[test]
+    fn a_cell_of_a_copy_of_16_bytes_that_depends_on_the_thread_has_its_copy_named() {
+        // A lane sums its fragment of the tile of every round: lane `4 * g + t` loads cell
+        // `t` of the copies of threads `2 * g` and `2 * g + 16`. `before` is issued before
+        // the loop, `first` at the start of a round and `last` at its end.
+        let sum = |before: &str, first: &str, last: &str| {
+            format!(
+                "kernel fn attend(q: &Buf, out: &Buf, tiles: u32) {{
+                    let sq = shared_buf(128);
+                    let g = thread_idx() / 4;
+                    let t = thread_idx() % 4;
+                    let mut acc: u32 = 0;
+                    {before}
+                    for r in 0..tiles
+                        invariant acc == part(|i: int| old(q)[i], (thread_idx() / 4) as int, (thread_idx() % 4) as int, r as nat),
+                    {{
+                        {first}
+                        cp_async_wait(0);
+                        sync_threads();
+                        let a0 = sq[g * 8 + t];
+                        let a1 = sq[(g + 8) * 8 + t];
+                        acc = acc.wrapping_add(a0).wrapping_add(a1);
+                        sync_threads();
+                        {last}
+                    }}
+                    cp_async_wait(0);
+                    out[thread_idx()] = acc;
+                }}"
+            )
+        };
+        let copy = |tile: &str| {
+            format!(
+                "cp_async16(&sq[4 * thread_idx()], &q[128 * {tile} + 4 * thread_idx()]); cp_async_commit();"
+            )
+        };
+        // The tile of a round is fetched in the round: what a load finds is one value,
+        // whichever of the four cells of the copy it is, by a lemma of the kernel.
+        let src = sum("", &copy("r"), "");
+        let a = analysed(&src);
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        assert_eq!(plan.staged.len(), 2);
+        let o = &plan.staged[1].origin;
+        assert_eq!(text(&a, &o.thread), "((2int * ((tid as int) / 4int)) + 16int)");
+        assert_eq!(text(&a, &o.which), "((tid as int) % 4int)");
+        assert_eq!(a.inferred.protocol.stretches.len(), 3);
+        let (text_, errors) = expansion(&src);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text_ = squeezed(&text_);
+        for part in [
+            "pubprooffnstaged_1(&self,l:Launch,tid:nat,r:int)",
+            "self.undisturbed__sq(th__@,(((8int*((th__@.tidasint)/4int))+((th__@.tidasint)%4int))+64int));self.staged_1(th__@.launch,th__@.tid,(rasint));",
+            // the stretch of the loads says what the cell held
+            "(final(th__)@.launch.run.at(self.sq.id(),(((8int*((final(th__)@.tidasint)/4int))+((final(th__)@.tidasint)%4int))+64int),0,(((2int*(rasint)))+1)asnat)asint)==",
+        ] {
+            assert!(text_.contains(part), "{} is not in {}", part, text_);
+        }
+        // A load under a condition has no lemma: it is stated by cases, and what the stretch
+        // says of it is under the condition.
+        let some = src.replace(
+            "let a1 = sq[(g + 8) * 8 + t];",
+            "let mut a1: u32 = 0; if thread_idx() < 16 { a1 = sq[(g + 8) * 8 + t]; }",
+        );
+        assert_ne!(some, src);
+        let a = analysed(&some);
+        assert_eq!(a.inferred.values.as_ref().expect("the values are followed").staged.len(), 1);
+        let (text_, errors) = expansion(&some);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let part = "((((final(th__)@.tidasint)<16int))==>({letl__=final(th__)@.launch;";
+        assert!(squeezed(&text_).contains(part), "{} is not in {}", part, squeezed(&text_));
+        // The tile is fetched one round ahead: the copy of the round before, or the one
+        // before the loop, by cases at the load; every cell of the copy is a case.
+        let src = sum(&copy("0"), "", &copy("(r + 1)"));
+        let a = analysed(&src);
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        assert!(plan.staged.is_empty());
+        let (text_, errors) = expansion(&src);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text_ = squeezed(&text_);
+        for part in [
+            // at the second load: the copy of thread `2 * g + 16` in the round before
+            "(((2int*((t__asint)/4int))+16int))asnat,((rasint)-1int))&&((8int*((t__asint)/4int))+67int)==i__",
+        ] {
+            assert!(text_.contains(part), "{} is not in {}", part, text_);
+        }
     }
 
     #[test]

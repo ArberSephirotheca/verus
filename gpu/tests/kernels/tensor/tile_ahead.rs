@@ -5,8 +5,9 @@
 // and while it multiplies the values the keys of tile r + 1 are; the values of a tile
 // beyond the last are zeros.
 // Checked: no data race, no access to a cell of a copy in flight, every lane of the warp
-// executes each instruction. What the rounds leave in `s` and `o` is not derived (the
-// kernel has an asynchronous copy in a loop with barriers), and the host claims nothing.
+// executes each instruction. What the rounds leave in `s` and `o` is not derived (a tile
+// is fetched in the round before the one that multiplies it, and a word of a product is
+// followed back to a copy of its own round only), and the host claims nothing.
 // No twin, as tensor/tile.rs.
 use crate::gpu::*;
 use vstd::prelude::*;

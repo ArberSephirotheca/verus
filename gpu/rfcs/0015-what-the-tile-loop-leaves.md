@@ -6,9 +6,11 @@ and 3 exist. Stage 1 is built (cases `KC51` to `KC56`; "What is built" below say
 where it differs from what was proposed; the maintainer accepted those differences the same
 day). Nothing in the trusted model changed, and stage 1 added no syntax. Its two targets
 written by hand and two rejected variants are items of the model (`TL1`, `TL2`, `TLN1`,
-`TLN2` in `gpu/tests/model/tile_loop`). Stage 2 has its target and two rejected variants
-there (`TL3`, `TLN3`, `TLN4`) and is not built. Stage 3 has no target yet: what is said of
-it comes from a small probe, and is marked so.
+`TLN2` in `gpu/tests/model/tile_loop`). Stage 2 is built as well, after its target and two
+rejected variants there (`TL3`, `TLN3`, `TLN4`): cases `KM26`, `KM32`, `KM33` and `KC57` to
+`KC59`, again with nothing changed in the trusted model and no syntax added; "What is
+built" under stage 2 says how, and where it differs from the target. Stage 3 has no target
+yet: what is said of it comes from a small probe, and is marked so.
 
 ## The kernel
 
@@ -267,9 +269,9 @@ What differs from what was proposed, and what is refused:
   copies to the two halves of one array, completed by one wait, are such a pair.
 - A copy that is in flight over a whole iteration, and a wait under a condition, are
   refused by name as before (`async-long-flight`, `async-conditional`).
-- The products (`KM26`, `KM31`) are stage 2. They are checked and not followed, now for
-  the reason of stage 2: the store of the result is of a value that is not followed
-  (`store-value`).
+- The products (`KM26`, `KM31`) are stage 2. Until it was built they were checked and not
+  followed: the store of the result is of a value that is not followed (`store-value`).
+  `KM31` still is.
 
 The source of a copy has to be a buffer that the kernel has no store to, as for every copy
 whose value is followed.
@@ -279,27 +281,28 @@ whose value is followed.
 The loop over the tiles accumulates a product: `acc = mma_bf16(acc, a, b)`, with the
 registers `a` and `b` loaded from the tile of the iteration (`KM26`, `KM31`).
 
-Two probes, which are not cases of the suite, say where this stands. An accumulator over
-the iterations of a loop with barriers is followed if its registers are loaded
-straight from buffers that the kernel has no store to, at cells that move with the
-iteration. It is not followed if a register is loaded from an array that the iteration
-staged, whether by plain stores or by copies.
+Two probes, which are not cases of the suite, said where this stood before stage 2. An
+accumulator over the iterations of a loop with barriers is followed if its registers are
+loaded straight from buffers that the kernel has no store to, at cells that move with the
+iteration. It was not followed if a register is loaded from an array that the iteration
+staged, whether by plain stores or by copies; staged by copies of the same iteration, it
+is now.
 
 The target is `TL3`: the kernel of `KM26` as its author writes it today, without an
 invariant, and a host that claims element (9, 3) of the result after two tiles, the
 product on tile 1 accumulated on the product on tile 0. The file is put together from
-what the expansion writes today for three kernels (its header says which part is from
-which), and from what is written by hand. What is written by hand is what stage 2 has to
-make the expansion write. It is three things, none of them in the trusted model and none
-in the syntax:
+what the expansion wrote before stage 2 for three kernels (its header says which part is
+from which), and from what is written by hand. What is written by hand is what stage 2 had
+to make the expansion write. It is three things, none of them in the trusted model and
+none in the syntax:
 
 1. **What every cell of the tile holds.** Stage 1 states at a load which copy staged the
    cell. Of a copy of 16 bytes it finds the cell among the four only where that is the
    same for every thread (`sk[8 * ((thread_idx() + 1) % 8) + 5]` in `KC54`: the second
    cell of a copy). A lane of the product loads `sq[g * 8 + t]` and three more, with
    `g = thread_idx() / 4` and `t = thread_idx() % 4`: cell `t` of the copy of thread `2g`.
-   Of such a load the expansion states nothing today. The kernel is still reported as
-   followed, and an invariant of the author about what was loaded fails at the end of the
+   Of such a load the expansion stated nothing. The kernel was still reported as
+   followed, and an invariant of the author about what was loaded failed at the end of the
    loop body with no reason given (a probe: the copies and the loads of `KM26` with a sum
    in the place of the product). The target has one lemma for the whole tile, `sq_holds`:
    once the barrier of round `r` is passed, cell `i` holds cell `128 * r + i` of `q`, for
@@ -314,8 +317,9 @@ in the syntax:
    its body takes 4.6 to 11.6 units of the solver under six seeds, and 45,589
    instantiations of quantifiers where `gpu/x step quant` allows a body 35,000. Most of
    them are about the copies in flight, and they multiply with what the product adds: the
-   body of `KM26` as it is expanded today, with the copies and a product that is not
-   followed, takes 16,976, and the body of the kernel that loads from `q` itself 2,242.
+   body of `KM26` as it was expanded before stage 2, with the copies and a product that
+   was not followed, took 16,976, and the body of the kernel that loads from `q` itself
+   2,242.
    The target cuts the round at its first barrier, as the expansion cuts a round that has
    copies in flight around it (RFC 0014): the copies up to the barrier are one function
    (1,938 instantiations, 0.3 units), the loads and the product up to the second barrier
@@ -332,6 +336,65 @@ tile 0 twice.
 Not in the target: the tile fetched ahead of the product, with zeros beyond the last tile
 (`KM31`). Its copies are those of `KC54`, whose values stage 1 follows, and its rounds are
 in stretches already; it is to follow from the same three things.
+
+### What is built
+
+The cases. Costs are in units of the solver under six seeds; the limit is 10, 30 for a
+stretch, and 50 for the body of `KM26`.
+
+| case | the loop | functions | the body | the costliest stretch |
+|---|---|---|---|---|
+| `KM26` | the product on the tile of the round (`TL3`); the host learns element (9, 3) after two tiles | 103 | 0.5 to 0.7 | 1.7 to 7.6 |
+| `KC57` | the copies of `KM26` and two of its loads, with a sum in the place of the product | 58 | 0.2 to 0.5 | 0.5 to 0.8 |
+| `KC58` | `KC57` with the tile fetched one round ahead of the loads | 98 | 0.7 to 0.9 | 1.1 to 1.2 |
+
+`KM32` is `TLN4` in the kernel syntax. `KM33` is a kernel that fetches tile 0 in every
+round. Nothing in it races; the launch says the product on tile 0 twice, which its host
+states, and what the host of `KM26` expects is rejected at the claim. `TLN3` is a lie of
+`gpu/tools/tamper.py` (`product-on-another-tile`): the expansion of `KM33` is edited to say
+of the copies of round `r` a cell of tile `r`, in what a copy carries, in the lemmas about
+the loads, at the loads and in the words of the product alike; the model rejects the first
+barrier of a round.
+
+How the expansion does it, and where that differs from the target:
+
+- **A lemma for each load, not one for the tile.** The target has `sq_holds` for every
+  cell of the tile. The expansion has, for each of the four loads of a lane, a lemma about
+  the cell of that load in round `r` (`mma_0_from_0` to `mma_0_from_3`): it holds what the
+  copy of the thread that the index names carried, whichever of the four cells of that
+  copy it is; the cases over the four are cases of the lemma. A load outside a product
+  gets the same lemma (`staged_0` and `staged_1` in `KC57`).
+- **Said at the load.** After each load the body has that the block phase of the copy is
+  over, that no other lane stores to the cell (by the kernel's race proof, one lemma for
+  the array: `undisturbed__sq`), the lemma of the load, and what was loaded as one value.
+  The proof at the instruction then has four known registers.
+- **Three stretches, not two.** The expansion cuts a round after its issue as well, as it
+  cuts a round with copies in flight around it: the issue; the commit, the wait and the
+  first barrier; the loads, the product and the second barrier. A stretch says at its
+  start and at its end what each element of the accumulator holds, as a function of the
+  round, and what each copy in flight carries. The loop is verified on its own, from its
+  invariants, which include what the locals that a round does not assign hold.
+- **A round that issues copies of 16 bytes is in stretches with or without a product.**
+  Each such copy is four copies in flight. This is `KC57`, and it changed one earlier case:
+  the body of `KC31` took 1.9 to 2.7 units in one query, and no piece of it takes more
+  than 0.5 now.
+- **The gap of stage 1 is closed for both kinds of loop.** Where the copy is of the same
+  round, a load of a cell that depends on the thread has its lemma (`KC57`). Where the
+  copy is of the round before, or before the loop, the load is stated by cases as in stage
+  1, and every cell of the copy that the index names is a case (`KC58`).
+
+`gpu/x step quant` finds every query of these cases within its budget. For `KM26` the
+stretch with the loads and the product takes 938 instantiations of quantifiers, the body
+918, and the stretch with the issue 360.
+
+What is not followed:
+
+- The tile fetched ahead of the product (`KM31`). A word of a product is followed back to
+  a copy of the same round only; `KM31` stays checked and not followed.
+- A load under a condition of a cell that depends on the thread gets no lemma. It is
+  stated by cases, as in stage 1, and what a stretch says of a load under a condition is
+  under that condition (`KC59`; it was said of every thread before, which a thread that
+  does not load cannot show).
 
 ## Stage 3: a register that is changed between two products
 

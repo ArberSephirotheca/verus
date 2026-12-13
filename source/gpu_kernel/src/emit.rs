@@ -141,6 +141,84 @@ impl Emit<'_> {
         out
     }
 }
+/// What a cell that a thread loads holds where an asynchronous copy of the block phase
+/// before left it (`mma::Origin::value`): the thread of the copy executes it and is alone
+/// with the cell (`held_K`). A lemma of its own, so that the cases over the cells of a copy
+/// of 16 bytes are not cases of the body's proof. `round`: the variable of the loop with
+/// barriers that the load is in, its first value and the value it stays below; the cell may
+/// be another in every iteration, and the lemma is about one iteration. `uses`: what the
+/// thread loads the cell for, in the message and in the comment.
+fn from_lemma(
+    em: &mut Emit,
+    name: &str,
+    o: &crate::mma::Origin,
+    span: Span,
+    guards: &[Sym],
+    round: Option<(usize, &Sym, &Sym)>,
+    uses: (&str, &str),
+) -> Option<TokenStream> {
+    let proto = em.proto;
+    let value = o.value.as_ref()?;
+    let from = format_ident!("{}", name);
+    let b = format_ident!("{}", o.buf);
+    let (cell, thread, which) =
+        (em.spec(&o.index, None), em.spec(&o.thread, None), em.spec(&o.which, None));
+    let vars: String = o.vars.iter().map(|r| format!(", {}", em.spec(r, None))).collect();
+    let bp_text = em.spec(&o.bp, None);
+    let bp = em.parse(&bp_text);
+    let line = proto.sites[o.sites[0]].span.start().line;
+    let msg = format!(
+        "the kernel inference takes what the thread loaded from `{}` {} to be what a thread of the block stored there in the block phase before (the copy at line {}); that there is such a thread and that it executes that copy could not be shown",
+        o.buf, uses.0, line
+    );
+    let mut cases = String::new();
+    for (k, site) in o.sites.iter().enumerate() {
+        if o.which.as_int().is_some_and(|w| w != k as i128) {
+            continue;
+        }
+        // (the iteration by name first: the footprint asks for one)
+        let steps = format!(
+            "#[verifier::custom_err({msg:?})] assert(0 <= {thread} && self.wr_{site}_at(l, ({thread}) as nat{vars})); #[verifier::custom_err({msg:?})] assert(self.wr_{site}(l, 0, ({bp}) as nat, 0, ({thread}) as nat, self.{buf}.id(), {cell})); self.held_{site}(l, ({thread}) as nat, ({bp}) as nat, {cell}{vars});",
+            bp = bp_text,
+            buf = o.buf
+        );
+        cases.push_str(&match o.which.as_int() {
+            Some(_) => steps,
+            None => format!("if {which} == {k} {{ {steps} }} "),
+        });
+    }
+    let proof = em.parse(&format!("{{ {cases} }}"));
+    let proof = crate::infer::respan(quote!(#proof), span);
+    let when: Vec<Expr> = guards.iter().map(|g| em.parse(&em.spec(g, None))).collect();
+    let (cell, value) = (em.parse(&cell), em.parse(&em.spec(value, None)));
+    let doc = format!(
+        " What the cell of `{}` that thread `tid` loads {} from holds when the block has left the block phase of the copy at line {}: what that copy carried.",
+        o.buf, uses.1, line
+    );
+    let (iteration, within) = match round {
+        Some((binder, lo, end)) => {
+            let v = format_ident!("{}", proto.binders[binder].name);
+            let lo = em.parse(&em.spec(lo, None));
+            let end = em.parse(&em.spec(end, None));
+            (quote!(, #v: int), quote!(#lo <= #v, #v < #end,))
+        }
+        None => (quote!(), quote!()),
+    };
+    Some(quote! {
+        #[doc = #doc]
+        pub proof fn #from(&self, l: Launch, tid: nat #iteration)
+            requires
+                l.wf(),
+                self.pre(l),
+                tid < l.bdim,
+                #within
+                #(#when,)*
+                step(*self, l, 0, (#bp) as nat, self.#b.id(), #cell),
+            ensures
+                (l.run.at(self.#b.id(), #cell, 0, ((#bp) + 1) as nat) as int) == #value,
+        #proof
+    })
+}
 
 pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<Error>> {
     let proto = &inferred.protocol;
@@ -267,6 +345,45 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                         #![trigger self.wr(l, cp, bp, wp, t, self.#ident.id(), i)]
                         !self.pre(l) || !self.wr(l, cp, bp, wp, t, self.#ident.id(), i),
             {
+            }
+        });
+    }
+    // A shared array that only asynchronous copies store to, where the body needs that no
+    // other lane of the warp stores to the cell of a load in another warp phase of the
+    // load's block phase (`State::undisturbed`): a copy is declared in every warp phase, so
+    // a lane that could would be in a data race with the load, and the kernel's race proof
+    // excludes that.
+    for b in &proto.undisturbed {
+        let ident = format_ident!("{}", b);
+        let lemma = format_ident!("undisturbed__{}", b);
+        let doc = format!(
+            " No other lane of the warp stores to a cell of `{}` in another warp phase of the block phase in which a thread loads it: every store to `{}` is an asynchronous copy, which is declared in every warp phase, and the load races with none.",
+            b, b
+        );
+        quiet_lemmas.push(quote! {
+            #[doc = #doc]
+            pub proof fn #lemma(&self, st: State<Self>, i: int)
+                requires
+                    st.kernel == *self,
+                    st.launch.wf(),
+                    self.pre(st.launch),
+                    st.tid < st.launch.bdim,
+                    st.block_phases_only(),
+                    self.rd(st.launch, st.cphase, st.bphase, st.wphase, st.tid, self.#ident.id(), i),
+                ensures
+                    st.undisturbed(self.#ident.id(), i),
+            {
+                let l = st.launch;
+                let c = st.cphase;
+                let b = st.bphase;
+                let w = st.wphase;
+                assert forall|t2: nat, q2: nat| t2 < l.bdim && t2 != st.tid && q2 != w implies
+                    !#[trigger] self.wr(l, c, b, q2, t2, self.#ident.id(), i) by {
+                    if self.wr(l, c, b, q2, t2, self.#ident.id(), i) {
+                        assert(self.wr(l, c, b, w, t2, self.#ident.id(), i));
+                        self.race_free(l, t2, c, b, w, st.tid, c, b, w, self.#ident.id(), i);
+                    }
+                }
             }
         });
     }
@@ -892,6 +1009,20 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             var: &var_name,
             param_prefix: "self.",
         };
+        // The loads of a cell of a copy of 16 bytes that depends on the thread (RFC 0015).
+        for (j, s) in plan.staged.iter().enumerate() {
+            // (a word of a multiply-accumulate has the lemma of its instruction)
+            let of_a_product = |m: &crate::mma::Mma| {
+                m.words.is_some() && m.acc.is_some() && m.origins.contains(&s.origin)
+            };
+            if plan.mmas.iter().any(of_a_product) {
+                continue;
+            }
+            let round = Some((s.binder, &s.lo, &s.hi));
+            let name = format!("staged_{}", j);
+            let uses = ("here", "it");
+            mma_fns.extend(from_lemma(&mut em, &name, &s.origin, s.span, &[], round, uses));
+        }
         let mut said: Vec<String> = Vec::new();
         for m in &plan.mmas {
             let Some(words) = &m.words else { continue };
@@ -931,72 +1062,12 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                 });
             }
             // What a cell that a word was loaded from holds where an asynchronous copy of the
-            // block phase before left it (`mma::Origin::value`): the thread of the copy
-            // executes it and is alone with the cell (`held_K`). A lemma of its own, so that
-            // the cases over the cells of a copy of 16 bytes are not cases of the body's proof.
+            // block phase before left it (`mma::Origin::value`).
             for (j, o) in m.origins.iter().enumerate() {
-                let Some(value) = &o.value else { continue };
-                let from = format_ident!("mma_{}_from_{}", m.id, j);
-                let b = format_ident!("{}", o.buf);
-                let (cell, thread, which) =
-                    (em.spec(&o.index, None), em.spec(&o.thread, None), em.spec(&o.which, None));
-                let vars: String = o.vars.iter().map(|r| format!(", {}", r)).collect();
-                let bp = proc_macro2::Literal::i128_unsuffixed(o.bp);
-                let line = proto.sites[o.sites[0]].span.start().line;
-                let msg = format!(
-                    "the kernel inference takes what the thread loaded from `{}` for this multiply-accumulate to be what a thread of the block stored there in the block phase before (the copy at line {}); that there is such a thread and that it executes that copy could not be shown",
-                    o.buf, line
-                );
-                let mut cases = String::new();
-                for (k, site) in o.sites.iter().enumerate() {
-                    if o.which.as_int().is_some_and(|w| w != k as i128) {
-                        continue;
-                    }
-                    // (the iteration by name first: the footprint asks for one)
-                    let steps = format!(
-                        "#[verifier::custom_err({msg:?})] assert(0 <= {thread} && self.wr_{site}_at(l, ({thread}) as nat{vars})); #[verifier::custom_err({msg:?})] assert(self.wr_{site}(l, 0, {bp}, 0, ({thread}) as nat, self.{buf}.id(), {cell})); self.held_{site}(l, ({thread}) as nat, {bp}, {cell}{vars});",
-                        bp = o.bp,
-                        buf = o.buf
-                    );
-                    cases.push_str(&match o.which.as_int() {
-                        Some(_) => steps,
-                        None => format!("if {which} == {k} {{ {steps} }} "),
-                    });
-                }
-                let proof = em.parse(&format!("{{ {cases} }}"));
-                let proof = crate::infer::respan(quote!(#proof), m.span);
-                let when: Vec<Expr> =
-                    m.guards.iter().map(|g| em.parse(&em.spec(g, None))).collect();
-                let (cell, value) = (em.parse(&cell), em.parse(&em.spec(value, None)));
-                let doc = format!(
-                    " What the cell of `{}` that thread `tid` loads a word of this instruction from holds when the block has left the block phase of the copy at line {}: what that copy carried.",
-                    o.buf, line
-                );
-                // (an accumulator: the cell may be another in every iteration, and the lemma
-                // is about one iteration)
-                let (iteration, within) = match &m.acc {
-                    Some(acc) => {
-                        let v = format_ident!("{}", proto.binders[acc.binder].name);
-                        let lo = em.parse(&em.spec(&acc.lo, None));
-                        let end = em.parse(&em.spec(&acc.end, None));
-                        (quote!(, #v: int), quote!(#lo <= #v, #v < #end,))
-                    }
-                    None => (quote!(), quote!()),
-                };
-                mma_fns.push(quote! {
-                    #[doc = #doc]
-                    pub proof fn #from(&self, l: Launch, tid: nat #iteration)
-                        requires
-                            l.wf(),
-                            self.pre(l),
-                            tid < l.bdim,
-                            #within
-                            #(#when,)*
-                            step(*self, l, 0, #bp, self.#b.id(), #cell),
-                        ensures
-                            (l.run.at(self.#b.id(), #cell, 0, (#bp + 1) as nat) as int) == #value,
-                    #proof
-                });
+                let round = m.acc.as_ref().map(|acc| (acc.binder, &acc.lo, &acc.end));
+                let name = format!("mma_{}_from_{}", m.id, j);
+                let uses = ("for this multiply-accumulate", "a word of this instruction");
+                mma_fns.extend(from_lemma(&mut em, &name, o, m.span, &m.guards, round, uses));
             }
             let (prefix, args) = sig.prefix();
             let prefix = sym::expand(&prefix, &args, &names);

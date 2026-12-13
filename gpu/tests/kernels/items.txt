@@ -198,14 +198,17 @@ KC47     rejected copies/fetch_ahead_in_flight.rs
 KC48     rejected copies/fetch_ahead_refill_early.rs
 KC49     verifies copies/fetch_ahead_two_halves.rs
 KC50     rejected copies/fetch_ahead_wrong_half.rs
-# ---- what a loop over tiles leaves when the tile is staged by copies (RFC 0015): the author writes the invariant about a local, and what a cell of the tile holds at a load is derived. A copy is the store of the thread that issued it in the block phase of the wait that completes it, as the iteration that issued it counts that phase; at a load the expansion names the copies that may have filled the cell in the phase before (before the loop, or an iteration earlier), each with the value it carried. The host learns what the loop computed. A fetch of the wrong tile is rejected at the author's invariant
+# ---- what a loop over tiles leaves when the tile is staged by copies (RFC 0015): the author writes the invariant about a local, and what a cell of the tile holds at a load is derived. A copy is the store of the thread that issued it in the block phase of the wait that completes it, as the iteration that issued it counts that phase; at a load the expansion names the copies that may have filled the cell in the phase before (before the loop, or an iteration earlier), each with the value it carried, also when the copy is one of 16 bytes and which of its four cells the thread loads depends on the thread (a lane's fragment of a tile). The host learns what the loop computed. A fetch of the wrong tile is rejected at the author's invariant
 KC51     verifies copies/tile_sum.rs
 KC52     verifies copies/tile_sum_ahead.rs
 KC53     verifies copies/fetch_ahead_two_halves_sum.rs
 KC54     verifies copies/fetch_ahead_sum.rs
 KC55     rejected copies/tile_sum_ahead_same_tile.rs
 KC56     rejected copies/tile_sum_ahead_wrong_claim.rs
-# ---- tensor: the multiply-accumulate of the tensor cores (`mma_bf16`, RFC 0012) on registers that the kernel fills. Checked: every lane of a complete warp executes it, and every lane supplies what the kernel says every lane supplies; the host learns an element of the result as the device's function of a row, a column and a cell, also when the register is an accumulator over the iterations of a loop (a function of the iteration, by recursion) when a register was staged in shared memory by another thread in the phase before (by a store, by a store in a loop, or by asynchronous copies: a tile fetched with rows of zeros, RFC 0014), and when the lanes make a register from the result of an earlier product (converted to BF16, two elements to a word). No twin: the reference reads `mma_sync` on `wmma` fragments, not registers that a kernel fills itself
+KC57     verifies copies/tile_sum_lanes.rs
+KC58     verifies copies/tile_sum_lanes_ahead.rs
+KC59     verifies copies/tile_sum_lanes_some.rs
+# ---- tensor: the multiply-accumulate of the tensor cores (`mma_bf16`, RFC 0012) on registers that the kernel fills. Checked: every lane of a complete warp executes it, and every lane supplies what the kernel says every lane supplies; the host learns an element of the result as the device's function of a row, a column and a cell, also when the register is an accumulator over the iterations of a loop (a function of the iteration, by recursion) when a register was staged in shared memory by another thread in the phase before (by a store, by a store in a loop, or by asynchronous copies: a tile fetched with rows of zeros, RFC 0014), when every round of a loop stages its own tile by copies and multiplies it (RFC 0015: the author writes no invariant, the element after the rounds is the product on tile 0, then on tile 1, and so on; a host that claims a tile twice and a kernel that fetches the same tile in every round are rejected at the host's claim), and when the lanes make a register from the result of an earlier product (converted to BF16, two elements to a word). No twin: the reference reads `mma_sync` on `wmma` fragments, not registers that a kernel fills itself
 KM1      verifies tensor/tile.rs
 KM2      rejected tensor/tile_other_row.rs
 KM3      rejected tensor/short_warp.rs
@@ -237,6 +240,8 @@ KM28     verifies tensor/tile_copied_steps.rs
 KM29     verifies tensor/tile_fetched_steps.rs
 KM30     verifies tensor/tile_fetched_nested.rs
 KM31     verifies tensor/tile_ahead.rs
+KM32     rejected tensor/tile_rounds_wrong_claim.rs
+KM33     rejected tensor/tile_rounds_same_tile.rs
 # ---- bf16: floats of 16 bits in a body (RFC 0012). `f_to_bf16` and `bf16_to_f` are the device's conversions, named and not computed; two elements share a cell, packed and taken apart with Rust's own operators (`lo | (hi << 16)`, `w & 0xffff`, `w >> 16`) and stated to the host as the model's `pack16` and `half`. A pattern handed to `bf16_to_f` has 16 bits, or the kernel is rejected. The twin declares the two conversions
 KBF1     verifies bf16/packed_output.rs
 KBF2     rejected bf16/other_half.rs

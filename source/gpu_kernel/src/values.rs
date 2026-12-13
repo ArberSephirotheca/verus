@@ -150,6 +150,9 @@ pub struct Plan {
     /// The multiply-accumulates of the tensor cores (RFC 0012), with what the kernel
     /// says every lane supplies to each (`Mma::words`), from the walk for values.
     pub mmas: Vec<Mma>,
+    /// The loads of a cell of a copy of 16 bytes that depends on the thread (RFC 0015), from
+    /// the walk for values.
+    pub staged: Vec<crate::mma::Staged>,
 }
 
 /// The kinds of reason why the values of a kernel are not followed. The code of a kind is
@@ -1080,7 +1083,8 @@ pub fn plan(
             transitions.push(transition(&s.buf, s.param, &stores, proto));
         }
     }
-    Ok(Plan { stores, loads, last, outputs, underived, transitions, mmas })
+    let staged = shadow.staged.clone();
+    Ok(Plan { stores, loads, last, outputs, underived, transitions, mmas, staged })
 }
 
 /// The block phases that a phase by cases may be.
@@ -1231,11 +1235,67 @@ pub fn origins(plan: &Plan, buf: &str, index: &Sym, bp: &Sym) -> (Vec<Case>, boo
             };
             match named {
                 Some((thread, flat)) => cases.push(Case { store: k, thread, round, flat }),
-                None => complete = false,
+                None => {
+                    // (one of the cells of a copy of 16 bytes, where which of them the load
+                    // reads depends on the thread that loads: a case all the same, and
+                    // the case says whether it is this cell)
+                    if let Some((thread, its)) = of_a_copy(plan, k, &there, &flat, index) {
+                        let flat = flat.iter().copied().zip(its.into_iter().map(int)).collect();
+                        cases.push(Case { store: k, thread, round, flat });
+                    }
+                    complete = false;
+                }
             }
         }
     }
     (cases, complete)
+}
+
+/// Store `k` as one of the cells of an asynchronous copy of several cells (of 16 bytes:
+/// four): the thread and the iterations whose copy has `index` among its cells, where which
+/// of the cells that is depends on the thread that asks, as the word of a lane of a warp
+/// does on the lane (`sym::thread_iterations_and_cell_of`). The cells of a copy are the
+/// stores next to each other in the plan, alike in everything but their index, at indices
+/// next to each other. Every one of them gets the same thread; whether the cell of the load
+/// is this one is then a condition of its case (the index of the store, for that thread,
+/// is the cell). `there`: the index of a store in the iteration of the loop with barriers
+/// that the phase names.
+fn of_a_copy(
+    plan: &Plan,
+    k: usize,
+    there: &dyn Fn(&Sym) -> Sym,
+    flat: &[usize],
+    index: &Sym,
+) -> Option<(Sym, Vec<i128>)> {
+    let s = &plan.stores[k];
+    if !s.copy {
+        return None;
+    }
+    let cell_of = |j: usize| {
+        let o = &plan.stores[j];
+        let alike = o.copy
+            && o.buf == s.buf
+            && o.bp == s.bp
+            && o.from == s.from
+            && o.binders == s.binders
+            && o.guards == s.guards;
+        alike && sym::const_diff(&o.index, &s.index) == Some(j as i128 - k as i128)
+    };
+    let (mut first, mut last) = (k, k);
+    while first > 0 && cell_of(first - 1) {
+        first -= 1;
+    }
+    while last + 1 < plan.stores.len() && cell_of(last + 1) {
+        last += 1;
+    }
+    let cells = (last - first + 1) as i128;
+    if cells < 2 {
+        return None;
+    }
+    let (thread, iterations, which) =
+        sym::thread_iterations_and_cell_of(&there(&plan.stores[first].index), flat, cells, index)?;
+    // (a cell that is the same for every thread: its store is solved for by itself)
+    which.as_int().is_none().then_some((thread, iterations))
 }
 
 /// The thread that a condition of the store names: `thread_idx() == e`.

@@ -353,13 +353,12 @@ Of stage 2:
 
 Of stage 3:
 
-- **The product on a tile that is fetched in every round of a loop with barriers** (`KM26`,
-  the loop over the tiles of the kernel above; with the fetch running ahead `KM31`). It is
-  checked: no data race, no access to a cell of a copy in flight, complete warps. What the
-  rounds leave is not derived. The values of such a loop are stated by an invariant of the
-  author (RFC 0007), and what a cell of a tile that copies staged holds at a load is derived
-  since stage 1 of RFC 0015; a register loaded from such a tile for the product is its
-  stage 2, which is not built.
+- **The product on a tile that is fetched ahead in a loop with barriers** (`KM31`, the
+  loop over the tiles of the kernel above). It is checked: no data race, no access to a
+  cell of a copy in flight, complete warps. What the rounds leave is not derived. With the
+  tile fetched in the round that multiplies it (`KM26`) it is, since stage 2 of RFC 0015:
+  what a cell of a tile that copies staged holds at a load is derived, and a register
+  loaded from the tile of the round is followed into the product.
 - **The product in steps on a tile that a loop of copies fetched, in a body that is not
   cut** between the two: a register loaded from a cell that moves with the step, where a
   copy in a loop staged the cell, and a local that was loaded or may be assigned is declared
