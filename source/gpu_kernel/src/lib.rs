@@ -831,6 +831,144 @@ mod tests {
         assert!(expand_analysed(&a).is_ok());
     }
 
+    /// The loop over the tiles with the fetch one tile ahead: `REQUIRES`, and `AFTER` the loop.
+    const AHEAD: &str = "kernel fn tiles(n: u32, x: &Buf, out: &Buf)
+        requires block_dim() == 64 REQUIRES
+    {
+        let s = shared_buf(64);
+        let mut acc: u32 = 0;
+        cp_async(&s[thread_idx()], &x[thread_idx()]);
+        cp_async_commit();
+        for t in 0..n
+            invariant acc == partial(|i: int| old(x)[i], (thread_idx() + 1) % 64, t as nat)
+        {
+            cp_async_wait(0);
+            sync_threads();
+            acc = acc.wrapping_add(s[(thread_idx() + 1) % 64]);
+            sync_threads();
+            let more = t + 1 < n;
+            cp_async_zfill(&s[thread_idx()], &x[if more { (t + 1) * 64 + thread_idx() } else { 0 }], more);
+            cp_async_commit();
+        }
+        AFTER
+        out[thread_idx()] = acc;
+    }";
+
+    #[test]
+    fn a_copy_of_a_round_is_the_store_of_the_phase_of_its_wait() {
+        let wait = "cp_async_wait(0); sync_threads();";
+        let ahead = |after: &str| AHEAD.replace("REQUIRES", "").replace("AFTER", after);
+        let a = analysed(&ahead(wait));
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        // Each copy is the thread's store in the block phase of the wait that completes it,
+        // as the iteration that issued it counts that phase: one phase, whether the wait is
+        // the one of the next iteration or the one after the loop. Here a copy is issued
+        // and completed in one block phase, across the edge of an iteration.
+        let copies: Vec<(bool, String, String)> = plan
+            .stores
+            .iter()
+            .filter(|s| s.copy)
+            .map(|s| (s.crossing, text(&a, &s.from), text(&a, &s.bp)))
+            .collect();
+        let in_loop = "((2int * (t as int)) + 2int)".to_string();
+        assert_eq!(
+            copies,
+            [(true, "0int".to_string(), "0int".to_string()), (true, in_loop.clone(), in_loop)]
+        );
+        // the footprint of the copy keeps the phases as the block counts them
+        let site = a.inferred.protocol.sites.iter().find(|s| s.until.is_some()).unwrap();
+        assert_eq!(
+            text(&a, site.until.as_ref().unwrap()),
+            "(if (0int < (n as int)) { 0int } else { (2int * (n as int)) })"
+        );
+        assert_eq!(site.lands.as_ref().map(|l| text(&a, l)).as_deref(), Some("0int"));
+        // no statement about every block phase is made of a buffer with such a copy
+        let s = plan.transitions.iter().find(|t| t.buf == "s").unwrap();
+        assert!(s.cases.is_err());
+
+        let (out, errors) = expansion(&ahead(wait));
+        assert!(errors.is_empty(), "{:?}", errors);
+        for part in [
+            // at the load: the phase and the cell, and the thread that loads
+            "let l__ = th__ @ . launch ; let t__ : nat = th__ @ . tid ; let p__ : int = ((2int * (t as int)) + 1int) ; let i__ : int = idx__1 as int ;",
+            // no other lane of the warp stores to the cell in this block phase: the kernel's
+            // race proof, asked with the warp phase of the load
+            "self . race_free (l__ , t2__ , c__ , b__ , w__ , t__ , c__ , b__ , w__ , self . s . id () , i__) ;",
+            "assert (th__ @ . undisturbed (self . s . id () , i__)) ;",
+            // the copy before the loop, if the phase before is the first
+            "if 0int == p__ - 1 && 0 <= (((t__ as int) + 1int) % 64int) && (((t__ as int) + 1int) % 64int) < l__ . bdim && self . wr_0_at (l__ , ((((t__ as int) + 1int) % 64int)) as nat) && (((t__ as int) + 1int) % 64int) == i__ {",
+            "assert (l__ . run . at (self . s . id () , i__ , 0 , p__ as nat) == self . val_0 (l__ , ((((t__ as int) + 1int) % 64int)) as nat)) ;",
+            // or the copy that the iteration before issued
+            "self . alone_3 (l__ , ((((t__ as int) + 1int) % 64int)) as nat , (p__ - 1) as nat , i__) ;",
+            "assert (l__ . run . at (self . s . id () , i__ , 0 , p__ as nat) == self . val_3 (l__ , ((((t__ as int) + 1int) % 64int)) as nat , ((t as int) - 1int))) ;",
+            // or nobody: every store to the buffer is one of the two or in another phase
+            "else { assert (no_writer (* self , l__ , 0 , (p__ - 1) as nat , self . s . id () , i__)) ; }",
+        ] {
+            assert!(out.contains(part), "missing `{}` in\n{}", part, out);
+        }
+
+        // without a wait after the loop the copy of the last iteration is never completed
+        // (and the model rejects the kernel at its end)
+        let why = |src: &str| {
+            let w = analysed(src).inferred.values.err().expect("the values are not followed");
+            (w.code(), w.to_string())
+        };
+        let never = "an asynchronous copy to `s` in or before a loop with barriers that no `cp_async_wait` ends on every path";
+        assert_eq!(why(&ahead("")), ("barrier-count", never.to_string()));
+
+        // A copy that only a wait in the loop completes is completed if the loop runs: a
+        // clause of the contract may say that it does.
+        let (code, sentence) = why(&TWO.replace("REQUIRES", ""));
+        assert_eq!(code, "barrier-count");
+        assert!(sentence.contains("to `s0`"), "{}", sentence);
+        let a = analysed(&TWO.replace("REQUIRES", ", 1 <= n"));
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let copies: Vec<(String, String, String)> = plan
+            .stores
+            .iter()
+            .filter(|s| s.copy)
+            .map(|s| (s.buf.clone(), text(&a, &s.from), text(&a, &s.bp)))
+            .collect();
+        // issued in one block phase and completed two later, by the wait of the next
+        // iteration
+        let (issue, lands) =
+            ("(2int * (t as int))".to_string(), "((2int * (t as int)) + 2int)".to_string());
+        assert_eq!(
+            copies,
+            [
+                ("s0".to_string(), "0int".to_string(), "0int".to_string()),
+                ("s0".to_string(), issue.clone(), lands.clone()),
+                ("s1".to_string(), issue, lands),
+            ]
+        );
+    }
+
+    const TWO: &str = "kernel fn k(n: u32, x: &Buf, out: &Buf)
+        requires block_dim() == 64 REQUIRES
+    {
+        let s0 = shared_buf(64);
+        let s1 = shared_buf(64);
+        let mut acc: u32 = 0;
+        cp_async(&s0[thread_idx()], &x[thread_idx()]);
+        cp_async_commit();
+        for t in 0..n
+            invariant acc == 0
+        {
+            if t + 1 < n {
+                if (t + 1) % 2 == 0 {
+                    cp_async(&s0[thread_idx()], &x[(t + 1) * 64 + thread_idx()]);
+                } else {
+                    cp_async(&s1[thread_idx()], &x[(t + 1) * 64 + thread_idx()]);
+                }
+            }
+            cp_async_commit();
+            cp_async_wait(1);
+            sync_threads();
+            sync_threads();
+        }
+        out[thread_idx()] = acc;
+    }";
+
     #[test]
     fn which_copies_have_a_followed_value() {
         let why = |src: &str| {

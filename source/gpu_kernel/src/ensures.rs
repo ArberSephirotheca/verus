@@ -260,7 +260,12 @@ fn text_with(names: &dyn Fn(usize) -> String, s: &Sym) -> String {
 fn arm(c: &values::Case, plan: &Plan, names: &dyn Fn(usize) -> String) -> (String, String, String) {
     let s = &plan.stores[c.store];
     let th = text_with(names, &c.thread);
-    let round: String = c.round.iter().map(|r| format!(", {}", text_with(names, r))).collect();
+    let round: String = s
+        .binders
+        .iter()
+        .filter_map(|b| c.iteration(*b, s.round))
+        .map(|r| format!(", {}", text_with(names, r)))
+        .collect();
     let (bp, index) =
         (text_with(names, &c.of(&s.bp, s.round)), text_with(names, &c.of(&s.index, s.round)));
     let when = format!(
@@ -291,6 +296,44 @@ pub fn step_cases(t: &Transition, plan: &Plan, names: &dyn Fn(usize) -> String) 
         "{{ assert(no_writer(*self, l__, 0, (p__ - 1) as nat, self.{buf}.id(), i__)); }}"
     ));
     Some(proof)
+}
+
+/// The same for one load of the body, in a kernel with copies in the rounds of a loop: by
+/// cases over the stores that may be the store of phase `p__ - 1` to the cell of the load
+/// (`values::origins`), with the thread of the load as `t__`. `complete`: a cell that none
+/// of them stores to has no writer in that phase.
+pub fn load_cases(
+    buf: &str,
+    cases: &[values::Case],
+    complete: bool,
+    plan: &Plan,
+    names: &dyn Fn(usize) -> String,
+) -> (String, Vec<String>) {
+    let mut proof = String::new();
+    // what each case shows, as a statement over the same names: the cell holds, when the
+    // block enters phase `p__`, what that store stored
+    let mut held: Vec<String> = Vec::new();
+    let mut earlier = String::new();
+    for c in cases {
+        let k = plan.stores[c.store].site;
+        let (when, th, round) = arm(c, plan, names);
+        let holds = format!(
+            "l__.run.at(self.{buf}.id(), i__, 0, p__ as nat) == self.val_{k}(l__, ({th}) as nat{round})"
+        );
+        proof.push_str(&format!(
+            "if {when} {{ assert(self.wr_{k}(l__, 0, (p__ - 1) as nat, 0, ({th}) as nat, self.{buf}.id(), i__)); self.alone_{k}(l__, ({th}) as nat, (p__ - 1) as nat, i__); assert({holds}); }} else "
+        ));
+        held.push(format!("({when}){earlier} ==> {holds}"));
+        earlier.push_str(&format!(" && !({when})"));
+    }
+    if complete {
+        proof.push_str(&format!(
+            "{{ assert(no_writer(*self, l__, 0, (p__ - 1) as nat, self.{buf}.id(), i__)); }}"
+        ));
+    } else {
+        proof.push_str("{ }");
+    }
+    (proof, held)
 }
 
 /// The facts of the stores to one buffer, as statements of the lemma. `float`: a buffer of

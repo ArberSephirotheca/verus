@@ -261,6 +261,14 @@ pub struct Site {
     /// every block phase from `bp` to this one, the block phase of the wait that ends the
     /// copy, and in every warp phase of those (`wp` is not used). `None`: a load or a store.
     pub until: Option<Sym>,
+    /// Of a copy that a wait ends on every path: the block phase of that wait, written for
+    /// the iteration that issued the copy (`until` writes a wait after a loop as the walk
+    /// meets it there). Where the wait is one or another, with a phase of its own, by
+    /// cases. The copy is the thread's store in that block phase.
+    pub lands: Option<Sym>,
+    /// A copy that is in flight where a loop with block barriers begins or ends an
+    /// iteration.
+    pub crosses: bool,
 }
 
 impl Site {
@@ -1422,6 +1430,11 @@ struct InFlight {
     over: Vec<Open>,
     /// The loop variables of its two sites (`Site::binders`), the store's and the load's.
     vars: (Vec<usize>, Vec<usize>),
+    /// The block phase of the walk less this is the block phase as the iteration that issued
+    /// the copy counts it: after a loop with barriers the walk counts the phases of all its
+    /// iterations, of which the copy has seen those up to its own (or none, if it is from
+    /// before a loop that did not run).
+    shift: Sym,
 }
 
 /// A loop variable that a family of copies leaves open (`InFlight::over`).
@@ -1581,8 +1594,12 @@ struct Walker<'k> {
     /// the kernel may store to (`Sym::At`). The protocol of that walk is thrown away.
     value_mode: bool,
     /// Walk for values: the buffers this thread has stored to since the last block barrier.
-    /// A load from one of them may return the thread's own store, and gets no name.
+    /// A load from one of them may return the thread's own store, and gets no name. (A copy
+    /// counts from its issue.)
     stored_now: HashSet<String>,
+    /// Walk for values: of those, the buffers that hold a store of the thread: a plain store,
+    /// or a copy that a wait has ended. (Not a copy that is still in flight.)
+    landed_now: HashSet<String>,
     /// Walk for values: what each store stores, by write site.
     value_log: Vec<(usize, Option<Val>)>,
     /// Walk for values: the first thing met that the values are not followed through.
@@ -1619,9 +1636,11 @@ struct Walker<'k> {
     /// Walk for values: where the body will be cut (`Cut::at`), as an earlier walk has it.
     cut_at: Rc<Vec<usize>>,
     /// By the store site of a copy: where its flight ends, as cases over the site's own loop
-    /// variables, each a condition and the block phase of the wait. The first that holds
-    /// applies; if none does, no wait ends the copy.
-    ends: HashMap<usize, Vec<(Sym, Sym)>>,
+    /// variables, each a condition, the block phase of the wait as the walk counts it there,
+    /// and the same phase as the iteration that issued the copy counts it
+    /// (`InFlight::shift`). The first that holds applies; if none does, no wait ends the
+    /// copy.
+    ends: HashMap<usize, Vec<(Sym, Sym, Sym)>>,
     /// Depth of enclosing branches, and of enclosing counted loops without block barriers.
     cond_depth: usize,
     flat_loops: usize,
@@ -1647,6 +1666,21 @@ struct Walker<'k> {
     accs: Vec<Accum>,
     /// From `counted` to the caller that writes the loop: the accumulators of that loop.
     accs_out: Vec<Accum>,
+    /// Walk for values: what the locals hold between the statements of each iteration that
+    /// is verified in stretches (`round`), in the order of the walk.
+    round_log: Vec<Vec<Env>>,
+    /// Last walk: the same, from the walk for values; and how many such iterations so far.
+    round_values: Option<Rc<Vec<Vec<Env>>>>,
+    round_seq: usize,
+    /// Last walk, kernel with values: what the body has shown, where the walk is, of the
+    /// cells that its loads read: what each held when the block entered the phase, as
+    /// statements about the launch. A stretch of an iteration ensures those it has shown
+    /// (`round`).
+    learned: Vec<String>,
+    /// The clauses of the launch contract that compare two values the inference knows
+    /// (`1 <= n`). The protocol does not use them; they decide which wait ends a copy where
+    /// that depends on whether a loop runs (`finish_copies`).
+    facts: Rc<Vec<Sym>>,
     /// The places of `Lowered`, numbered in the order of the walk: how many there were so
     /// far.
     lower_seq: usize,
@@ -1980,6 +2014,7 @@ impl<'k> Walker<'k> {
         &mut self,
         buf: &str,
         idx: &Ident,
+        index: Option<&Sym>,
         span: Span,
     ) -> Option<(proc_macro2::TokenStream, proc_macro2::TokenStream)> {
         let plan = self.plan.clone()?;
@@ -2001,12 +2036,47 @@ impl<'k> Walker<'k> {
         }
         let binders = &self.proto.binders;
         let var = |v: usize| binders.get(v).map(|b| b.name.clone()).unwrap_or_default();
-        let cases = crate::ensures::step_cases(t, &plan, &var)?;
+        // The stores to the buffer, solved for any cell and any phase; or, with a copy in
+        // the rounds of a loop among them, the ones that may have stored to the cell of
+        // this load in the phase before this one (RFC 0015).
+        let (cases, me, quiet) = match crate::ensures::step_cases(t, &plan, &var) {
+            Some(cases) => (cases, String::new(), String::new()),
+            None => {
+                let index = index?;
+                let (origins, complete) = values::origins(&plan, buf, index, &bp);
+                if origins.is_empty() {
+                    return None;
+                }
+                let names = self.exec_names();
+                let (cases, held) =
+                    crate::ensures::load_cases(buf, &origins, complete, &plan, &|v| names(v));
+                // the same as statements about the launch, for the stretch the load is in
+                let (phase, cell) = (self.body_text(&bp), self.body_text(index));
+                for fact in held {
+                    self.learned.push(format!(
+                        "({{ let l__ = {th}@.launch; let t__: nat = {th}@.tid; let p__: int = {phase}; let i__: int = {cell}; {fact} }})",
+                        th = TH
+                    ));
+                }
+                // The load returns what the phase before left only if no other lane of
+                // the warp stores to the cell in another warp phase of this block phase
+                // (`undisturbed` of the model). A copy is declared in every warp phase, so
+                // that is a statement about the cells and the phases of the copies; the
+                // kernel's race proof has it, and the solver is not left to find it again
+                // (it is arithmetic with remainders, and what it costs depends on the seed).
+                let msg = "the kernel inference takes what this load returns to be what the block phase before left in the cell; that no other thread of the warp stores to the cell in this block phase could not be shown";
+                let quiet = format!(
+                    "{{ let c__ = {th}@.cphase; let b__ = {th}@.bphase; let w__ = {th}@.wphase; assert forall|t2__: nat, q2__: nat| t2__ < l__.bdim && t2__ != t__ && q2__ != w__ implies !#[trigger] self.wr(l__, c__, b__, q2__, t2__, self.{buf}.id(), i__) by {{ if self.wr(l__, c__, b__, q2__, t2__, self.{buf}.id(), i__) {{ assert(self.wr(l__, c__, b__, w__, t2__, self.{buf}.id(), i__)); self.race_free(l__, t2__, c__, b__, w__, t__, c__, b__, w__, self.{buf}.id(), i__); }} }} #[verifier::custom_err({msg:?})] assert({th}@.undisturbed(self.{buf}.id(), i__)); }} ",
+                    th = TH
+                );
+                (cases, format!("let t__: nat = {}@.tid; ", TH), quiet)
+            }
+        };
         let phase = self.body_text(&bp);
         let left = parse_expr(&format!("Ghost((({}) - 1) as nat)", phase), span, &mut self.errors);
         let proof = parse_expr(
             &format!(
-                "{{ let l__ = {th}@.launch; let p__: int = {phase}; let i__: int = {idx} as int; {cases} }}",
+                "{{ let l__ = {th}@.launch; {me}let p__: int = {phase}; let i__: int = {idx} as int; {quiet}{cases} }}",
                 th = TH
             ),
             span,
@@ -2060,19 +2130,21 @@ impl<'k> Walker<'k> {
         if self.value_mode && !Levels::of_expr(e).block {
             let mut st = Stored::default();
             st.visit_expr(e);
+            self.landed_now.extend(st.0.iter().cloned());
             self.stored_now.extend(st.0);
         }
     }
 
     /// Walk for values, at the head and at the end of an iteration of a loop with block
-    /// barriers: the thread has no store in the block phase it is in. (Then the phases of
-    /// two iterations are different phases, and the stores of one phase are the stores of
-    /// one iteration.) A kernel in which it has one is not followed.
+    /// barriers: the thread has no store in the block phase it is in. (Then the stores of
+    /// one phase are the stores of one iteration, or of the code before or after the loop.)
+    /// A kernel in which it has one is not followed. A copy that is in flight there is not
+    /// a store yet: it is one where its wait is (RFC 0015).
     fn phase_at_loop_edge(&mut self, span: Span) {
         if !self.value_mode || self.value_refusal.is_some() {
             return;
         }
-        let mut bufs: Vec<&String> = self.stored_now.iter().collect();
+        let mut bufs: Vec<&String> = self.landed_now.iter().collect();
         bufs.sort();
         if let Some(buf) = bufs.first() {
             self.value_refusal = Some(values::NotFollowed::new(
@@ -2228,6 +2300,8 @@ impl<'k> Walker<'k> {
             wp: self.c.wp.clone(),
             span,
             until: None,
+            lands: None,
+            crosses: false,
         };
         // What the body shows the model before the access: products in either order, and
         // where the access is in the footprint (the values of the loop variables).
@@ -2324,8 +2398,12 @@ impl<'k> Walker<'k> {
         };
         // a family in a kernel with values: what a copy carries is what the thread's store
         // of it stores (of one copy, the model's rule for the wait says it)
+        // (and of one copy that is in flight where a loop with barriers begins or ends an
+        // iteration: the invariant of the loop has to say it, RFC 0015)
         let followed = match &self.plan {
-            Some(plan) => !f.over.is_empty() && plan.stores.iter().any(|s| s.site == f.wr),
+            Some(plan) => {
+                plan.stores.iter().any(|s| s.site == f.wr && (!f.over.is_empty() || s.crossing))
+            }
             None => false,
         };
         let value = followed.then(|| {
@@ -2725,6 +2803,7 @@ impl<'k> Walker<'k> {
                 head: false,
                 over: Vec::new(),
                 vars: (self.proto.sites[wr].binders.clone(), self.proto.sites[rd].binders.clone()),
+                shift: int(0),
             });
             if let (true, Some(carried)) = (followed, carried) {
                 // as for a load whose value the result mentions
@@ -2940,8 +3019,9 @@ impl<'k> Walker<'k> {
                     th = TH
                 ));
             }
+            let own = |p: Sym| simp(sub(p, f.shift.clone()));
             let case = match f.via {
-                Via::Same => Some((Sym::Bool(true), phase.clone())),
+                Via::Same => Some((Sym::Bool(true), phase.clone(), own(phase.clone()))),
                 Via::First(b) | Via::Next(b) => {
                     let binder = &self.proto.binders[b];
                     // the iteration the walk is in, as seen from the copy's own
@@ -2951,7 +3031,8 @@ impl<'k> Walker<'k> {
                     };
                     match (here, binder.hi.clone()) {
                         (Some(v), Some(hi)) => {
-                            Some((cmp(CmpOp::Lt, v.clone(), hi), phase.subst(b, &v)))
+                            let at = phase.subst(b, &v);
+                            Some((cmp(CmpOp::Lt, v.clone(), hi), at.clone(), own(at)))
                         }
                         _ => None,
                     }
@@ -2962,6 +3043,7 @@ impl<'k> Walker<'k> {
             }
             if self.value_mode {
                 self.stored_now.insert(f.dst.clone());
+                self.landed_now.insert(f.dst.clone());
             }
             // A kernel with values: from here on the copy is a store of the thread.
             if let Some(plan) = self.plan.clone() {
@@ -3011,12 +3093,26 @@ impl<'k> Walker<'k> {
     fn finish_copies(&mut self) {
         let last = self.c.bp.clone();
         for (wr, rd) in self.copy_sites.clone() {
+            // what the conditions of the site itself decide
+            let guards = self.proto.sites[wr].guards.clone();
+            let decided = |s: Sym| {
+                simp(s.replace(&|x| if guards.contains(x) { Some(Sym::Bool(true)) } else { None }))
+            };
+            // and, for the block phase in which the copy is a store, the launch contract
+            let facts = self.facts.clone();
+            let under_contract =
+                |s: Sym| simp(s.replace(&|x| sym::decided_by(x, &facts).map(Sym::Bool)));
             let mut until = last.clone();
+            let mut lands = last.clone();
             let mut ended = false;
             if let Some(cases) = self.ends.get(&wr) {
-                for (when, phase) in cases.iter().rev() {
+                for (when, phase, own) in cases.iter().rev() {
                     until = ite(when.clone(), phase.clone(), until);
-                    ended |= *when == Sym::Bool(true);
+                    lands = ite(when.clone(), own.clone(), lands);
+                    // (a copy issued only where the loop has another iteration, and ended
+                    // by that iteration; a copy from before a loop that the contract says
+                    // runs, ended by its first iteration)
+                    ended |= under_contract(decided(when.clone())) == Sym::Bool(true);
                 }
             }
             // a copy that may stay in flight is not a store whose value is followed
@@ -3027,13 +3123,10 @@ impl<'k> Walker<'k> {
                     }
                 }
             }
-            // what the conditions of the site itself decide
-            let guards = self.proto.sites[wr].guards.clone();
-            let until = simp(until.replace(&|x| {
-                if guards.contains(x) { Some(Sym::Bool(true)) } else { None }
-            }));
+            let (until, lands) = (decided(until), under_contract(decided(lands)));
             self.proto.sites[wr].until = Some(until.clone());
             self.proto.sites[rd].until = Some(until);
+            self.proto.sites[wr].lands = ended.then_some(lands);
         }
     }
 
@@ -3053,6 +3146,7 @@ impl<'k> Walker<'k> {
                 if ev == Ev::Sync {
                     self.c.bp = add(self.c.bp.clone(), int(1));
                     self.stored_now.clear();
+                    self.landed_now.clear();
                     self.coverage.clear();
                     self.phase_bufs.clear();
                     self.own = Own::Nothing;
@@ -3512,6 +3606,7 @@ impl<'k> Walker<'k> {
                     }
                     _ => None,
                 };
+                let cell = index.as_ref().filter(|v| v.ty != Ty::Bool).map(|v| v.sym.clone());
                 let (_, witness) = self.site(Mode::Read, buf.clone(), index, span);
                 let n = self.fresh;
                 self.fresh += 1;
@@ -3573,7 +3668,7 @@ impl<'k> Walker<'k> {
                     }
                     _ => None,
                 };
-                let back = self.step_back(&buf, &idx, span);
+                let back = self.step_back(&buf, &idx, cell.as_ref(), span);
                 if proof.is_some() || back.is_some() {
                     let ld = Ident::new(&format!("ld__{}", n), span);
                     let proof = proof.unwrap_or_default();
@@ -3633,6 +3728,7 @@ impl<'k> Walker<'k> {
                         if self.value_mode {
                             self.value_log.push((site, stored_value));
                             self.stored_now.insert(buf.clone());
+                            self.landed_now.insert(buf.clone());
                         }
                         // The value as the promise of the phase states it: products in
                         // either order, as for an index.
@@ -5514,6 +5610,54 @@ impl<'k> Walker<'k> {
         Some(texts)
     }
 
+    /// What the locals `names` hold at a point of an iteration that is verified in stretches:
+    /// what the walk knows of them there (`env`), and, in a kernel with values, of a local
+    /// of which it knows nothing what the walk for values has for it at that point
+    /// (`followed`): a value over the launch, the thread and the memory that the block
+    /// phases found, as the values of the stores are.
+    fn local_facts(
+        &self,
+        env: &Env,
+        followed: Option<&Env>,
+        names: &BTreeSet<String>,
+    ) -> Vec<String> {
+        let mut texts = Vec::new();
+        for name in names {
+            let one: BTreeSet<String> = [name.clone()].into_iter().collect();
+            let known = self.named_facts(env, &one, false).unwrap_or_default();
+            if !known.is_empty() {
+                texts.extend(known);
+                continue;
+            }
+            let slot = followed.and_then(|f| f.iter().rev().find_map(|scope| scope.get(name)));
+            let Some(Slot::Val(Some(v))) = slot else { continue };
+            let stated = v.ty.is_int()
+                && !v.sym.mentions(&|x| {
+                    matches!(
+                        x,
+                        Sym::F(..)
+                            | Sym::Flt(..)
+                            | Sym::Bits(..)
+                            | Sym::Bf16(..)
+                            | Sym::Pack16(..)
+                            | Sym::BlockLoad(..)
+                            | Sym::WarpLoad(..)
+                    )
+                });
+            if !stated {
+                continue;
+            }
+            // (a value loaded from a buffer nobody stores to: its load shows that it is that)
+            v.sym.walk(&mut |x| {
+                if x.is_load() {
+                    self.printed.borrow_mut().insert(x.clone());
+                }
+            });
+            texts.push(format!("({} as int) == {}", name, self.body_text(&v.sym)));
+        }
+        texts
+    }
+
     /// A loop without barriers that issues copies, in an iteration that is verified in
     /// stretches (`round`): the loop is verified on its own, from its invariants alone, so
     /// that what the iteration has established about the copies in flight is not weighed
@@ -5591,6 +5735,10 @@ impl<'k> Walker<'k> {
         self.depth += 1;
         let n = body.stmts.len();
         let mut points: Vec<Option<Point>> = vec![self.point()];
+        // (walk for values) what the locals hold at each point; (last walk) how much the
+        // body has shown there of the cells its loads read
+        let mut envs: Vec<Env> = vec![self.env.clone()];
+        let mut shown: Vec<usize> = vec![self.learned.len()];
         for (i, stmt) in body.stmts.iter_mut().enumerate() {
             match &mut *stmt {
                 Stmt::Expr(e, None) if i + 1 == n => {
@@ -5603,10 +5751,28 @@ impl<'k> Walker<'k> {
                 *semi = Some(Default::default());
             }
             points.push(self.point());
+            envs.push(self.env.clone());
+            shown.push(self.learned.len());
         }
         self.depth -= 1;
         self.env.pop();
         self.in_round -= 1;
+        let seq = self.round_seq;
+        self.round_seq += 1;
+        if self.value_mode {
+            self.round_log.push(envs);
+        }
+        // A kernel with values: what a local holds where a stretch begins and ends is what
+        // the walk for values has for it there (what the invariant of the author says of
+        // it at the head of the iteration, and what the iteration has made of that).
+        let followed: Option<Vec<Env>> = match (&self.plan, &self.round_values) {
+            (Some(_), Some(all)) => match all.get(seq) {
+                Some(envs) if envs.len() == n + 1 => Some(envs.clone()),
+                _ => return false,
+            },
+            (Some(_), None) => return false,
+            _ => None,
+        };
         let (Some(standing), true, true) = (standing, points[0].is_some(), points[n].is_some())
         else {
             return false;
@@ -5723,18 +5889,19 @@ impl<'k> Walker<'k> {
             let mut requires: Vec<String> = standing.iter().map(|t| at_call(t)).collect();
             requires.extend(before.thread.iter().map(|t| at_call(t)));
             requires.extend(
-                self.named_facts(&before.env, &passed, false)
-                    .unwrap_or_default()
+                self.local_facts(&before.env, followed.as_ref().map(|f| &f[a]), &passed)
                     .iter()
                     .map(|t| at_call(t)),
             );
             let mut ensures: Vec<String> = after.thread.iter().map(|t| at_exit(t)).collect();
+            // what the stretch has shown of the cells it loaded from
+            ensures.extend(self.learned[shown[a]..shown[b]].iter().map(|t| at_exit(t)));
             // what a returned local holds, said of the result
             for (k, (x, _)) in results.iter().enumerate() {
                 let one: BTreeSet<String> = [x.clone()].into_iter().collect();
                 let out =
                     if results.len() == 1 { "out__".to_string() } else { format!("out__.{}", k) };
-                for t in self.named_facts(&after.env, &one, false).unwrap_or_default() {
+                for t in self.local_facts(&after.env, followed.as_ref().map(|f| &f[b]), &one) {
                     // (`named_facts` begins with the name, in parentheses or not)
                     let said = match t.strip_prefix(&format!("({} as int)", x)) {
                         Some(rest) => format!("({} as int){}", out, rest),
@@ -6100,6 +6267,9 @@ impl<'k> Walker<'k> {
             probe.flights.clear();
             probe.block(&mut body.clone());
             families = self.flights.iter().chain(probe.flights.iter()).any(|f| !f.over.is_empty());
+            // the block phase at the head of an iteration is the one the iteration before
+            // ended in: what that one issued there counts here too
+            self.stored_now.extend(probe.stored_now.iter().cloned());
             let before = std::mem::take(&mut self.flights);
             let v = Sym::Var(b);
             let mut head: Vec<InFlight> = Vec::new();
@@ -6141,7 +6311,7 @@ impl<'k> Walker<'k> {
             self.set_reg(&a.acc.reg, Some(Reg { float: true, elems }));
         }
         self.accs.extend(accs.iter().cloned());
-        let stretches = if families && self.plan.is_none() {
+        let stretches = if families {
             self.round(body, span)
         } else {
             self.block(body);
@@ -6150,10 +6320,17 @@ impl<'k> Walker<'k> {
         if levels.block {
             self.phase_at_loop_edge(span);
         }
+        if let Some((_, head, _, _)) = &crossed {
+            for f in head {
+                self.proto.sites[f.wr].crosses = true;
+            }
+        }
         self.flat_loops -= flat as usize;
         self.kept_depth -= deep;
         self.env.pop();
         self.active.pop();
+        // the block phases of all iterations, which the walk counts after the loop
+        let all_rounds = mul(trips.clone(), int(d_bp));
         let body_block = std::mem::replace(&mut self.block_sched, outer_block);
         let body_warp = std::mem::replace(&mut self.warp_sched, outer_warp);
         if levels.block {
@@ -6219,12 +6396,21 @@ impl<'k> Walker<'k> {
             // iteration left
             let runs = cmp(CmpOp::Lt, lo.clone(), hi.clone());
             let last = sub(hi, int(1));
+            // the phases of the iterations up to the one that issued a copy, as that
+            // iteration counts them
+            let own_rounds = mul(sub(add(Sym::Var(b), int(1)), lo.clone()), int(d_bp));
             let mut after: Vec<InFlight> = Vec::new();
             for f in &before {
-                after.extend(f.clone().when(not(runs.clone())));
+                if let Some(mut f) = f.clone().when(not(runs.clone())) {
+                    f.shift = simp(add(f.shift, all_rounds.clone()));
+                    after.push(f);
+                }
             }
             for f in &left {
-                after.extend(f.at_var(b, &last).when(runs.clone()));
+                if let Some(mut f) = f.at_var(b, &last).when(runs.clone()) {
+                    f.shift = simp(sub(add(f.shift, all_rounds.clone()), own_rounds.clone()));
+                    after.push(f);
+                }
             }
             self.flights = before;
             let before_fact = self.flights_fact(span);
@@ -6673,6 +6859,31 @@ impl<'k> Walker<'k> {
                         span,
                         &mut self.errors,
                     ));
+                }
+                // A kernel with values: an iteration in stretches is a row of calls, each
+                // with what the one before ensures. It is verified from the invariants of
+                // the loop alone. With everything the body said of the copies before the
+                // loop in the same query, the body of a kernel with two fetches in an
+                // iteration (`KC54`) took 16 to 26 units of the solver under three seeds,
+                // of the 30 it has; verified so, 9 to 13 under six.
+                if let (true, true, Some(lo_s), Some(hi_s)) =
+                    (lf.stretches, self.plan.is_some(), &lo_sym, &hi_sym)
+                {
+                    isolated = quote::quote_spanned! {span=> #[verifier::loop_isolation(true)] };
+                    let (trips, _) = self.trips(lo_s, hi_s);
+                    let texts = [
+                        format!("old({})@.at_entry(*self)", TH),
+                        format!("{}@ == old({})@", ENTRY, TH),
+                        format!("({}__lo as int) == {}", var, self.body_text(lo_s)),
+                        format!(
+                            "({}__hi as int) == {}",
+                            var,
+                            self.body_text(&add(lo_s.clone(), trips))
+                        ),
+                    ];
+                    for t in texts {
+                        invariants.push(parse_expr(&t, span, &mut self.errors));
+                    }
                 }
                 let after = lf.after;
                 // (a block may not follow the body of a loop with clauses)
@@ -7589,6 +7800,57 @@ fn cuts_of(
     cuts
 }
 
+/// The clauses of the launch contract that compare two sums of literals, of scalar
+/// parameters and of their multiples by a literal: `1 <= n`, `2 * m < n + 1`.
+fn contract_facts(kernel: &Kernel, scope: &HashMap<String, Slot>) -> Vec<Sym> {
+    fn value(e: &Expr, scope: &HashMap<String, Slot>) -> Option<Sym> {
+        match e {
+            Expr::Paren(p) => value(&p.expr, scope),
+            Expr::Lit(l) => match &l.lit {
+                Lit::Int(i) => i.base10_parse::<i128>().ok().map(int),
+                _ => None,
+            },
+            Expr::Path(_) => match scope.get(&local_name(e)?) {
+                Some(Slot::Val(Some(v))) if v.ty != Ty::Bool && v.ty != Ty::F32 => {
+                    Some(v.sym.clone())
+                }
+                _ => None,
+            },
+            Expr::Binary(b) => {
+                let (x, y) = (value(&b.left, scope)?, value(&b.right, scope)?);
+                match b.op {
+                    BinOp::Add(_) => Some(add(x, y)),
+                    BinOp::Mul(_) if x.as_int().is_some() || y.as_int().is_some() => {
+                        Some(mul(x, y))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    for r in &kernel.requires {
+        let mut e: &Expr = r;
+        while let Expr::Paren(p) = e {
+            e = &p.expr;
+        }
+        let Expr::Binary(b) = e else { continue };
+        let op = match b.op {
+            BinOp::Lt(_) => CmpOp::Lt,
+            BinOp::Le(_) => CmpOp::Le,
+            BinOp::Gt(_) => CmpOp::Gt,
+            BinOp::Ge(_) => CmpOp::Ge,
+            BinOp::Eq(_) => CmpOp::Eq,
+            _ => continue,
+        };
+        if let (Some(x), Some(y)) = (value(&b.left, scope), value(&b.right, scope)) {
+            out.push(Sym::Cmp(op, Box::new(x), Box::new(y)));
+        }
+    }
+    out
+}
+
 pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     let mut scope: HashMap<String, Slot> = HashMap::new();
     for p in &kernel.params {
@@ -7620,6 +7882,7 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     let (contract, contents, contract_errors) = contract_of(kernel, &stored);
     let contents = Rc::new(contents);
     let copies = CopyOps::of_block(&body).any();
+    let facts: Rc<Vec<Sym>> = Rc::new(contract_facts(kernel, &scope));
     let walker = |scopes: Option<Rc<Vec<(String, Option<Scope>)>>>,
                   used: Option<Rc<BTreeSet<Sym>>>| Walker {
         kernel,
@@ -7643,6 +7906,7 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         scopes,
         value_mode: false,
         stored_now: HashSet::new(),
+        landed_now: HashSet::new(),
         value_log: Vec::new(),
         value_refusal: None,
         plan: None,
@@ -7669,6 +7933,11 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         kept_depth: 0,
         accs: Vec::new(),
         accs_out: Vec::new(),
+        round_log: Vec::new(),
+        round_values: None,
+        round_seq: 0,
+        learned: Vec::new(),
+        facts: facts.clone(),
         lower_seq: 0,
         lower_log: Vec::new(),
         lowerings: None,
@@ -7705,6 +7974,7 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     // The walk for values, on a copy: what does every store store, with every load named?
     let mut capture = true;
     let lowerings;
+    let round_values;
     let plan = {
         let values = |capture: bool| {
             let mut v = walker(Some(scopes.clone()), None);
@@ -7738,6 +8008,7 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
             v = values(false);
         }
         lowerings = Rc::new(std::mem::take(&mut v.lower_log));
+        round_values = Rc::new(std::mem::take(&mut v.round_log));
         let log: Vec<(usize, Option<(Sym, Ty)>)> = std::mem::take(&mut v.value_log)
             .into_iter()
             .map(|(site, value)| (site, value.map(|x| (x.sym, x.ty))))
@@ -7761,6 +8032,7 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     w.capture = capture;
     w.lowerings = Some(lowerings);
     w.plan = plan.as_ref().ok().cloned().map(Rc::new);
+    w.round_values = w.plan.as_ref().map(|_| round_values);
     w.block(&mut body);
     w.finish_copies();
     w.proto.async_copies = copies;

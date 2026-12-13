@@ -55,6 +55,11 @@ pub struct Store {
     pub value: Sym,
     /// The buffer is an argument of the kernel (a global buffer), not a shared array.
     pub param: bool,
+    /// An asynchronous copy.
+    pub copy: bool,
+    /// A copy that is in flight where a loop with barriers begins or ends an iteration
+    /// (`Site::crosses`): what it carries is then said wherever it is in flight.
+    pub crossing: bool,
 }
 
 /// One step of the proof that a cell holds a value after the launch.
@@ -112,6 +117,9 @@ pub struct Case {
     pub store: usize,
     pub thread: Sym,
     pub round: Option<Sym>,
+    /// The iterations of the loops without barriers around the store, by variable
+    /// (`origins`; a `Transition` has no store in such a loop).
+    pub flat: Vec<(usize, Sym)>,
 }
 
 /// How the cells of one buffer get their values, block phase by block phase: the stores to
@@ -666,6 +674,22 @@ pub fn plan(
                 }
                 Some(*r)
             }
+            // (the copies of a loop without barriers in an iteration of a loop with
+            // barriers: the fetch of a tile, RFC 0015)
+            [r] if s.until.is_some() && s.bp.as_int().is_none() => {
+                let binder = &proto.binders[*r];
+                let steps = matches!(sym::var_coeff(&s.bp, *r), Some(c) if c > 0);
+                if binder.lo.is_none() || binder.hi.is_none() || !steps {
+                    return Err(NotFollowed::new(
+                        Kind::StoreInLoop,
+                        format!(
+                            "a store to `{}` inside a loop with barriers whose bounds the inference does not know",
+                            s.buf
+                        ),
+                    ));
+                }
+                Some(*r)
+            }
             [_] => {
                 return Err(NotFollowed::new(
                     Kind::StoreInLoop,
@@ -747,12 +771,15 @@ pub fn plan(
                 Some(0) => Ok((s.bp.clone(), s.bp.clone())),
                 _ => Err(format!("a store to `{}` in a warp phase that is not the first", s.buf)),
             },
-            // an asynchronous copy: from the phase of its issue to the phase of its wait,
-            // both constants
-            Some(until) => match (s.bp.as_int(), until.as_int()) {
-                (Some(_), Some(_)) => Ok((s.bp.clone(), until.clone())),
+            // An asynchronous copy: from the phase of its issue to the phase of its wait.
+            // Both constants; or, with a loop with barriers between the two or around them,
+            // the phase of the wait as the iteration that issued the copy counts it
+            // (RFC 0015).
+            Some(until) => match (s.bp.as_int(), until.as_int(), &s.lands) {
+                (Some(_), Some(_), _) => Ok((s.bp.clone(), until.clone())),
+                (_, _, Some(lands)) => Ok((s.bp.clone(), lands.clone())),
                 _ => Err(format!(
-                    "an asynchronous copy to `{}` in or after a loop with barriers",
+                    "an asynchronous copy to `{}` in or before a loop with barriers that no `cp_async_wait` ends on every path",
                     s.buf
                 )),
             },
@@ -832,6 +859,27 @@ pub fn plan(
                 format!("a store to `{}` whose value mentions {}", s.buf, what),
             ));
         }
+        let (copy, crossing) = (s.until.is_some(), s.crosses);
+        let lower = |b: usize| proto.binders[b].lo.as_ref().and_then(|lo| lo.as_int());
+        let upper = |b: usize| proto.binders[b].hi.clone();
+        // The copies that two iterations issue here are completed in two block phases.
+        if let Some(r) = round {
+            let alternatives = leaves(&bp);
+            let twice = alternatives.iter().enumerate().any(|(i, p)| {
+                alternatives[i + 1..]
+                    .iter()
+                    .any(|q| may_coincide(p, Some(r), q, Some(r), &lower, &upper))
+            });
+            if twice {
+                return Err(NotFollowed::new(
+                    Kind::SeveralStores,
+                    format!(
+                        "copies to `{}` that two iterations of a loop with barriers issue and that may be completed in one block phase",
+                        s.buf
+                    ),
+                ));
+            }
+        }
         // one store to a buffer in a block phase
         let same_phase = |o: &Store| -> bool {
             if o.buf != s.buf {
@@ -839,6 +887,14 @@ pub fn plan(
             }
             match (o.from.as_int(), o.bp.as_int(), from.as_int(), bp.as_int()) {
                 (Some(o_from), Some(o_bp), Some(from), Some(bp)) => o_from <= bp && from <= o_bp,
+                // A copy that is in flight from one iteration into the next, or into or out
+                // of the loop, is a store in the block phase of its wait: which phases
+                // that can be is worked out. (While it is in flight nothing is promised of
+                // its cell, and the model lets the thread touch no cell of a copy in
+                // flight.)
+                _ if o.crossing || crossing => leaves(&o.bp).iter().any(|p| {
+                    leaves(&bp).iter().any(|q| may_coincide(p, o.round, q, round, &lower, &upper))
+                }),
                 // in a loop with barriers: the same phase is the same expression (above); a
                 // copy, in flight over several phases, is not compared with such a phase
                 _ => o.from != o.bp || from != bp || o.bp == bp,
@@ -858,15 +914,21 @@ pub fn plan(
             if o.from != from || o.bp != bp {
                 return false;
             }
-            if o.binders != s.binders || o.round.is_some() || round.is_some() {
+            // (in a loop with barriers: the cells of copies, which one iteration issues and
+            // one wait completes; two iterations are two block phases, above)
+            if o.binders != s.binders
+                || ((o.round.is_some() || round.is_some()) && !(o.copy && copy))
+            {
                 return false;
             }
             let mut common = 0i128;
-            for b in &s.binders {
+            let mut flat = false;
+            for b in s.binders.iter().filter(|b| Some(**b) != round) {
                 let Some(c) = sym::var_coeff(&index, *b) else { return false };
                 common = gcd(common, c);
+                flat = true;
             }
-            s.binders.is_empty() || d % common != 0
+            !flat || d % common != 0
         };
         if stores.iter().any(|o| same_phase(o) && !apart(o)) {
             return Err(NotFollowed::new(
@@ -889,6 +951,8 @@ pub fn plan(
             round,
             value,
             param: is_param(&s.buf),
+            copy,
+            crossing,
         });
     }
     let mut loads = BTreeSet::new();
@@ -1019,18 +1083,90 @@ pub fn plan(
     Ok(Plan { stores, loads, last, outputs, underived, transitions, mmas })
 }
 
+/// The block phases that a phase by cases may be.
+fn leaves(p: &Sym) -> Vec<Sym> {
+    match p {
+        Sym::Ite(_, a, b) => {
+            let mut out = leaves(a);
+            out.extend(leaves(b));
+            out
+        }
+        other => vec![other.clone()],
+    }
+}
+
+/// May block phase `p`, of some iteration of the loop with variable `rp` if it has one, be
+/// block phase `q`, of some iteration of the loop with variable `rq`? `false` only where
+/// that is excluded: by the steps of the two phases, or because the iteration that would do
+/// is before the first of its loop or after the last. `lower`: the first iteration of a
+/// loop, if it is a constant; `upper`: the bound of the loop.
+fn may_coincide(
+    p: &Sym,
+    rp: Option<usize>,
+    q: &Sym,
+    rq: Option<usize>,
+    lower: &dyn Fn(usize) -> Option<i128>,
+    upper: &dyn Fn(usize) -> Option<Sym>,
+) -> bool {
+    // a phase as `c * v + rest`
+    let split = |x: &Sym, r: Option<usize>| -> (Option<(usize, i128)>, Sym) {
+        match r.and_then(|b| sym::var_coeff(x, b).map(|c| (b, c))) {
+            Some((b, c)) => (Some((b, c)), x.subst(b, &int(0))),
+            None => (None, x.clone()),
+        }
+    };
+    let ((vp, p0), (vq, q0)) = (split(p, rp), split(q, rq));
+    let free = |x: &Sym| x.vars().is_empty();
+    if !free(&p0) || !free(&q0) {
+        return true;
+    }
+    match (vp, vq) {
+        (None, None) => {
+            // two phases outside the loops: sums of terms that are not negative
+            let apart = |a: &Sym, b: &Sym| {
+                sym::nonneg(&simp(sym::sub(sym::sub(a.clone(), b.clone()), int(1))), &|_| None)
+            };
+            !(apart(&p0, &q0) || apart(&q0, &p0))
+        }
+        (Some((_, c)), Some((_, d))) => match sym::const_diff(&p0, &q0) {
+            Some(k) => k % gcd(c, d) == 0,
+            None => true,
+        },
+        (Some((b, c)), None) | (None, Some((b, c))) => {
+            // the iteration `v` with `c * v + rest == other`
+            let (rest, other) = if vp.is_some() { (&p0, &q0) } else { (&q0, &p0) };
+            let gap = sym::sub(other.clone(), rest.clone());
+            if let Some(k) = simp(gap.clone()).as_int() {
+                return k % c == 0 && lower(b).is_none_or(|lo| k / c >= lo);
+            }
+            // as a distance from the bound of the loop
+            let Some(hi) = upper(b) else { return true };
+            match simp(sym::sub(gap, sym::mul(int(c), hi))).as_int() {
+                Some(k) => k % c == 0 && k / c < 0,
+                None => true,
+            }
+        }
+    }
+}
+
 impl Case {
     /// `x`, a value of the store's thread in the iteration `round`, for the thread and
     /// the iteration of this case.
     pub fn of(&self, x: &Sym, round: Option<usize>) -> Sym {
-        let x = match (round, &self.round) {
-            (Some(b), Some(r)) => x.replace(&|y| match y {
-                Sym::Var(v) if *v == b => Some(r.clone()),
-                _ => None,
-            }),
-            _ => x.clone(),
-        };
+        let x = x.replace(&|y| match (y, round, &self.round) {
+            (Sym::Var(v), Some(b), Some(r)) if *v == b => Some(r.clone()),
+            (Sym::Var(v), _, _) => self.flat.iter().find(|(f, _)| f == v).map(|(_, r)| r.clone()),
+            _ => None,
+        });
         simp(at_thread(&x, &self.thread))
+    }
+
+    /// The iteration of the loop with variable `b` around the store.
+    pub fn iteration(&self, b: usize, round: Option<usize>) -> Option<&Sym> {
+        if Some(b) == round {
+            return self.round.as_ref();
+        }
+        self.flat.iter().find(|(f, _)| *f == b).map(|(_, r)| r)
     }
 }
 
@@ -1040,6 +1176,66 @@ fn gcd(a: i128, b: i128) -> i128 {
         (a, b) = (b, a % b);
     }
     a
+}
+
+/// For a load of cell `index` of `buf` in block phase `bp`, both as the body has them where
+/// the load is: the stores to `buf` that may be the store of block phase `bp - 1` to that
+/// cell, each with the thread and the iterations that store there (over the loop variables
+/// and the thread of the load). A copy is the store of the block phase of its wait
+/// (`Store::bp`), whichever of its waits that is. The second result: every store to the
+/// buffer is among them or excluded by its block phase, and none is a copy in flight over
+/// several block phases; then a cell that none of them stores to has no writer in that
+/// phase.
+pub fn origins(plan: &Plan, buf: &str, index: &Sym, bp: &Sym) -> (Vec<Case>, bool) {
+    let before = simp(sym::sub(bp.clone(), int(1)));
+    let mut cases: Vec<Case> = Vec::new();
+    let mut complete = true;
+    for (k, s) in plan.stores.iter().enumerate().filter(|(_, s)| s.buf == buf) {
+        complete &= s.from == s.bp;
+        let flat: Vec<usize> = s.binders.iter().copied().filter(|b| Some(*b) != s.round).collect();
+        for leaf in leaves(&s.bp) {
+            // the iteration of the loop with barriers: its phase is `c * v + d`
+            let round = match s.round {
+                None => match sym::const_diff(&leaf, &before) {
+                    Some(0) | None => None,
+                    Some(_) => continue,
+                },
+                Some(b) => {
+                    let Some(c) = sym::var_coeff(&leaf, b) else {
+                        complete = false;
+                        continue;
+                    };
+                    let rest = sym::sub(before.clone(), leaf.subst(b, &int(0)));
+                    match sym::exact_div(&rest, c) {
+                        Some(r) => Some(r),
+                        None => continue,
+                    }
+                }
+            };
+            if cases.iter().any(|c| c.store == k && c.round == round) {
+                continue;
+            }
+            let there = |x: &Sym| match (s.round, &round) {
+                (Some(b), Some(r)) => x.subst(b, r),
+                _ => x.clone(),
+            };
+            let at = there(&s.index);
+            let named = if flat.is_empty() {
+                let guards: Vec<Sym> = s.guards.iter().map(&there).collect();
+                sym::thread_of(&at, index)
+                    .or_else(|| pinned_thread(&guards))
+                    .map(|t| (t, Vec::new()))
+            } else {
+                sym::thread_and_iterations_of(&at, &flat, index)
+                    .map(|(t, rs)| (t, flat.iter().copied().zip(rs.into_iter().map(int)).collect()))
+            };
+            match named {
+                Some((thread, flat)) => cases.push(Case { store: k, thread, round, flat }),
+                None => complete = false,
+            }
+        }
+    }
+    (cases, complete)
 }
 
 /// The thread that a condition of the store names: `thread_idx() == e`.
@@ -1066,6 +1262,13 @@ fn transition(buf: &str, param: bool, stores: &[Store], proto: &Protocol) -> Tra
         if s.from != s.bp {
             let why = format!(
                 "the asynchronous copy to `{}` at line {} (what its cell holds while the copy is in flight is not said)",
+                buf, line
+            );
+            return Transition { buf: buf.to_string(), param, cases: Err(why) };
+        }
+        if s.copy && (s.round.is_some() || s.crossing) {
+            let why = format!(
+                "the asynchronous copy to `{}` at line {} (in or across a loop with barriers: what the rounds leave in its cell is said where a load reads it, not as one statement about every block phase)",
                 buf, line
             );
             return Transition { buf: buf.to_string(), param, cases: Err(why) };
@@ -1103,7 +1306,7 @@ fn transition(buf: &str, param: bool, stores: &[Store], proto: &Protocol) -> Tra
             );
             return Transition { buf: buf.to_string(), param, cases: Err(why) };
         };
-        cases.push(Case { store: k, thread, round: round.map(|(_, r)| r) });
+        cases.push(Case { store: k, thread, round: round.map(|(_, r)| r), flat: Vec::new() });
     }
     Transition { buf: buf.to_string(), param, cases: Ok(cases) }
 }
@@ -1140,6 +1343,42 @@ mod tests {
         }
         let distinct: BTreeSet<&str> = codes.iter().map(|c| c.1).collect();
         assert_eq!(distinct.len(), codes.len());
+    }
+
+    #[test]
+    fn two_block_phases_are_one_only_where_an_iteration_makes_them_so() {
+        use sym::{add, mul};
+        let n = || Sym::Param("n".into());
+        let lower = |_: usize| Some(0i128);
+        let upper = |_: usize| Some(Sym::Param("n".into()));
+        let both = |p: &Sym, rp: Option<usize>, q: &Sym, rq: Option<usize>| {
+            let a = may_coincide(p, rp, q, rq, &lower, &upper);
+            assert_eq!(a, may_coincide(q, rq, p, rp, &lower, &upper), "{:?} {:?}", p, q);
+            a
+        };
+        let odd = add(mul(int(2), Sym::Var(0)), int(1));
+        let even = add(mul(int(2), Sym::Var(1)), int(2));
+        // phases of two loops, or of two iterations of one: by their steps
+        assert!(!both(&odd, Some(0), &even, Some(1)));
+        assert!(both(&odd, Some(0), &add(mul(int(2), Sym::Var(1)), int(3)), Some(1)));
+        // a phase of an iteration against a phase before the loop: the iteration that
+        // would do is before the first
+        let in_loop = add(mul(int(2), Sym::Var(0)), int(2));
+        assert!(!both(&in_loop, Some(0), &int(0), None));
+        assert!(!both(&in_loop, Some(0), &int(3), None));
+        assert!(both(&in_loop, Some(0), &int(2), None));
+        // against a phase after the loop: the iteration that would do is the bound of the
+        // loop or beyond it
+        assert!(!both(&in_loop, Some(0), &add(mul(int(2), n()), int(2)), None));
+        assert!(!both(&in_loop, Some(0), &add(mul(int(2), n()), int(1)), None));
+        assert!(both(&in_loop, Some(0), &mul(int(2), n()), None));
+        // two phases outside every loop: one where neither is shown to be the later
+        assert!(!both(&int(0), None, &add(mul(int(2), n()), int(1)), None));
+        assert!(both(&int(0), None, &mul(int(2), n()), None));
+        // a phase by cases is each of its cases
+        let cases =
+            Sym::Ite(Box::new(Sym::Bool(true)), Box::new(odd.clone()), Box::new(even.clone()));
+        assert_eq!(leaves(&cases), vec![odd, even]);
     }
 
     #[test]

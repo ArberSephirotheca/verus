@@ -874,6 +874,62 @@ pub fn const_diff(a: &Sym, b: &Sym) -> Option<i128> {
     lin(&Sym::Sub(Box::new(a.clone()), Box::new(b.clone()))).as_konst()
 }
 
+/// A comparison as linear forms that are not negative: `a < b` is `b - a - 1`.
+fn not_negative(c: &Sym) -> Vec<Lin> {
+    let Sym::Cmp(op, a, b) = c else { return Vec::new() };
+    let diff = |x: &Sym, y: &Sym, k: i128| lin(x).plus(lin(y).scale(-1)).plus(Lin::konst(-k));
+    match op {
+        CmpOp::Lt => vec![diff(b, a, 1)],
+        CmpOp::Le => vec![diff(b, a, 0)],
+        CmpOp::Gt => vec![diff(a, b, 1)],
+        CmpOp::Ge => vec![diff(a, b, 0)],
+        CmpOp::Eq => vec![diff(b, a, 0), diff(a, b, 0)],
+        CmpOp::Ne => Vec::new(),
+    }
+}
+
+/// Does one of the comparisons `facts` decide the comparison `goal`? Only where the two
+/// differ by a constant: `1 <= n` decides `0 < n`. `None`: none does.
+pub fn decided_by(goal: &Sym, facts: &[Sym]) -> Option<bool> {
+    let known: Vec<Lin> = facts.iter().flat_map(not_negative).collect();
+    let holds = |c: &Sym| {
+        let wanted = not_negative(c);
+        !wanted.is_empty()
+            && wanted.into_iter().all(|w| {
+                known.iter().any(|k| {
+                    let k = Lin { konst: k.konst, terms: k.terms.clone() };
+                    matches!(w_minus(&w, k).as_konst(), Some(d) if d >= 0)
+                })
+            })
+    };
+    fn w_minus(w: &Lin, k: Lin) -> Lin {
+        Lin { konst: w.konst, terms: w.terms.clone() }.plus(k.scale(-1))
+    }
+    if !matches!(goal, Sym::Cmp(..)) {
+        return None;
+    }
+    if holds(goal) {
+        return Some(true);
+    }
+    if holds(&simp(Sym::Not(Box::new(goal.clone())))) {
+        return Some(false);
+    }
+    None
+}
+
+/// `s / c`, if every part of `s` is written as a multiple of `c`.
+pub fn exact_div(s: &Sym, c: i128) -> Option<Sym> {
+    let mut l = lin(s);
+    if c == 0 || l.konst % c != 0 || l.terms.values().any(|k| k % c != 0) {
+        return None;
+    }
+    l.konst /= c;
+    for k in l.terms.values_mut() {
+        *k /= c;
+    }
+    Some(l.into_sym())
+}
+
 /// The thread whose `index` is `target`, if `index` is `threadIdx.x + rest` with a `rest`
 /// that is the same for every thread of the block: `target - rest`. Also if `index` is
 /// `m * threadIdx.x + rest` for a constant `m` and every part of `target - rest` is written
@@ -1600,6 +1656,42 @@ mod tests {
             not(cmp(CmpOp::Lt, Sym::Tid, x.clone())),
             Sym::Cmp(CmpOp::Ge, Box::new(Sym::Tid), Box::new(x))
         );
+    }
+
+    #[test]
+    fn a_clause_of_the_contract_decides_a_comparison_that_differs_by_a_constant() {
+        let n = Sym::Param("n".into());
+        let raw = |op, a: Sym, b: Sym| Sym::Cmp(op, Box::new(a), Box::new(b));
+        let facts = [raw(CmpOp::Le, int(1), n.clone())];
+        // `1 <= n` decides `0 < n`, and `n <= 0`
+        assert_eq!(decided_by(&raw(CmpOp::Lt, int(0), n.clone()), &facts), Some(true));
+        assert_eq!(decided_by(&raw(CmpOp::Le, n.clone(), int(0)), &facts), Some(false));
+        // it does not decide `1 < n`, nor anything about another parameter
+        assert_eq!(decided_by(&raw(CmpOp::Lt, int(1), n.clone()), &facts), None);
+        let m = Sym::Param("m".into());
+        assert_eq!(decided_by(&raw(CmpOp::Lt, int(0), m.clone()), &facts), None);
+        // an equation is two comparisons, and both are needed
+        let two = [raw(CmpOp::Eq, m.clone(), add(n.clone(), int(1)))];
+        assert_eq!(decided_by(&raw(CmpOp::Lt, n.clone(), m.clone()), &two), Some(true));
+        assert_eq!(
+            decided_by(&raw(CmpOp::Eq, n.clone(), sub(m.clone(), int(1))), &two),
+            Some(true)
+        );
+        // (what would be decided by a `!=` is not)
+        assert_eq!(decided_by(&raw(CmpOp::Eq, m.clone(), n.clone()), &two), None);
+        // only a comparison is decided, and nothing by no fact
+        assert_eq!(decided_by(&Sym::Bool(true), &facts), None);
+        assert_eq!(decided_by(&raw(CmpOp::Lt, int(0), n), &[]), None);
+    }
+
+    #[test]
+    fn a_quotient_is_taken_only_where_it_is_exact_as_written() {
+        let r = Sym::Var(0);
+        let e = add(mul(int(4), r.clone()), int(6));
+        let half = exact_div(&e, 2).unwrap();
+        assert_eq!(const_diff(&half, &add(mul(int(2), r), int(3))), Some(0));
+        assert_eq!(exact_div(&e, 4), None);
+        assert_eq!(exact_div(&e, 0), None);
     }
 
     #[test]

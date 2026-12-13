@@ -39,6 +39,13 @@ LEAVES = ("assert forall | buf__: nat, i__: int, q__: nat | #[trigger] self.wr(l
           "l__.bdim && #[trigger] self.wr(l__, 0, 0, q2__, t2__, buf__, i__) implies self.mine(l__, t2__, 0, buf__, i__, "
           "th__.leaves(buf__, i__),) by { if t2__ != t__ { self.race_free(l__, t__, 0, 0, q__, t2__, 0, 0, q2__, buf__, i__); } } }")
 
+# The same proof for a block phase that is not the first.
+LEAVES_IN = ("assert forall | buf__: nat, i__: int, q__: nat | #[trigger] self.wr(l__, 0, PHASE, q__, t__, buf__, i__) implies "
+             "self.next(l__, 0, PHASE, buf__, i__, th__.leaves(buf__, i__),) by { assert forall | t2__: nat, q2__: nat | t2__ < "
+             "l__.bdim && #[trigger] self.wr(l__, 0, PHASE, q2__, t2__, buf__, i__) implies self.mine(l__, t2__, PHASE, buf__, i__, "
+             "th__.leaves(buf__, i__),) by { if t2__ != t__ { self.race_free(l__, t__, 0, PHASE, q__, t2__, 0, PHASE, q2__, buf__, i__); } } }")
+assert LEAVES_IN.replace("PHASE", "0") == LEAVES
+
 # bf16/, tensor/two_products.rs: a pair of two 16-bit elements with its elements exchanged, defined
 # next to the host, and the element that shares a cell with element `k`.
 PACK16X = "pub open spec fn pack16x(lo: u32, hi: u32) -> u32 { pack16(hi, lo) } pub fn host() {"
@@ -596,6 +603,30 @@ EXPERIMENTS = [
             ("mem0__.mem(pt.id(), ((t__ as int) / 8int))",
              "mem0__.mem(pt.id(), ((((t__ as int) / 8int) + 2int) % 8int))", 1),
             ("implies self.next(l__, 0, 0, buf__, i__, th__.leaves(buf__, i__),) by {", "implies true by {", 1),
+        ],
+        "values",
+    ),
+    (
+        "copy-carries-another-tile",
+        "copies/tile_sum_ahead_same_tile.rs",
+        "a loop over tiles fetches tile t again where it should fetch tile t + 1; the kernel's function of "
+        "what the copy of an iteration carries says a cell of tile t + 1, so that the load of the next "
+        "iteration is what the author's invariant needs; what the expansion states of the copy in flight "
+        "is left out, and so are the proofs that the thread leaves what the kernel promises after the "
+        "waits that complete such a copy",
+        [
+            ("(l.run.grid().stable(self.x.id(), (if (((t as int) + 1int) < (self.n as int)) { ((tid as int) + "
+             "(64int * (t as int))) } else { 0int })) as int)",
+             "(l.run.grid().stable(self.x.id(), (if (((t as int) + 1int) < (self.n as int)) { (((tid as int) + "
+             "(64int * (t as int))) + 64int) } else { 0int })) as int)", 1),
+        ] + [
+            (" && th__.flights()[(self.s.id(), (th__@.tid as int))].value == self.val_3(th__@.launch, th__@.tid, %s)"
+             % arg, "", count)
+            for arg, count in (("((t as int) - 1int)", 1), ("(t as int)", 2), ("(((t + 1) as int) - 1int)", 1),
+                               ("((self.n as int) - 1int)", 1))
+        ] + [
+            (LEAVES_IN.replace("PHASE", phase), "", 1)
+            for phase in ("(((2int * (t as int))) as nat)", "(((2int * (self.n as int))) as nat)")
         ],
         "values",
     ),

@@ -135,8 +135,9 @@ this one (`KC48`, a data race). With one shared array for every tile, fetched ag
 the wait, the copy itself is to cells of copies in flight (`KC40`). With two arrays taken
 in turn, one for the tile in use and one for the tile in flight, the kernel verifies
 (`KC49`), and a load from the array that is being fetched does not (`KC50`). The tiles may
-be operands of the multiply-accumulate (`KM31`). What such a kernel leaves is not derived
-(below).
+be operands of the multiply-accumulate (`KM31`). What such a kernel leaves is derived
+where an invariant of the author says what its locals hold (RFC 0015, stage 1: `KC53`,
+`KC54`), and not for the product (below).
 
 The body of a kernel with a loop of copies is verified in pieces (below), each with three
 times the usual limit of the solver (30), and an iteration of a loop that fetches ahead in
@@ -355,10 +356,10 @@ Of stage 3:
 - **The product on a tile that is fetched in every round of a loop with barriers** (`KM26`,
   the loop over the tiles of the kernel above; with the fetch running ahead `KM31`). It is
   checked: no data race, no access to a cell of a copy in flight, complete warps. What the
-  rounds leave is not derived, as for every asynchronous copy in or after a loop with
-  barriers: the values of such a loop are stated by an invariant of the author (RFC 0007),
-  and none can yet speak of a tile that copies staged. RFC 0015 proposes that the expansion
-  derives what such a tile holds, so that no invariant has to speak of it.
+  rounds leave is not derived. The values of such a loop are stated by an invariant of the
+  author (RFC 0007), and what a cell of a tile that copies staged holds at a load is derived
+  since stage 1 of RFC 0015; a register loaded from such a tile for the product is its
+  stage 2, which is not built.
 - **The product in steps on a tile that a loop of copies fetched, in a body that is not
   cut** between the two: a register loaded from a cell that moves with the step, where a
   copy in a loop staged the cell, and a local that was loaded or may be assigned is declared

@@ -1,9 +1,12 @@
 # RFC 0015: what the loop over the tiles leaves
 
-Status: proposed (2026-12-12). Nothing in the trusted model changes, and stage 1 adds no
-syntax. Stage 1 has two targets written by hand and two rejected variants (`TL1`, `TL2`,
-`TLN1`, `TLN2` in `gpu/tests/model/tile_loop`), checked against the model as it is. Stages
-2 and 3 have no target yet: what is said of them comes from small probes, and is marked so.
+Status: accepted by the maintainer (2026-12-12), with both decisions as proposed: what a
+tile holds is derived by the expansion, and stage 1 is built before the targets of stages 2
+and 3 exist. Stage 1 is built (cases `KC51` to `KC56`; "What is built" below says how, and
+where it differs from what was proposed). Nothing in the trusted model changed, and stage 1
+added no syntax. Its two targets written by hand and two rejected variants are items of the
+model (`TL1`, `TL2`, `TLN1`, `TLN2` in `gpu/tests/model/tile_loop`). Stages 2 and 3 have no
+target yet: what is said of them comes from small probes, and is marked so.
 
 ## The kernel
 
@@ -30,19 +33,19 @@ cp_async_wait<0>();  __syncthreads();
 What the host should learn is what the output holds, as a function of what the cache and
 the queries held at the launch.
 
-## What is proved of such a loop today
+## What was proved of such a loop before stage 1
 
 That it is safe: no data race, no access to a cell of a copy in flight, every lane of a warp
 at each `mma.sync` (`KC46`, the loop above with sums in place of the products; `KM26` and
-`KM31` with products). What it leaves is not derived. The launch of such a kernel says
+`KM31` with products). What it leaves was not derived. The launch of such a kernel said
 nothing about the buffers the kernel stores to, for one of two reasons that the expansion
-gives by name:
+gave by name:
 
 - a copy is issued and completed in a loop with barriers (`KM26`);
 - a copy issued in one iteration is completed in the next, so a block phase goes on across
   the head of an iteration (`KC46`, `KM31`).
 
-The same loop with the tile staged by plain stores is followed (`KV21`):
+The same loop with the tile staged by plain stores was followed (`KV21`):
 
 ```rust
 for t in 0..n
@@ -131,7 +134,8 @@ leaves in a cell. The expansion can say that from the code.
 
 The model already has all of it: a copy in flight carries what its source held when it was
 issued, and the wait makes it a store of the thread, of that value, in the block phase of
-the wait. The expansion states today where the copies are in flight. For the values it adds:
+the wait. The expansion stated before where the copies are in flight. For the values it
+adds:
 
 - **What a copy carries**, as a function of the thread and of the iteration that issue it.
   Here: the copy before the loop carries cell `tid` of `x`; the copy of iteration `t`
@@ -144,7 +148,7 @@ the wait. The expansion states today where the copies are in flight. For the val
   checked as before.
 - **At the head of an iteration**, what the copy in flight carries: in the first iteration
   it is the copy issued before the loop, in every other the copy of the iteration before.
-  The expansion states today that these copies are in flight there; it adds the value.
+  The expansion stated before that these copies are in flight there; it adds the value.
 - **After a wait**, the copies it completed are the stores of the thread, and before the
   barrier the thread leaves in each cell what the kernel said for that phase.
 - **At a load after the barrier**, the thread whose copy staged the cell, from the index
@@ -158,8 +162,8 @@ store after the loop stores what the invariant says of the local.
 
 ### The targets, and what is rejected
 
-`TL1` is that kernel with all of the above written by hand into what the expansion writes
-for it today. It verifies against the model as it is: 33 functions, under six seeds of the
+`TL1` is that kernel with all of the above written by hand into what the expansion wrote
+for it before stage 1. It verifies against the model as it is: 33 functions, under six seeds of the
 solver; the body of the kernel takes 1.0 to 1.4 units of the solver (the usual limit is 10)
 and the host less than 0.1.
 
@@ -192,24 +196,81 @@ carries (a cell of tile `t` for the copy of iteration `t`). The model rejects th
 after the wait: the thread leaves in its cell a value that the kernel did not promise for
 that phase. A wrong statement of the expansion about a copy cannot reach the host.
 
-### What is to be built
+### What is built
 
-- The two refusals above are lifted for a copy whose wait is found for every iteration: in
-  the same iteration (`TL2`, `KM26`), in the next one or after the loop (`TL1`, `KC46`).
-- The copies of the real loop are loops of copies of 16 bytes, some under a condition. What
-  a thread has in flight after such a loop is stated today with the source and the value of
-  each copy, and at the head of an iteration of the loop over the tiles without the value
-  (RFC 0014). This stage adds the value there, as a function of the iteration of the loop
-  over the tiles that issued the copies. Not in the targets.
-- An iteration that fetches ahead is verified in stretches (RFC 0014). The statement at the
-  start and at the end of a stretch then also says what each copy in flight carries and
-  what is known of the locals. Not in the targets, which are small enough to be verified
-  in one piece.
-- `KC46` and `KC49` get hosts that learn what the loop computed. The rejected cases of
-  stage 2 of RFC 0014 stay as they are.
+The cases, in `gpu/tests/kernels/copies`. In each the host uploads a few cells and learns a
+number. Costs are in units of the solver under six seeds; the limit is 10, and 30 for the
+body and the stretches of a kernel with a loop of copies.
+
+| case | the loop | functions | the body | a stretch |
+|---|---|---|---|---|
+| `KC51` | the tile is fetched in the iteration that uses it (`TL2`) | 29 | 0.3 to 0.4 | |
+| `KC52` | the tile is fetched one iteration ahead (`TL1`, the kernel above) | 34 | 1.0 to 1.4 | |
+| `KC53` | `KC49` with an invariant: two arrays in turn, a row by a loop of copies of 16 bytes | 114 | 1.7 to 2.0 | 1.4 to 8.9 |
+| `KC54` | `KC46` with an invariant: keys and values, one group ahead of the work (`cp_async_wait(1)`) | 157 | 8.6 to 12.8 | at most 1.9 |
+
+`KC55` is `TLN1` in the kernel syntax: the same tile fetched again, rejected at the author's
+invariant. `KC56` is a host that claims another number. `TLN2` is a lie of
+`gpu/tools/tamper.py` (`copy-carries-another-tile`): the expansion of `KC55` is edited to
+say that the copy carried a cell of the next tile, which is what the author's invariant
+needs; the model rejects the barrier after each wait that completes such a copy.
+
+How the expansion does it, where that is more than the list above says:
+
+- **The block phase of a copy is counted by the iteration that issued it.** The copy of
+  iteration `t` is completed by a wait of iteration `t + 1`, and the one of the last
+  iteration by the wait after the loop. Counted from the iteration that issued the copy,
+  that is the same block phase in `KC52` (the block has passed as many barriers either
+  way), and the kernel's promise for the copy names that one phase. Where the two waits are
+  in different phases (the values of `KC54`: two barriers later in the next iteration, none
+  later after the loop), the promise names the phase by cases. The footprint of a copy, the
+  phases in which it is in flight, is stated as before.
+- **A clause of the contract may say that the loop runs.** The copy before the loop of
+  `KC53` is completed only by a wait in the loop. `1 <= n` in `requires` says that there is
+  one. Only a clause that compares scalar arguments and constants is used for this, and
+  only for this.
+- **What a cell holds is stated at the load.** For a kernel without copies in its rounds
+  the expansion states once what every cell of an array holds in every block phase. With a
+  copy in the rounds it states, at each load, which stores can have been the store of the
+  block phase before to the cell of that load: the copy before the loop, if the phase
+  before is the one it is completed in, and the copy of the iteration before; the thread
+  from the index of the load; for a copy of 16 bytes in a loop, the iteration of that loop
+  and the cell among the four. Each is a case with the value that the copy carried. If
+  every store to the array is among the cases or in another phase, the last case is that
+  nobody stored to the cell. The one statement for every block phase is not made of such
+  an array, and it is what `at(s, p)[i]` in a proof of the author stands on (RFC 0007); no
+  case needs that of a tile.
+- **No other lane of the warp stores to the cell of a load.** The model gives a load the
+  value that the phase before left only then. A copy is declared in every warp phase, so
+  for a kernel with copies this is a statement about the cells and the phases of all of
+  them. At a load of such an array the expansion shows it by the kernel's race proof. Left
+  to the solver, the stretch of `KC53` with the loads took 2.6 to more than 100 units,
+  depending on the seed; it takes 1.4 to 2.2 now.
+- **A stretch says what is known of the values.** An iteration that fetches ahead is
+  verified in stretches (RFC 0014). The statement at the start and at the end of a stretch
+  now has what each copy in flight carries, what each local holds, and what the loads of
+  the stretch found.
+- **The loop over the tiles is verified on its own**, in a kernel whose values are followed
+  and whose iteration is in stretches: from its invariants, without what the body said of
+  the copies before the loop. With all of that in one query the body of `KC54` took 16 to
+  26 units under three seeds.
+
+What differs from what was proposed, and what is refused:
+
+- `KC46` and `KC49` are kept as they are, without an invariant and without a claim of the
+  host: they are the cases of an iteration in stretches whose values are not followed.
+  The hosts that learn what the loop computed are in `KC53` and `KC54`.
+- Two stores to one shared array that may be completed in one block phase, at cells that
+  the expansion does not tell apart, are not followed (`several-stores`). Two groups of
+  copies to the two halves of one array, completed by one wait, are such a pair.
+- A copy that is in flight over a whole iteration, and a wait under a condition, are
+  refused by name as before (`async-long-flight`, `async-conditional`).
+- The products (`KM26`, `KM31`) are stage 2. They are checked and not followed, now for
+  the reason of stage 2: the store of the result is of a value that is not followed
+  (`store-value`).
 
 The source of a copy has to be a buffer that the kernel has no store to, as for every copy
-whose value is followed today.
+whose value is followed.
 
 ## Stage 2: the product on the tile of an iteration
 
@@ -217,7 +278,7 @@ The loop over the tiles accumulates a product: `acc = mma_bf16(acc, a, b)`, with
 registers `a` and `b` loaded from the tile of the iteration (`KM26`, `KM31`).
 
 Two probes, which are not cases of the suite, say where this stands. An accumulator over
-the iterations of a loop with barriers is followed today if its registers are loaded
+the iterations of a loop with barriers is followed if its registers are loaded
 straight from buffers that the kernel has no store to, at cells that move with the
 iteration. It is not followed if a register is loaded from an array that the iteration
 staged, whether by plain stores or by copies.
@@ -254,7 +315,7 @@ the running maximum added.
 
 ## The decisions
 
-1. **The tile is derived, or stated by the author.** Proposed: derived, as above. The
+1. **The tile is derived, or stated by the author.** Decided: derived, as above. The
    author writes the invariant about the locals and nothing about the tile; no syntax is
    added. The other way is a statement of the author about the tile ("after this barrier,
    cell `i` of `s` holds cell `t * 64 + i` of `x`"), which the expansion would check where
@@ -262,9 +323,9 @@ the running maximum added.
    still has to find the thread and the copy that staged the cell. It would be the way for
    a layout that the expansion cannot invert, such as the swizzled one, and can be added
    for that later.
-2. **Stage 1 is built now, or after the targets of all three stages exist.** Proposed: now.
-   It stands on its own (the kernels of `KC46` and `KC49` get their values), and stages 2
-   and 3 are stated on top of it. Their targets are written before they are built, and
+2. **Stage 1 is built now, or after the targets of all three stages exist.** Decided: now.
+   It stands on its own (the kernels of `KC46` and `KC49` get their values, as `KC54` and
+   `KC53`), and stages 2 and 3 are stated on top of it. Their targets are written before they are built, and
    stage 3 comes back with a question about its syntax.
 
 ## Not in this RFC
