@@ -299,5 +299,10 @@ TLN2     rejected tile_loop/tln2_copy_stated_otherwise.rs
 TL3      verifies tile_loop/tl3_expansion_target_product_on_the_tile.rs
 TLN3     rejected tile_loop/tln3_tile_stated_one_ahead.rs
 TLN4     rejected tile_loop/tln4_host_claims_a_tile_twice.rs
+# ---- a register that is changed between two products (RFC 0015, stage 3): after the product of a round every lane takes the maximum of each of its two rows with two shuffles in its group of four lanes, keeps a running maximum, and multiplies its fragment by a factor for each row, on which the next product accumulates. What the locals hold at the head of a round and what a lane supplies to each shuffle are functions of the round and of the lane, and the kernel's invariant for the operand of a shuffle says the second; the author writes no invariant, and the host learns the result as a matrix. An expansion that takes the operand of the second shuffle to be the operand of the first, rejected by the model at the lane's own shuffle; a host that claims the products without the factors; and an author who takes the maximum of a row to be one value for the four lanes that hold it
+TL4      verifies tile_loop/tl4_expansion_target_register_changed_between_products.rs
+TLN5     rejected tile_loop/tln5_operand_of_a_shuffle_stated_stale.rs
+TLN6     rejected tile_loop/tln6_host_claims_no_factor.rs
+TLN7     rejected tile_loop/tln7_author_takes_one_maximum_for_a_row.rs
 # ---- the template for a new kernel written against the model: commented step by step, and checked like every item so that it stays true
 TPL      verifies template/kernel_template.rs

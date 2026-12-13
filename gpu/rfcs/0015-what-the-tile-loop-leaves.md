@@ -15,8 +15,8 @@ were reported; the maintainer accepted two of them and asked for the third to go
 where it had a lemma for each load. The product on a tile that is fetched one round ahead,
 which the target of stage 2 left out, is built as well, next at the maintainer's word and
 without a target of its own written by hand (cases `KM31`, `KM38` to `KM40`). Stage 3 has
-no target yet: what is said of it comes
-from a small probe, and is marked so.
+its target (`TL4`, with the rejected variants `TLN5` to `TLN7`) and is not built: it waits
+for the three decisions at the end of its section.
 
 ## The kernel
 
@@ -468,21 +468,126 @@ The real loop does more than accumulate. Between the product of one tile and tha
 next it scales the accumulator by a factor for each row, and it keeps a running maximum and
 a running sum for each row, which lanes exchange by shuffles.
 
-A probe: a register that is assigned from the elements of a product, each multiplied by a
-constant, and is then the accumulator of the next product, is not followed today.
+Neither is followed today. A register that is assigned between two products of a loop is
+checked and not followed (`KM16`). What a shuffle gives a lane is followed nowhere: the
+model has an invariant of the kernel for the operand of a shuffle, as it has one for the
+words of a product, and the expansion leaves it `true`.
 
-For a scalar kept over the iterations the author states an invariant `local == e`, and the
-running maximum and sum are such locals. For a register the same is needed: what each of
-its four elements holds at the head of an iteration, in terms of the row and the column of
-the matrix that the lane holds there. How the author writes that is a question of the
-syntax: as the existing form with a register on the right (`o == [e0, e1, e2, e3]`), one
-clause for each element (`o[0] == e0`), or one clause for all four. The proof that an
-iteration keeps it needs a lemma of the author about the elements of the product, of the
-kind that the hosts of the tensor cases have today, and a place in the body to call it.
+Stage 3 has its target and is not built. It waits for the decisions at its end.
 
-None of this is tried beyond the probe. This stage needs a target before anything is
-proposed about its syntax, and that target is the kernel of `TL3` with the scaling and
-the running maximum added.
+### The target
+
+`TL4` (`gpu/tests/model/tile_loop`) is the kernel of `TL3` with a running maximum and a
+factor for each of the two rows that a lane holds elements of:
+
+```rust
+    let mut m0: f32 = uint_as_float(0xff80_0000);  // minus infinity
+    let mut m1: f32 = uint_as_float(0xff80_0000);
+    for r in 0..tiles {
+        // the tile of the round: copies of 16 bytes, the wait, a barrier, as in TL3
+        let a = [sq[g * 8 + t], sq[(g + 8) * 8 + t], sq[g * 8 + t + 4], sq[(g + 8) * 8 + t + 4]];
+        acc = mma_bf16(acc, a, b);
+        let mut n0 = acc[0].max(acc[1]);
+        let mut n1 = acc[2].max(acc[3]);
+        n0 = n0.max(shfl_xor(n0, 1));
+        n0 = n0.max(shfl_xor(n0, 2));
+        n1 = n1.max(shfl_xor(n1, 1));
+        n1 = n1.max(shfl_xor(n1, 2));
+        let p0 = m0;
+        let p1 = m1;
+        m0 = m0.max(n0);
+        m1 = m1.max(n1);
+        let f0 = (p0 - m0).exp2();
+        let f1 = (p1 - m1).exp2();
+        acc = [acc[0] * f0, acc[1] * f0, acc[2] * f1, acc[3] * f1];
+        sync_threads();
+    }
+```
+
+The kernel syntax takes this kernel as it is, and verifies it for races and for the
+schedule of the warp. The target is what its expansion is to say about values. It verifies
+against the model, with nothing of the model changed: 132 functions, the costliest the
+stretch with the product at 1.5 to 5.0 units of the solver under six seeds, of a limit of
+30, and 3,226 instantiations of quantifiers.
+
+The host of the target learns element (9, 3) of the result as an element of a matrix that
+the author defines: before tile `n`, element (i, j) is what the product on the tile before
+left there, multiplied by `fexp2(fsub(mx(n - 1), mx(n)))`, where `mx` is the running
+maximum of row i.
+
+What the target has that the expansion does not write today:
+
+1. **A function for every local that a round assigns and a later round reads.** `m0_at`
+   and `m1_at` say what `m0` and `m1` of a lane hold at the head of a round. They are made
+   as `mma_0_acc` is made today for the accumulator: the value before the loop, then the
+   right side of the last assignment of a round with every local replaced by what it holds
+   in the round before. `mma_0_acc` is made the same way and is now the fragment by the
+   factor. The loop has them as its invariant; the author writes none.
+2. **A function for what a lane supplies to each shuffle** (`shfl_0` to `shfl_3`), and the
+   kernel's invariant for the operand of a shuffle saying that every lane supplies it.
+   What a shuffle gives a lane is then that function at the lane that the shuffle names.
+   A lane shows the invariant of its own operand at each shuffle, as it shows `mma_inv` of
+   its own words at a product.
+3. **Folded functions and lemmas that open them.** With these functions open, as
+   `mma_0_acc` is today, the stretch with the product took 15.4 to 97.5 units under four
+   seeds when verified on its own. Folded, it takes 2.2 to 3.5 so. Four lemmas open them
+   by one step each (`mma_0_acc_is`, `mma_0_frag_is`, `m_at_is`, `shfl_is`). They take a
+   buffer as a function of the cell, as the functions do, so the author's lemma calls
+   them too and has no `reveal`.
+
+Three variants are rejected. In `TLN5` the expansion takes the operand of the second
+shuffle of `n0` to be the operand of the first; its story agrees with itself for the
+lanes that read, and the model refuses it at the lane's own second shuffle, where the
+lane cannot show the invariant of what it supplies. In `TLN6` the host claims the products
+without the factors. `TLN7` is under "What the target found".
+
+### What the author writes
+
+The kernel, and no invariant. Outside the kernel, as the hosts of the tensor cases do
+today for one element, the author says what the result is as a matrix and shows that the
+registers of the lanes are that matrix. In the target this is some 350 lines: about 70 for
+the matrix (`o`, `d`, `row_max`, `mx`), 245 for the lemmas and 35 for the host. The lemmas
+are by induction on the tiles and say, for a lane, what each of the generated functions is
+in terms of the matrix; none takes more than 3.3 units under six seeds.
+
+### What the target found
+
+- **The four lanes of a row do not hold one maximum.** A lane takes the maximum of its
+  own two elements, then of that and its neighbour's, then of that and what the lane two
+  further has. The four lanes of a row so take the maximum of the same eight elements in
+  four orders. The model names the device's maximum and assumes no law of it, so it does
+  not show the four results equal, and the factor of an element is the one of the lane
+  that holds it: `row_max` and `mx` of the target have the lane as an argument. An author
+  who writes one maximum for a row is refused in the lemma that a round keeps it
+  (`TLN7`).
+- **Folding `mma_0_acc` is what made the stretch cheap.** With the new functions folded
+  and `mma_0_acc` open, as it is today, the stretch took 5.6 to 25.5 units under four
+  seeds; with it folded too, 2.0 to 3.3 (both with an earlier form of the lemmas). Whether
+  the cases of today gain as much is not measured: the stretch of `KM26` with the product
+  takes 2.5 to 9.1 units under six seeds.
+- **A place in the body for a lemma of the author is not needed**, nor a clause about a
+  register, as long as the functions of the locals are derived.
+
+### The decisions of stage 3
+
+1. **The functions of the locals are derived, or stated by the author.** Recommended:
+   derived, as in the target. No syntax is added, and the kernel reads as its CUDA text.
+   The other way is an invariant of the author about each local and about the register
+   (`m0 == e`, and a new form for the four elements of `acc`), with a place in the body
+   for the author's lemma that an iteration keeps it. It puts the matrix into the kernel,
+   and it needs that syntax and that place. An invariant `local == e` of the author stays
+   what it is today where the expansion cannot derive.
+2. **The names of the derived functions.** An author's lemma names them, so they are part
+   of what a user sees. The target has `K::m0_at(.., v, tid)` for a local `m0` at the head
+   of the iteration `v`, and `K::shfl_N(.., v, tid)` for the operand of the shuffle
+   numbered `N` in the order of the text, beside today's `K::mma_N_acc`; the lemmas that
+   open them are `K::m_at_is`, `K::shfl_is`, `K::mma_N_acc_is`, `K::mma_N_frag_is`.
+3. **Whether the model is to say that the device's maximum commutes and associates.** Not
+   proposed here: it would be an addition to the trusted model, to be read from the
+   instruction set's text and probed on a device first, as the BF16 conversions were.
+   Without it a result is stated with the lane's order of the maximum, as in the target.
+   With it the four lanes of a row would hold one value, and the matrix of an author
+   would have one maximum for a row.
 
 ## The decisions
 
