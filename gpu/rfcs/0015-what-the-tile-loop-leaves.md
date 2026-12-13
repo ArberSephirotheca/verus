@@ -3,10 +3,12 @@
 Status: accepted by the maintainer (2026-12-12), with both decisions as proposed: what a
 tile holds is derived by the expansion, and stage 1 is built before the targets of stages 2
 and 3 exist. Stage 1 is built (cases `KC51` to `KC56`; "What is built" below says how, and
-where it differs from what was proposed). Nothing in the trusted model changed, and stage 1
-added no syntax. Its two targets written by hand and two rejected variants are items of the
-model (`TL1`, `TL2`, `TLN1`, `TLN2` in `gpu/tests/model/tile_loop`). Stages 2 and 3 have no
-target yet: what is said of them comes from small probes, and is marked so.
+where it differs from what was proposed; the maintainer accepted those differences the same
+day). Nothing in the trusted model changed, and stage 1 added no syntax. Its two targets
+written by hand and two rejected variants are items of the model (`TL1`, `TL2`, `TLN1`,
+`TLN2` in `gpu/tests/model/tile_loop`). Stage 2 has its target and two rejected variants
+there (`TL3`, `TLN3`, `TLN4`) and is not built. Stage 3 has no target yet: what is said of
+it comes from a small probe, and is marked so.
 
 ## The kernel
 
@@ -283,13 +285,53 @@ straight from buffers that the kernel has no store to, at cells that move with t
 iteration. It is not followed if a register is loaded from an array that the iteration
 staged, whether by plain stores or by copies.
 
-So stage 2 is one step: a register loaded from the tile is what the copy of that iteration
-carried, by the statement of stage 1 at the load. The host then learns an element of the
-result as the steps of the device's function one after the other, one for each tile, each
-on a row of the source or of zeros (as `KM28` has it for the steps over one tile).
+The target is `TL3`: the kernel of `KM26` as its author writes it today, without an
+invariant, and a host that claims element (9, 3) of the result after two tiles, the
+product on tile 1 accumulated on the product on tile 0. The file is put together from
+what the expansion writes today for three kernels (its header says which part is from
+which), and from what is written by hand. What is written by hand is what stage 2 has to
+make the expansion write. It is three things, none of them in the trusted model and none
+in the syntax:
 
-There is no target for this stage. It is the first thing to write for it, with the kernel
-of `KM26`.
+1. **What every cell of the tile holds.** Stage 1 states at a load which copy staged the
+   cell. Of a copy of 16 bytes it finds the cell among the four only where that is the
+   same for every thread (`sk[8 * ((thread_idx() + 1) % 8) + 5]` in `KC54`: the second
+   cell of a copy). A lane of the product loads `sq[g * 8 + t]` and three more, with
+   `g = thread_idx() / 4` and `t = thread_idx() % 4`: cell `t` of the copy of thread `2g`.
+   Of such a load the expansion states nothing today. The kernel is still reported as
+   followed, and an invariant of the author about what was loaded fails at the end of the
+   loop body with no reason given (a probe: the copies and the loads of `KM26` with a sum
+   in the place of the product). The target has one lemma for the whole tile, `sq_holds`:
+   once the barrier of round `r` is passed, cell `i` holds cell `128 * r + i` of `q`, for
+   every `i`, by the cases of `i % 4` and the copy of thread `i / 4`. A load then needs
+   that lemma, and that no other lane stores to its cell (`sq_quiet`, by the kernel's race
+   proof as in stage 1).
+2. **The registers of the product.** With the four loads known, the registers are those of
+   the same kernel with the fragment loaded from `q` itself, which the expansion follows
+   today. The functions of the product, the invariant about the accumulator and the
+   postcondition of the launch are those of that kernel, unchanged.
+3. **The round in two functions.** With the round in one function the target verifies, but
+   its body takes 4.6 to 11.6 units of the solver under six seeds, and 45,589
+   instantiations of quantifiers where `gpu/x step quant` allows a body 35,000. Most of
+   them are about the copies in flight, and they multiply with what the product adds: the
+   body of `KM26` as it is expanded today, with the copies and a product that is not
+   followed, takes 16,976, and the body of the kernel that loads from `q` itself 2,242.
+   The target cuts the round at its first barrier, as the expansion cuts a round that has
+   copies in flight around it (RFC 0014): the copies up to the barrier are one function
+   (1,938 instantiations, 0.3 units), the loads and the product up to the second barrier
+   another (1,452, and 2.6 to 4.8), and the body calls them (1,000, and 0.5 to 0.8).
+
+`TLN3` is the kernel of `TL3` with an expansion that says of every copy the tile after the
+one it fetches, in the values of the copies, in `sq_holds`, at the loads and in the
+registers of the product alike. Every lemma of it verifies, and so does its host, which
+concludes that `s` holds the products on tiles 1 and 2 where the kernel fetched tiles 0
+and 1. The model rejects it at the first barrier of a round: a copy carried another value
+than the kernel promised for it. `TLN4` is `TL3` with a host that claims the product on
+tile 0 twice.
+
+Not in the target: the tile fetched ahead of the product, with zeros beyond the last tile
+(`KM31`). Its copies are those of `KC54`, whose values stage 1 follows, and its rounds are
+in stretches already; it is to follow from the same three things.
 
 ## Stage 3: a register that is changed between two products
 
@@ -310,7 +352,7 @@ iteration keeps it needs a lemma of the author about the elements of the product
 kind that the hosts of the tensor cases have today, and a place in the body to call it.
 
 None of this is tried beyond the probe. This stage needs a target before anything is
-proposed about its syntax, and that target is the kernel of stage 2 with the scaling and
+proposed about its syntax, and that target is the kernel of `TL3` with the scaling and
 the running maximum added.
 
 ## The decisions

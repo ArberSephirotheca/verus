@@ -295,5 +295,9 @@ TL1      verifies tile_loop/tl1_expansion_target_tile_ahead.rs
 TL2      verifies tile_loop/tl2_expansion_target_tile_of_the_iteration.rs
 TLN1     rejected tile_loop/tln1_same_tile_fetched_again.rs
 TLN2     rejected tile_loop/tln2_copy_stated_otherwise.rs
+# ---- the product on the tile of an iteration (RFC 0015, stage 2): the tile is fetched with copies of 16 bytes and every lane loads its fragment of it for a tensor-core multiply-accumulate; what a cell of the tile holds after the barrier is said for every cell (the copy of which thread, and which of its four cells), and the host learns the products that the rounds accumulate. The round is verified in two functions, cut at its first barrier. An expansion that says of every copy the tile after the one it fetches, with a host that concludes from it, rejected by the model at the barrier after the wait; and a host that claims the same tile twice
+TL3      verifies tile_loop/tl3_expansion_target_product_on_the_tile.rs
+TLN3     rejected tile_loop/tln3_tile_stated_one_ahead.rs
+TLN4     rejected tile_loop/tln4_host_claims_a_tile_twice.rs
 # ---- the template for a new kernel written against the model: commented step by step, and checked like every item so that it stays true
 TPL      verifies template/kernel_template.rs
