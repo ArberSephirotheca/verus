@@ -141,6 +141,20 @@ impl Emit<'_> {
         out
     }
 }
+/// The copy that an origin names, for a message: its line, and where the cell is fetched
+/// one iteration ahead (`mma::Origin::first`) the line of the copy before the loop too.
+fn copy_named(proto: &Protocol, o: &crate::mma::Origin) -> String {
+    let line = |site: usize| proto.sites[site].span.start().line;
+    match &o.first {
+        Some(f) => format!(
+            "the copy at line {} in the iteration before, or in the first iteration the copy at line {}",
+            line(o.sites[0]),
+            line(f.sites[0])
+        ),
+        None => format!("the copy at line {}", line(o.sites[0])),
+    }
+}
+
 /// What a cell that a thread loads holds where an asynchronous copy of the block phase
 /// before left it (`mma::Origin::value`): the thread of the copy executes it and is alone
 /// with the cell (`held_K`). A lemma of its own, so that the cases over the cells of a copy
@@ -166,22 +180,42 @@ fn from_lemma(
     let vars: String = o.vars.iter().map(|r| format!(", {}", em.spec(r, None))).collect();
     let bp_text = em.spec(&o.bp, None);
     let bp = em.parse(&bp_text);
-    let line = proto.sites[o.sites[0]].span.start().line;
+    let copy = copy_named(proto, o);
     let msg = format!(
-        "the kernel inference takes what the thread loaded from `{}` {} to be what a thread of the block stored there in the block phase before (the copy at line {}); that there is such a thread and that it executes that copy could not be shown",
-        o.buf, uses.0, line
+        "the kernel inference takes what the thread loaded from `{}` {} to be what a thread of the block stored there in the block phase before ({}); that there is such a thread and that it executes that copy could not be shown",
+        o.buf, uses.0, copy
     );
+    // (fetched one iteration ahead: in the first iteration the copy is the one before
+    // the loop)
+    let first = match (&o.first, round) {
+        (Some(f), Some((binder, lo, _))) => {
+            let vars: String = f.vars.iter().map(|r| format!(", {}", em.spec(r, None))).collect();
+            Some((f, vars, proto.binders[binder].name.clone(), em.spec(lo, None)))
+        }
+        (Some(_), None) => return None,
+        (None, _) => None,
+    };
     let mut cases = String::new();
     for (k, site) in o.sites.iter().enumerate() {
         if o.which.as_int().is_some_and(|w| w != k as i128) {
             continue;
         }
         // (the iteration by name first: the footprint asks for one)
-        let steps = format!(
-            "#[verifier::custom_err({msg:?})] assert(0 <= {thread} && self.wr_{site}_at(l, ({thread}) as nat{vars})); #[verifier::custom_err({msg:?})] assert(self.wr_{site}(l, 0, ({bp}) as nat, 0, ({thread}) as nat, self.{buf}.id(), {cell})); self.held_{site}(l, ({thread}) as nat, ({bp}) as nat, {cell}{vars});",
-            bp = bp_text,
-            buf = o.buf
-        );
+        let steps_of = |site: usize, vars: &str| {
+            format!(
+                "#[verifier::custom_err({msg:?})] assert(0 <= {thread} && self.wr_{site}_at(l, ({thread}) as nat{vars})); #[verifier::custom_err({msg:?})] assert(self.wr_{site}(l, 0, ({bp}) as nat, 0, ({thread}) as nat, self.{buf}.id(), {cell})); self.held_{site}(l, ({thread}) as nat, ({bp}) as nat, {cell}{vars});",
+                bp = bp_text,
+                buf = o.buf
+            )
+        };
+        let steps = match &first {
+            Some((f, before, v, lo)) => format!(
+                "if {v} == {lo} {{ {} }} else {{ {} }}",
+                steps_of(f.sites[k], before),
+                steps_of(*site, &vars)
+            ),
+            None => steps_of(*site, &vars),
+        };
         cases.push_str(&match o.which.as_int() {
             Some(_) => steps,
             None => format!("if {which} == {k} {{ {steps} }} "),
@@ -192,8 +226,8 @@ fn from_lemma(
     let when: Vec<Expr> = guards.iter().map(|g| em.parse(&em.spec(g, None))).collect();
     let (cell, value) = (em.parse(&cell), em.parse(&em.spec(value, None)));
     let doc = format!(
-        " What the cell of `{}` that thread `tid` loads {} from holds when the block has left the block phase of the copy at line {}: what that copy carried.",
-        o.buf, uses.1, line
+        " What the cell of `{}` that thread `tid` loads {} from holds when the block has left the block phase of {}: what that copy carried.",
+        o.buf, uses.1, copy
     );
     let (iteration, within) = match round {
         Some((binder, lo, end)) => {
@@ -232,7 +266,7 @@ fn tile_lemma(em: &mut Emit, o: &crate::mma::Origin, span: Span) -> Option<Token
     let t = o.tile.as_ref()?;
     let name = format_ident!("{}", crate::mma::tile_name(o));
     let (b, src) = (format_ident!("{}", o.buf), format_ident!("{}", t.src));
-    let line = proto.sites[o.sites[0]].span.start().line;
+    let copy = copy_named(proto, o);
     let cells = t.cells;
     // the cell, counted from the first of the tile
     let off = match t.first.as_int() {
@@ -242,21 +276,49 @@ fn tile_lemma(em: &mut Emit, o: &crate::mma::Origin, span: Span) -> Option<Token
     let bp_text = em.spec(&o.bp, None);
     let vars: String = o.vars.iter().map(|r| format!(", {}", em.spec(r, None))).collect();
     let msg = format!(
-        "the kernel inference takes a cell of `{}` to hold what the copy at line {} carried there, once the block has left the block phase of that copy; that a thread of the block executes the copy that the cell is in could not be shown",
-        o.buf, line
+        "the kernel inference takes a cell of `{}` to hold what {} carried there, once the block has left the block phase of that copy; that a thread of the block executes the copy that the cell is in could not be shown",
+        o.buf, copy
     );
     // the thread whose copy the cell is in
     let mut cases = match cells {
         1 => format!("let tid: nat = ({off}) as nat; "),
         _ => format!("let tid: nat = ({off} / {cells}int) as nat; "),
     };
+    // the iteration of the loop with barriers around the load: its name and its bounds
+    let round = match o.round {
+        Some(b) => {
+            let b = &proto.binders[b];
+            Some((b.name.clone(), em.spec(b.lo.as_ref()?, None), em.spec(b.hi.as_ref()?, None)))
+        }
+        None => None,
+    };
+    // (fetched one iteration ahead: in the first iteration the copy is the one before
+    // the loop)
+    let first = match (&o.first, &round) {
+        (Some(f), Some(_)) => {
+            let vars: String = f.vars.iter().map(|r| format!(", {}", em.spec(r, None))).collect();
+            Some((f, vars))
+        }
+        (Some(_), None) => return None,
+        (None, _) => None,
+    };
     for (k, site) in o.sites.iter().enumerate() {
         // (the iteration by name first: the footprint asks for one)
-        let steps = format!(
-            "#[verifier::custom_err({msg:?})] assert(self.wr_{site}_at(l, tid{vars})); #[verifier::custom_err({msg:?})] assert(self.wr_{site}(l, 0, ({bp}) as nat, 0, tid, self.{buf}.id(), i)); self.held_{site}(l, tid, ({bp}) as nat, i{vars});",
-            bp = bp_text,
-            buf = o.buf
-        );
+        let steps_of = |site: usize, vars: &str| {
+            format!(
+                "#[verifier::custom_err({msg:?})] assert(self.wr_{site}_at(l, tid{vars})); #[verifier::custom_err({msg:?})] assert(self.wr_{site}(l, 0, ({bp}) as nat, 0, tid, self.{buf}.id(), i)); self.held_{site}(l, tid, ({bp}) as nat, i{vars});",
+                bp = bp_text,
+                buf = o.buf
+            )
+        };
+        let steps = match (&first, &round) {
+            (Some((f, before)), Some((v, lo, _))) => format!(
+                "if {v} == {lo} {{ {} }} else {{ {} }}",
+                steps_of(f.sites[k], before),
+                steps_of(*site, &vars)
+            ),
+            _ => steps_of(*site, &vars),
+        };
         cases.push_str(&match cells {
             1 => steps,
             _ => format!("if {off} % {cells}int == {k} {{ {steps} }} "),
@@ -264,20 +326,16 @@ fn tile_lemma(em: &mut Emit, o: &crate::mma::Origin, span: Span) -> Option<Token
     }
     let proof = em.parse(&format!("{{ {cases} }}"));
     let proof = crate::infer::respan(quote!(#proof), span);
-    // the iteration of the loop with barriers around the copies
     let (mut iteration, mut within) = (Vec::new(), Vec::new());
-    for r in &o.vars {
-        let Sym::Var(binder) = r else { return None };
-        let binder = &proto.binders[*binder];
-        let v = format_ident!("{}", binder.name);
-        let lo = em.parse(&em.spec(binder.lo.as_ref()?, None));
-        let hi = em.parse(&em.spec(binder.hi.as_ref()?, None));
+    if let Some((v, lo, hi)) = &round {
+        let v = format_ident!("{}", v);
+        let (lo, hi) = (em.parse(lo), em.parse(hi));
         iteration.push(quote!(, #v: int));
         within.push(quote!(#lo <= #v, #v < #hi,));
     }
     let outside = format!(
-        "the kernel inference takes what a thread loads from `{}` to be what the copy at line {} carried there; that the cell is one of those that the copies of the threads of the block stage could not be shown",
-        o.buf, line
+        "the kernel inference takes what a thread loads from `{}` to be what {} carried there; that the cell is one of those that the copies of the threads of the block stage could not be shown",
+        o.buf, copy
     );
     let first = em.parse(&em.spec(&t.first, None));
     let end = sym::add(t.first.clone(), sym::mul(sym::int(cells), Sym::Bdim));
@@ -289,8 +347,8 @@ fn tile_lemma(em: &mut Emit, o: &crate::mma::Origin, span: Span) -> Option<Token
     };
     let from = em.parse(&from);
     let doc = format!(
-        " What cell `i` of the tile that the threads of the block stage in `{}` with the copy at line {} holds when the block has left the block phase of that copy: the cell of `{}` at the same place, whichever thread's copy the cell is in. A load from the tile uses it at its own cell.",
-        o.buf, line, t.src
+        " What cell `i` of the tile that the threads of the block stage in `{}` with {} holds when the block has left the block phase of that copy: the cell of `{}` at the same place, whichever thread's copy the cell is in. A load from the tile uses it at its own cell.",
+        o.buf, copy, t.src
     );
     Some(quote! {
         #[doc = #doc]
@@ -822,6 +880,10 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                 .replace("(l__.gdim as int)", "(grid_dim as int)")
                 .replace(&format!("{}.mem(", sym::MEM0), &format!("{}.mem(", mem))
         };
+        // The proofs of the clauses about the cells of one buffer, until the last of them:
+        // of each its conditions, its claim and its steps.
+        let mut of_group: std::collections::BTreeMap<String, Vec<(String, String, String)>> =
+            std::collections::BTreeMap::new();
         for o in &plan.outputs {
             let s = &plan.stores[o.store];
             let vars: Vec<String> = s.binders.iter().map(|b| var_name(*b)).collect();
@@ -1015,9 +1077,37 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                     "let l__ = block_of(run__@, grid_dim as nat, b__, block_dim as nat); assert(block_ran(k__, l__, mem0__, *dev)); k__.{holds}(l__, mem0__, *dev, t__{call_vars});"
                 )
             };
-            post_proofs.push(em.parse(&format!(
-                "{{ assert forall|b__: nat, t__: nat{decl_vars}| #[trigger] Self::{cell}(b__, t__{call_vars}) && b__ < grid_dim && t__ < block_dim && ({st}) implies {fo}dev.mem({p}.id(), {ix}){fc} == {va} by {{ {call} }} }}"
-            )));
+            // One proof for the cells of the buffer that a thread stores to, where the
+            // clauses are about the same thread: what the model says of the block
+            // (`block_ran`) is then taken once for them. With a proof for each cell the
+            // solver matched the model's statements about the memory of the device against
+            // the cells of every proof, and a kernel with two results of a multiply-accumulate
+            // had a launch over the budget of `gpu/x step quant`.
+            let together =
+                group.len() > 1 && group.iter().all(|x| plan.stores[x.store].binders == s.binders);
+            if together {
+                let claim = format!("{fo}dev.mem({p}.id(), {ix}){fc} == {va}");
+                let proofs = of_group.entry(s.buf.clone()).or_default();
+                proofs.push((st, claim, call));
+                if last_of_group {
+                    let claims: Vec<String> = proofs
+                        .iter()
+                        .map(|(st, claim, _)| format!("(({st}) ==> {claim})"))
+                        .collect();
+                    let steps: String = proofs
+                        .iter()
+                        .map(|(st, _, call)| format!("if {st} {{ {call} }} "))
+                        .collect();
+                    post_proofs.push(em.parse(&format!(
+                        "{{ assert forall|b__: nat, t__: nat{decl_vars}| #[trigger] Self::{cell}(b__, t__{call_vars}) && b__ < grid_dim && t__ < block_dim implies {} by {{ {steps} }} }}",
+                        claims.join(" && ")
+                    )));
+                }
+            } else {
+                post_proofs.push(em.parse(&format!(
+                    "{{ assert forall|b__: nat, t__: nat{decl_vars}| #[trigger] Self::{cell}(b__, t__{call_vars}) && b__ < grid_dim && t__ < block_dim && ({st}) implies {fo}dev.mem({p}.id(), {ix}){fc} == {va} by {{ {call} }} }}"
+                )));
+            }
             // A cell of the buffer that no thread stores to holds what it held: said once
             // for the buffer, of the cells of all its stores. (For a store in a loop this is
             // not said yet, nor for a buffer with a store whose cell is not derived.)

@@ -110,6 +110,22 @@ pub struct Origin {
     /// they make. The kernel then has one lemma about any cell of the tile (`tile_name`),
     /// and the load uses that one and has none of its own.
     pub tile: Option<Tile>,
+    /// The variable of the loop with barriers around the load, where the store is in an
+    /// iteration of that loop: its lemma is then about one iteration.
+    pub round: Option<usize>,
+    /// Where the cell is staged one iteration ahead (`sites` and `vars` are then of the
+    /// copy that the iteration before the load's issued): the copy before the loop, which
+    /// is the store of the block phase before the load's in the first iteration.
+    pub first: Option<First>,
+}
+
+/// The copy before a loop with barriers that stages what the first iteration loads, where
+/// every other iteration loads what the iteration before it staged: the write sites of its
+/// cells, and the iteration of each loop around it (constants).
+#[derive(Clone, Debug, PartialEq)]
+pub struct First {
+    pub sites: Vec<usize>,
+    pub vars: Vec<Sym>,
 }
 
 /// The cells that the threads of a block stage with one copy each, where the copies lie

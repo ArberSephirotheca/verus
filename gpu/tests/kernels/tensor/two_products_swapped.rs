@@ -78,7 +78,32 @@ proof fn halves_of_pairs()
 }
 
 /// The score of query 9 against key `k`, from the product that has the key: both take row 9
-/// of `q`, the first the keys 0 to 7 and the second the keys 8 to 15.
+/// of `q`, the first the keys 0 to 7 and the second the keys 8 to 15. One lemma for each
+/// product, so that a query has the device's function of one product open.
+proof fn score_9_low(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, k: int)
+    requires
+        0 <= k < 8,
+    ensures
+        attend::mma_0_d(qm, km, 0, 9, k) == score(qm, km, 9, k),
+{
+    reveal(attend::mma_0_d);
+    lemma_f32_of_its_bits(0.0f32);
+    assert(Seq::new(16, |i: int| attend::mma_0_a(qm, km, 0, 9, i)) =~= row(qm, 0, 9));
+    assert(Seq::new(16, |i: int| attend::mma_0_b(qm, km, 0, i, k)) =~= row(km, 0, k));
+}
+
+proof fn score_9_high(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, k: int)
+    requires
+        8 <= k < 16,
+    ensures
+        attend::mma_1_d(qm, km, 0, 9, k - 8) == score(qm, km, 9, k),
+{
+    reveal(attend::mma_1_d);
+    lemma_f32_of_its_bits(0.0f32);
+    assert(Seq::new(16, |i: int| attend::mma_1_a(qm, km, 0, 9, i)) =~= row(qm, 0, 9));
+    assert(Seq::new(16, |i: int| attend::mma_1_b(qm, km, 0, i, k - 8)) =~= row(km, 64, k - 8));
+}
+
 proof fn score_9(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, k: int)
     requires
         0 <= k < 16,
@@ -86,15 +111,10 @@ proof fn score_9(qm: spec_fn(int) -> u32, km: spec_fn(int) -> u32, k: int)
         k < 8 ==> attend::mma_0_d(qm, km, 0, 9, k) == score(qm, km, 9, k),
         k >= 8 ==> attend::mma_1_d(qm, km, 0, 9, k - 8) == score(qm, km, 9, k),
 {
-    reveal(attend::mma_0_d);
-    reveal(attend::mma_1_d);
-    lemma_f32_of_its_bits(0.0f32);
     if k < 8 {
-        assert(Seq::new(16, |i: int| attend::mma_0_a(qm, km, 0, 9, i)) =~= row(qm, 0, 9));
-        assert(Seq::new(16, |i: int| attend::mma_0_b(qm, km, 0, i, k)) =~= row(km, 0, k));
+        score_9_low(qm, km, k);
     } else {
-        assert(Seq::new(16, |i: int| attend::mma_1_a(qm, km, 0, 9, i)) =~= row(qm, 0, 9));
-        assert(Seq::new(16, |i: int| attend::mma_1_b(qm, km, 0, i, k - 8)) =~= row(km, 64, k - 8));
+        score_9_high(qm, km, k);
     }
 }
 

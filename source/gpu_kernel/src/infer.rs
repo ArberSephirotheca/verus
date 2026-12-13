@@ -292,6 +292,16 @@ struct Copied {
     top: usize,
 }
 
+/// What an earlier walk found of the whole body (`Walker::known`): its accesses, the
+/// copies whose values are followed, and the variables of its loops. A walk numbers them as
+/// it meets them, the same in every walk.
+#[derive(Clone, Debug)]
+struct Known {
+    sites: Vec<Site>,
+    copied: Vec<Copied>,
+    binders: Vec<Binder>,
+}
+
 /// A stretch of an iteration of a loop with barriers, verified as a function of its own
 /// (`Walker::round`).
 #[derive(Clone, Debug, Default)]
@@ -657,8 +667,12 @@ fn plain_value(s: &Sym) -> bool {
 /// Where the walk is between two statements of an iteration that is verified in stretches
 /// (`Walker::round`).
 struct Point {
-    /// What holds of the thread there.
+    /// What holds of the thread there: where it is, what it has in flight, and that it has
+    /// stored nothing since the last barrier.
     thread: Vec<String>,
+    /// The same without what a copy in flight carries, for a stretch that does nothing to
+    /// the copies (`Walker::round`).
+    quiet: Vec<String>,
     /// What the locals hold there.
     env: Env,
 }
@@ -1654,6 +1668,10 @@ struct Walker<'k> {
     top: usize,
     /// Walk for values: where the body will be cut (`Cut::at`), as an earlier walk has it.
     cut_at: Rc<Vec<usize>>,
+    /// Walk for values, the second time: the accesses and the copies of the whole body, as
+    /// the first time found them. A load in a loop finds there the copy that the loop
+    /// issues after it, which is what the load of the next iteration reads (`origin`).
+    known: Option<Rc<Known>>,
     /// By the store site of a copy: where its flight ends, as cases over the site's own loop
     /// variables, each a condition, the block phase of the wait as the walk counts it there,
     /// and the same phase as the iteration that issued the copy counts it
@@ -1668,6 +1686,9 @@ struct Walker<'k> {
     /// How many loops with barriers the walk is inside whose iteration is verified in
     /// stretches (`round`).
     in_round: usize,
+    /// The last barrier that restates the copies in flight after it, as a statement without
+    /// that: for a stretch that does nothing to the copies (`round`).
+    barrier_alone: Option<Expr>,
     /// The type of each local, where its declaration shows it: a stretch takes the locals
     /// it names as arguments. `None`: declared twice with two types, or not shown.
     types: HashMap<String, Option<String>>,
@@ -1953,6 +1974,16 @@ impl<'k> Walker<'k> {
         sym::verus(s, &Names { launch: &launch, tid: &tid, warp: None, var, param_prefix: "self." })
     }
 
+    /// The variable of a loop of the body, also of one that this walk has not reached yet.
+    fn binder_at(&self, b: usize) -> Option<&Binder> {
+        self.proto.binders.get(b).or_else(|| self.known.as_ref().and_then(|k| k.binders.get(b)))
+    }
+
+    /// A site of the body, also one that this walk has not reached yet (`known`).
+    fn site_at(&self, id: usize) -> Option<&Site> {
+        self.proto.sites.get(id).or_else(|| self.known.as_ref().and_then(|k| k.sites.get(id)))
+    }
+
     fn lower_bound(&self, v: usize) -> Option<Sym> {
         self.proto.binders.get(v).and_then(|b| b.lo.clone())
     }
@@ -2140,26 +2171,29 @@ impl<'k> Walker<'k> {
         let (quiet, from) =
             (Ident::new(&format!("undisturbed__{}", buf), span), Ident::new(&lemma, span));
         // (of a tile: the lemma about any cell of it, at the cell of this load)
-        let tile = o.tile.as_ref().map(|_| {
-            let texts: Vec<String> = o.vars.iter().map(|r| self.body_text(r)).collect();
-            (Ident::new(&mma::tile_name(o), span), texts)
-        });
+        let tile = o.tile.as_ref().map(|_| Ident::new(&mma::tile_name(o), span));
         let cell = parse_expr(&cell, span, &mut self.errors);
         let bp = parse_expr(&phase, span, &mut self.errors);
         let value = parse_expr(&value, span, &mut self.errors);
-        let line = self.proto.sites[o.sites[0]].span.start().line;
-        let msg = format!(
-            "the kernel inference takes what the thread loads from `{}` here to be what the copy at line {} carried, in the same iteration; that could not be shown",
-            buf, line
-        );
+        let line = self.site_at(o.sites[0]).map_or(0, |s| s.span.start().line);
+        let msg = match &o.first {
+            None => format!(
+                "the kernel inference takes what the thread loads from `{}` here to be what the copy at line {} carried, in the same iteration; that could not be shown",
+                buf, line
+            ),
+            Some(f) => format!(
+                "the kernel inference takes what the thread loads from `{}` here to be what the copy at line {} carried, in the iteration before, or in the first iteration the copy at line {}; that could not be shown",
+                buf,
+                line,
+                self.site_at(f.sites[0]).map_or(0, |s| s.span.start().line)
+            ),
+        };
         let left = quote::quote_spanned! {span=>
             #th.left_phase(Ghost((#bp) as nat), Ghost(self.#b.id()), Ghost(#cell));
         };
         let held = match tile {
-            Some((tile, texts)) => {
-                let vars: Vec<Expr> =
-                    texts.iter().map(|x| parse_expr(x, span, &mut self.errors)).collect();
-                quote::quote_spanned! {span=> self.#tile(#th@.launch, #cell #(, #vars)*); }
+            Some(tile) => {
+                quote::quote_spanned! {span=> self.#tile(#th@.launch, #cell, (#v as int)); }
             }
             None => quote::quote_spanned! {span=> self.#from(#th@.launch, #th@.tid, (#v as int)); },
         };
@@ -2609,11 +2643,24 @@ impl<'k> Walker<'k> {
         flights: &[InFlight],
         var: &dyn Fn(usize) -> String,
     ) -> (String, Vec<String>, bool) {
+        self.flights_text_of(flights, var, true)
+    }
+
+    /// `flights_text`, with what a copy carries (`values`) or without.
+    fn flights_text_of(
+        &self,
+        flights: &[InFlight],
+        var: &dyn Fn(usize) -> String,
+        values: bool,
+    ) -> (String, Vec<String>, bool) {
         let exact = flights.iter().all(|f| f.over.is_empty());
         let mut cells = Vec::new();
         let mut facts = Vec::new();
         for f in flights {
-            let t = self.flight_text(f, var);
+            let mut t = self.flight_text(f, var);
+            if !values {
+                t.value = None;
+            }
             let known = if exact {
                 t.known()
             } else {
@@ -4358,8 +4405,21 @@ impl<'k> Walker<'k> {
     ///
     /// In a loop with barriers `bp` moves with the variable of the loop (RFC 0015, stage 2):
     /// the store is then one of the same iteration, in the block phase before the load's
-    /// whatever the iteration is. A store to the buffer that may be in that phase from
-    /// another iteration, or from outside the loop, and the cell is not followed.
+    /// whatever the iteration is. Or the tile is fetched one iteration ahead: the store is a
+    /// copy of the iteration before, which a wait of the load's iteration ends, and in the
+    /// first iteration a copy from before the loop. The two are followed where they are
+    /// alike: the same thread and the same cell of its copy, and what the copy of an
+    /// iteration carries is, for the iteration before the first, what the copy before the
+    /// loop carries. The cell is then one value whatever the iteration is, with the
+    /// iteration before as that of the store (`mma::Origin::vars`) and the copy before the
+    /// loop beside it (`mma::Origin::first`); a lemma about it has the two as cases. A
+    /// store to the buffer that may be in that phase otherwise, from another iteration or
+    /// from outside the loop, and the cell is not followed.
+    ///
+    /// The walk meets the load before the copy that the same iteration issues after it,
+    /// and has the wait that ends a copy only at its end: where a copy crosses iterations
+    /// the walk for values is made twice, the second time with every access and copy of
+    /// the first (`known`).
     ///
     /// Nothing here is taken on trust: the body shows that the thread named executes the
     /// store and is the only one that may store to the cell (`mma`).
@@ -4400,35 +4460,131 @@ impl<'k> Walker<'k> {
         if self.flights.iter().any(|f| f.dst == buf) {
             return None;
         }
+        // The stores to the buffer that are the thread's in the block phase before the
+        // load's: `there`. Where a tile is fetched one iteration ahead they are of the
+        // iteration before the load's (`ahead`), and in the first iteration of before the
+        // loop (`first`). A copy is the thread's store in the block phase of the wait that
+        // ends it, as the iteration that issued it counts that phase (`Site::lands`).
         let mut there: Vec<&Site> = Vec::new();
-        for s in self.proto.sites.iter().filter(|s| s.mode == Mode::Write && s.buf == buf) {
+        let (mut ahead, mut first): (Vec<&Site>, Vec<&Site>) = (Vec::new(), Vec::new());
+        // (with the accesses that the body has after this load, where they are known, and
+        // every copy with the wait that ends it: this walk has that only at its end,
+        // `finish_copies`, and until then a copy as ended in the phase that issues it)
+        let walked = self.proto.sites.len();
+        let known = self.known.as_ref().filter(|k| {
+            let same =
+                |a: &Site, b: &Site| (a.mode, &a.buf, &a.index) == (b.mode, &b.buf, &b.index);
+            self.value_mode
+                && k.sites.len() >= walked
+                && self.proto.sites.iter().zip(&k.sites).all(|(a, b)| same(a, b))
+        });
+        let copies = || {
+            let later = known.iter().flat_map(|k| k.copied.iter().filter(|c| c.sites[0] >= walked));
+            self.copied.iter().chain(later)
+        };
+        let stores = match known {
+            Some(k) => k.sites.iter(),
+            None => self.proto.sites.iter(),
+        };
+        // Where is a store that moves with the loop of the load, by its phase `at`? In the
+        // phase before the load's in the load's iteration, in the one before, in none, or
+        // (`None`) in another: not followed.
+        #[derive(PartialEq, Clone, Copy)]
+        enum Round {
+            Same,
+            Before,
+            Never,
+        }
+        let place = |at: &Sym, b: usize, c: i128| -> Option<Round> {
+            // (a store whose phase does not move as the load's does: it may be in the phase
+            // before the load's in some iteration)
+            if at.vars() != [b] || sym::var_coeff(at, b) != Some(c) {
+                return None;
+            }
+            match sym::const_diff(at, &before)? {
+                0 => Some(Round::Same),
+                k if k == c => Some(Round::Before),
+                k if k % c == 0 => None,
+                _ => Some(Round::Never),
+            }
+        };
+        for s in stores.filter(|s| s.mode == Mode::Write && s.buf == buf) {
             let at = s.until.as_ref().unwrap_or(&s.bp);
-            let in_phase = match round {
+            let found = match round {
                 None => {
                     // (a store in a phase that is not a constant: not followed)
                     s.bp.as_int()?;
-                    Some(at.as_int()?) == before.as_int()
+                    (Some(at.as_int()?) == before.as_int()).then_some(&mut there)
                 }
-                Some((b, c)) => {
-                    // (a store whose phase does not move as the load's does: it may be in
-                    // the phase before the load's in some iteration)
-                    if s.bp.vars() != [b] || at.vars() != [b] || sym::var_coeff(at, b) != Some(c) {
+                Some((b, c)) if s.binders.contains(&b) => {
+                    // (a wait that is one or another, in the next iteration or after the
+                    // loop: the phase as the iteration of the copy counts it)
+                    let at = match &s.lands {
+                        Some(lands) if sym::var_coeff(at, b) != Some(c) => lands,
+                        _ => at,
+                    };
+                    if s.bp.vars() != [b] {
                         return None;
                     }
-                    match sym::const_diff(at, &before)? {
-                        0 => true,
-                        // (the store of another iteration is in that phase)
-                        k if k % c == 0 => return None,
-                        _ => false,
+                    let found = match at {
+                        // The wait of the next iteration, or the one after the loop, and
+                        // the two are not the same phase of an iteration: the copy of the
+                        // iteration before the load's is ended by the load's own, since
+                        // there is one.
+                        Sym::Ite(when, next, after) => {
+                            let (next, after) = (place(next, b, c)?, place(after, b, c)?);
+                            let lo = self.lower_bound(b)?;
+                            let hi = self.binder_at(b)?.hi.clone()?;
+                            let facts = [
+                                sym::cmp(CmpOp::Lt, lo, Sym::Var(b)),
+                                sym::cmp(CmpOp::Lt, Sym::Var(b), hi),
+                            ];
+                            let when = simp(when.subst(b, &sub(Sym::Var(b), int(1))));
+                            let ended = sym::decided_by(&when, &facts) == Some(true);
+                            match (next, after) {
+                                (x, y) if x == y => x,
+                                (Round::Before, Round::Never) if ended => Round::Before,
+                                _ => return None,
+                            }
+                        }
+                        at => place(at, b, c)?,
+                    };
+                    match found {
+                        Round::Same => Some(&mut there),
+                        Round::Before => Some(&mut ahead),
+                        Round::Never => None,
+                    }
+                }
+                // A store outside the loop, in a phase that does not move: it is in the
+                // phase before the load's in one iteration at most, and followed where
+                // that is the first.
+                Some((b, c)) => {
+                    s.bp.as_int()?;
+                    let at = s.lands.as_ref().unwrap_or(at).as_int()?;
+                    let k = at - simp(before.subst(b, &int(0))).as_int()?;
+                    let lo = self.lower_bound(b)?.as_int()?;
+                    match (k.rem_euclid(c) == 0, k.div_euclid(c)) {
+                        (false, _) => None,
+                        (true, r) if r < lo => None,
+                        (true, r) if r == lo => Some(&mut first),
+                        _ => return None,
                     }
                 }
             };
-            if in_phase {
+            if let Some(list) = found {
                 if s.maybe.is_some() {
                     return None;
                 }
-                there.push(s);
+                list.push(s);
             }
+        }
+        // (one iteration ahead: every iteration has the copy of the one before, and the
+        // first that of before the loop; anything else is not followed)
+        if !there.is_empty() && !(ahead.is_empty() && first.is_empty()) {
+            return None;
+        }
+        if ahead.is_empty() != first.is_empty() {
+            return None;
         }
         // the loops around a store whose iteration the cell names: not the loop with
         // barriers, whose iteration is the load's
@@ -4438,29 +4594,39 @@ impl<'k> Walker<'k> {
         // is the iteration one of its loop, as far as constant bounds say?
         let inside = |binders: &[usize], iterations: &[i128]| {
             binders.iter().zip(iterations).all(|(b, r)| {
-                let b = &self.proto.binders[*b];
+                let Some(b) = self.binder_at(*b) else { return false };
                 b.lo.as_ref().and_then(|lo| lo.as_int()).is_none_or(|lo| lo <= *r)
                     && b.hi.as_ref().and_then(|hi| hi.as_int()).is_none_or(|hi| *r < hi)
             })
         };
-        // what the store has for a thread and an iteration (the iterations are constants:
-        // the thread is put in after them)
-        let there_at = |s: &Site, x: &Sym, thread: &Sym, iterations: &[i128]| {
-            let flat = flat_of(s);
-            let x = x.replace(&|y| match y {
-                Sym::Var(v) => flat.iter().position(|b| b == v).map(|k| int(iterations[k])),
-                _ => None,
-            });
-            values::at_thread(&x, thread)
-        };
-        let mut named: Vec<mma::Origin> = Vec::new();
-        let mut values: Vec<Sym> = Vec::new();
-        for s in there {
-            let index = s.index.as_ref()?;
-            let flat = flat_of(s);
-            let mut tile = None;
-            let (sites, thread, vars, which, value, copy) =
-                match self.copied.iter().find(|c| c.sites.contains(&s.id)) {
+        // The stores of `list` that name a thread for the cell, each with what it stored.
+        // `back`: they are of the iteration before the load's, and everything of the store
+        // is taken there. `None`: one of them is not followed.
+        let named_of = |list: &[&Site], back: bool| -> Option<Vec<(mma::Origin, Sym)>> {
+            // (a value of the store's iteration, for the iteration of the load)
+            let shifted = |x: &Sym| match (back, round) {
+                (true, Some((b, _))) => simp(x.subst(b, &sub(Sym::Var(b), int(1)))),
+                _ => x.clone(),
+            };
+            // what the store has for a thread and an iteration (the iterations are
+            // constants: the thread is put in after them)
+            let there_at = |s: &Site, x: &Sym, thread: &Sym, iterations: &[i128]| {
+                let flat = flat_of(s);
+                let x = shifted(x).replace(&|y| match y {
+                    Sym::Var(v) => flat.iter().position(|b| b == v).map(|k| int(iterations[k])),
+                    _ => None,
+                });
+                values::at_thread(&x, thread)
+            };
+            let mut named: Vec<(mma::Origin, Sym)> = Vec::new();
+            for s in list {
+                let index = shifted(s.index.as_ref()?);
+                let index = &index;
+                let flat = flat_of(s);
+                let mut tile = None;
+                let (sites, thread, vars, which, value, copy) = match copies()
+                    .find(|c| c.sites.contains(&s.id))
+                {
                     // (a copy is looked at once, at its first cell)
                     Some(c) if c.sites[0] != s.id => continue,
                     Some(c) => {
@@ -4485,7 +4651,7 @@ impl<'k> Walker<'k> {
                             Some(take) => ite(there_at(s, take, &thread, &vars), loaded, int(0)),
                             None => loaded,
                         };
-                        tile = self.tile_of(s, c, index, &flat);
+                        tile = self.tile_of(s, c, index, &shifted(&c.src_ix), &flat);
                         (c.sites.clone(), thread, vars, which, value, true)
                     }
                     // (a copy whose value is not followed)
@@ -4508,35 +4674,85 @@ impl<'k> Walker<'k> {
                         (vec![s.id], thread, vars, int(0), value, false)
                     }
                 };
-            if !inside(&flat, &vars) {
-                continue;
+                if !inside(&flat, &vars) {
+                    continue;
+                }
+                // (as the word will be printed: the body states the same text)
+                let (thread, value) = (simp(thread), simp(value));
+                // the iteration of every loop around the store: for the loop with barriers
+                // the load's own, or the one before it
+                let vars: Vec<Sym> = s
+                    .binders
+                    .iter()
+                    .map(|v| match flat.iter().position(|b| b == v) {
+                        Some(k) => int(vars[k]),
+                        None => shifted(&Sym::Var(*v)),
+                    })
+                    .collect();
+                named.push((
+                    mma::Origin {
+                        buf: buf.to_string(),
+                        index: i.clone(),
+                        bp: before.clone(),
+                        sites,
+                        which,
+                        thread,
+                        vars,
+                        value: copy.then(|| value.clone()),
+                        tile,
+                        round: round.map(|(b, _)| b).filter(|b| s.binders.contains(b)),
+                        first: None,
+                    },
+                    value,
+                ));
             }
-            // (as the word will be printed: the body states the same text)
-            let (thread, value) = (simp(thread), simp(value));
-            // the iteration of every loop around the store, the load's own for the loop
-            // with barriers
-            let vars: Vec<Sym> = s
-                .binders
-                .iter()
-                .map(|v| match flat.iter().position(|b| b == v) {
-                    Some(k) => int(vars[k]),
-                    None => Sym::Var(*v),
-                })
-                .collect();
-            named.push(mma::Origin {
-                buf: buf.to_string(),
-                index: i.clone(),
-                bp: before.clone(),
-                sites,
-                which,
-                thread,
-                vars,
-                value: copy.then(|| value.clone()),
-                tile,
-            });
-            values.push(value);
-        }
-        let ([origin], [value]) = (named.as_slice(), values.as_slice()) else { return None };
+            Some(named)
+        };
+        let named = match (ahead.is_empty(), round) {
+            (true, _) => named_of(&there, false)?,
+            // Fetched one iteration ahead: the copy of the iteration before, and in the
+            // first iteration the copy of before the loop. Followed where the two are
+            // alike: the same thread and the same cell of its copy, and the value of the
+            // one is that of the other in the iteration before the first.
+            (false, Some((b, _))) => {
+                let (a, f) = (named_of(&ahead, true)?, named_of(&first, false)?);
+                let ([(a, value)], [(f, first_value)]) = (a.as_slice(), f.as_slice()) else {
+                    return None;
+                };
+                let lo = self.lower_bound(b)?;
+                let at_first = |x: &Sym| simp(x.subst(b, &lo));
+                if a.value.is_none() || f.value.is_none() {
+                    return None;
+                }
+                // (a condition of the copy that the bounds of the loop decide for every
+                // iteration of the load: a copy that takes its source while there is a
+                // tile after this one took the source of every tile that is loaded)
+                let hi = self.binder_at(b)?.hi.clone()?;
+                let mut facts: Vec<Sym> = self.facts.to_vec();
+                facts.push(sym::cmp(CmpOp::Le, lo.clone(), Sym::Var(b)));
+                facts.push(sym::cmp(CmpOp::Lt, Sym::Var(b), hi));
+                let decided =
+                    |x: &Sym| simp(x.replace(&|y| sym::decided_by(y, &facts).map(Sym::Bool)));
+                let (value, first_value) = (&decided(value), &decided(first_value));
+                if a.thread != f.thread || a.which != f.which || at_first(value) != *first_value {
+                    return None;
+                }
+                let tile = match (&a.tile, &f.tile) {
+                    (Some(x), Some(y))
+                        if (&x.first, x.cells, &x.src) == (&y.first, y.cells, &y.src)
+                            && at_first(&x.src_first) == y.src_first =>
+                    {
+                        Some(x.clone())
+                    }
+                    _ => None,
+                };
+                let first = Some(mma::First { sites: f.sites.clone(), vars: f.vars.clone() });
+                let value_of = Some(value.clone());
+                vec![(mma::Origin { tile, first, value: value_of, ..a.clone() }, value.clone())]
+            }
+            (false, None) => return None,
+        };
+        let [(origin, value)] = named.as_slice() else { return None };
         if !origins.borrow().contains(origin) {
             origins.borrow_mut().push(origin.clone());
         }
@@ -4546,7 +4762,8 @@ impl<'k> Walker<'k> {
 
     /// Do the copies that the threads of the block issue at a statement lie side by side,
     /// and their sources too (`mma::Tile`)? `s` is the write site of the first cell of the
-    /// copy, `index` its cell, `flat` the loops without barriers around it. The kernel then
+    /// copy, `index` its cell and `src_ix` the cell it takes (both in the iteration that
+    /// the load asks about), `flat` the loops without barriers around it. The kernel then
     /// has one lemma about any cell of the tile, and a load from the tile uses it: what the
     /// load has to show for it is that its cell is one of the tile, which is a comparison,
     /// where the lemma of a load of its own (`mma_K_from_J`, `staged_J`) names the thread
@@ -4556,15 +4773,20 @@ impl<'k> Walker<'k> {
     /// cells between the copies of two threads, one with a source size (zeros where it
     /// does not take its source), and one whose source is not laid out as its destination
     /// is. A load from what such copies stage keeps the lemma of its own.
-    fn tile_of(&self, s: &Site, c: &Copied, index: &Sym, flat: &[usize]) -> Option<mma::Tile> {
+    fn tile_of(
+        &self,
+        s: &Site,
+        c: &Copied,
+        index: &Sym,
+        src_ix: &Sym,
+        flat: &[usize],
+    ) -> Option<mma::Tile> {
         if !flat.is_empty() || !s.guards.is_empty() || s.maybe.is_some() || c.take.is_some() {
             return None;
         }
         // (the variable of a loop with barriers is a parameter of the lemma, with its bounds)
-        let bounded = |b: &usize| {
-            let b = &self.proto.binders[*b];
-            b.lo.is_some() && b.hi.is_some()
-        };
+        let bounded =
+            |b: &usize| self.binder_at(*b).is_some_and(|b| b.lo.is_some() && b.hi.is_some());
         if !s.binders.iter().all(bounded) {
             return None;
         }
@@ -4573,7 +4795,7 @@ impl<'k> Walker<'k> {
             first: sym::rows_from(index, cells)?,
             cells,
             src: c.src.clone(),
-            src_first: sym::rows_from(&c.src_ix, cells)?,
+            src_first: sym::rows_from(src_ix, cells)?,
         })
     }
 
@@ -4741,13 +4963,13 @@ impl<'k> Walker<'k> {
             let cell = parse_expr(&self.body_text(&o.index), span, &mut self.errors);
             let thread = parse_expr(&self.body_text(&o.thread), span, &mut self.errors);
             let bp = parse_expr(&self.body_text(&o.bp), span, &mut self.errors);
-            let first = &self.proto.sites[o.sites[0]];
-            let copy = first.until.is_some();
+            let first = self.site_at(o.sites[0]);
+            let copy = first.is_some_and(|s| s.until.is_some());
             let msg = format!(
                 "the kernel inference takes what the thread loaded from `{}` for this multiply-accumulate to be what a thread of the block stored there in the block phase before (the {} at line {}); that there is such a thread and that it executes that {} could not be shown",
                 o.buf,
                 if copy { "copy" } else { "store" },
-                first.span.start().line,
+                first.map_or(0, |s| s.span.start().line),
                 if copy { "copy" } else { "store" },
             );
             left.extend(quote::quote_spanned! {span=>
@@ -4779,11 +5001,11 @@ impl<'k> Walker<'k> {
             // of the tile (`tile_S`).
             if o.tile.is_some() {
                 let tile = Ident::new(&mma::tile_name(o), span);
-                let texts: Vec<String> = o.vars.iter().map(|r| self.body_text(r)).collect();
-                let vars: Vec<Expr> =
-                    texts.iter().map(|x| parse_expr(x, span, &mut self.errors)).collect();
+                // (in a loop with barriers: the lemma is about one iteration)
+                let vars: Vec<Ident> =
+                    o.round.iter().map(|b| self.proto.binders[*b].exec.clone()).collect();
                 stored.extend(quote::quote_spanned! {span=>
-                    self.#tile(#l, #cell #(, #vars)*);
+                    self.#tile(#l, #cell #(, (#vars as int))*);
                 });
                 continue;
             }
@@ -5501,15 +5723,23 @@ impl<'k> Walker<'k> {
                             let ghost #fl = #th.flights();
                         });
                         let fact = self.flights_fact(span);
-                        after = quote::quote_spanned! {span=>
+                        let same = quote::quote_spanned! {span=>
                             ;
                             proof {
                                 assert(#th@.launch == #launch);
                                 assert(#th@.tid == #tid);
                                 assert(#th.flights() == #fl);
                             }
-                            #fact
                         };
+                        // (the barrier of a stretch that does nothing to the copies: `round`)
+                        if self.in_round > 0 {
+                            self.barrier_alone = Some(parse_quote_spanned! {span=> {
+                                #before
+                                #call
+                                #same
+                            }});
+                        }
+                        after = quote::quote_spanned! {span=> #same #fact };
                     }
                 }
                 *e = if before.is_empty() {
@@ -6067,12 +6297,18 @@ impl<'k> Walker<'k> {
             self.state_text(&c)
                 .replace(&format!("..old({})@ }})", TH), &format!("..{}@ }})", ENTRY)),
         ];
+        let mut quiet = thread.clone();
         let flights = self.flights.clone();
         let (domain, facts, exact) = self.flights_text(&flights, &self.exec_names());
         thread.push(Self::flights_invariant(&domain, exact));
         thread.extend(facts);
-        thread.push(format!("{}.stores() == Map::<(nat, int), u32>::empty()", TH));
-        Some(Point { thread, env: self.env.clone() })
+        let (domain, facts, exact) = self.flights_text_of(&flights, &self.exec_names(), false);
+        quiet.push(Self::flights_invariant(&domain, exact));
+        quiet.extend(facts);
+        let stores = format!("{}.stores() == Map::<(nat, int), u32>::empty()", TH);
+        thread.push(stores.clone());
+        quiet.push(stores);
+        Some(Point { thread, quiet, env: self.env.clone() })
     }
 
     /// The body of a loop with barriers that begins an iteration with the copies of a loop
@@ -6105,13 +6341,17 @@ impl<'k> Walker<'k> {
         // body has shown there of the cells its loads read
         let mut envs: Vec<Env> = vec![self.env.clone()];
         let mut shown: Vec<usize> = vec![self.learned.len()];
+        // a statement that is a barrier, without what it restates of the copies in flight
+        let mut alone: Vec<Option<Expr>> = Vec::new();
         for (i, stmt) in body.stmts.iter_mut().enumerate() {
+            self.barrier_alone = None;
             match &mut *stmt {
                 Stmt::Expr(e, None) if i + 1 == n => {
                     self.expr(e);
                 }
                 other => self.stmt(other),
             }
+            alone.push(self.barrier_alone.take().filter(|_| is_call(&original[i], "sync_threads")));
             // (in a stretch another statement follows: `block` on loops)
             if let Stmt::Expr(_, semi @ None) = stmt {
                 *semi = Some(Default::default());
@@ -6200,6 +6440,7 @@ impl<'k> Walker<'k> {
         let loops: Vec<Binder> =
             self.active.iter().map(|b| self.proto.binders[*b].clone()).collect();
         let mut made: Vec<(Stretch, Stmt)> = Vec::new();
+        let mut any_quiet = false;
         let th = Ident::new(TH, span);
         let entry = Ident::new(ENTRY, span);
         for w in cuts.windows(2) {
@@ -6252,14 +6493,40 @@ impl<'k> Walker<'k> {
                 return false;
             }
             let passed: BTreeSet<String> = params.iter().map(|(x, _)| x.clone()).collect();
+            // A stretch that issues no copy, commits none and waits for none: the copies
+            // in flight at its end are those at its start, which is all it says of them at
+            // its end, and it is not told what they carry. Said in full at both ends, with
+            // what each copy carries and again after the barrier, the stretch with a
+            // product of a kernel that fetches two tiles ahead took 6 to 26 units of the
+            // solver under six seeds, of a limit of 30; so it takes 6 to 10. The function
+            // that calls it has the full statement from before the call.
+            // (where no copy in flight has a value that the kernel names, the statement
+            // in full is what it was)
+            let quiet = before.thread != before.quiet
+                && before.thread[1..] == after.thread[1..]
+                && original[a..b].iter().all(|s| {
+                    let mut ops = CopyOps::default();
+                    ops.visit_stmt(s);
+                    !ops.any()
+                });
             let mut requires: Vec<String> = standing.iter().map(|t| at_call(t)).collect();
-            requires.extend(before.thread.iter().map(|t| at_call(t)));
+            let entered = if quiet { &before.quiet } else { &before.thread };
+            requires.extend(entered.iter().map(|t| at_call(t)));
             requires.extend(
                 self.local_facts(&before.env, followed.as_ref().map(|f| &f[a]), &passed)
                     .iter()
                     .map(|t| at_call(t)),
             );
-            let mut ensures: Vec<String> = after.thread.iter().map(|t| at_exit(t)).collect();
+            let mut ensures: Vec<String> = if quiet {
+                let (place, stores) = (&after.thread[0], &after.thread[after.thread.len() - 1]);
+                vec![
+                    at_exit(place),
+                    format!("final({th}).flights() == old({th}).flights()", th = TH),
+                    at_exit(stores),
+                ]
+            } else {
+                after.thread.iter().map(|t| at_exit(t)).collect()
+            };
             // what the stretch has shown of the cells it loaded from
             ensures.extend(self.learned[shown[a]..shown[b]].iter().map(|t| at_exit(t)));
             // what a returned local holds, said of the result
@@ -6288,7 +6555,12 @@ impl<'k> Walker<'k> {
             let f = Ident::new(&name, span);
             let args: Vec<Ident> = params.iter().map(|(x, _)| Ident::new(x, span)).collect();
             let outs: Vec<Ident> = results.iter().map(|(x, _)| Ident::new(x, span)).collect();
-            let piece = &body.stmts[a..b];
+            let mut piece: Vec<Stmt> = body.stmts[a..b].to_vec();
+            if let (true, Some(Stmt::Expr(e, _)), Some(barrier)) =
+                (quiet, piece.last_mut(), &alone[b - 1])
+            {
+                *e = barrier.clone();
+            }
             let value = match outs.len() {
                 0 => quote::quote_spanned! {span=> },
                 1 => {
@@ -6326,6 +6598,7 @@ impl<'k> Walker<'k> {
                 }
             };
             made.push((Stretch { name, params, returns, requires, ensures, body: inner }, call));
+            any_quiet |= quiet;
         }
         // What the loop keeps for the calls: the locals from before it that a stretch is
         // given and that the iteration does not assign, as they are at its head.
@@ -6342,10 +6615,23 @@ impl<'k> Walker<'k> {
             self.round_keeps =
                 self.local_facts(&head.env, followed.as_ref().map(|f| &f[0]), &given);
         }
+        // After a stretch that says of the copies only that they are the same, the next one
+        // is called with what the stretch before it said of them, which names the thread
+        // and the launch in its triggers: said after each call that they are those of the
+        // entry (as in `flights_proof`; without it the call is not shown).
+        let same: Option<Stmt> = any_quiet.then(|| {
+            parse_quote_spanned! {span=>
+                proof {
+                    assert(#th@.launch == #entry@.launch);
+                    assert(#th@.tid == #entry@.tid);
+                }
+            }
+        });
         let mut stmts: Vec<Stmt> = Vec::new();
         for (stretch, call) in made {
             self.proto.stretches.push(stretch);
             stmts.push(call);
+            stmts.extend(same.clone());
         }
         body.stmts = stmts;
         true
@@ -8324,11 +8610,13 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         marks: Vec::new(),
         top: 0,
         cut_at: Rc::new(Vec::new()),
+        known: None,
         ends: HashMap::new(),
         cond_depth: 0,
         flat_loops: 0,
         loop_flights: None,
         in_round: 0,
+        barrier_alone: None,
         types: HashMap::new(),
         capture: true,
         kept_out: Vec::new(),
@@ -8378,12 +8666,14 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     let mut capture = true;
     let lowerings;
     let round_values;
+    let all_sites: Rc<Known>;
     let plan = {
-        let values = |capture: bool| {
+        let values = |capture: bool, known: Option<Rc<Known>>| {
             let mut v = walker(Some(scopes.clone()), None);
             v.value_mode = true;
             v.capture = capture;
             v.cut_at = cut_at.clone();
+            v.known = known;
             v.block(&mut body.clone());
             v.finish_copies();
             v
@@ -8402,14 +8692,31 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
                 .iter()
                 .any(|b| b.lo.as_ref().is_some_and(what) || b.hi.as_ref().is_some_and(what))
         };
-        let mut v = values(true);
+        let mut v = values(true, None);
         // A value that an invariant gives a local is one the protocol does not know. Where
         // an access is, or whether it happens, depends on it: the walk again, without.
         let kept = |s: &Sym| s.mentions(&|x| matches!(x, Sym::Spec(..)));
         if reaches(&v, &kept) {
             capture = false;
-            v = values(false);
+            v = values(false, None);
         }
+        // A copy that is in flight where an iteration of a loop with barriers ends is
+        // what a load of the next iteration finds, and the walk meets that load first:
+        // the walk again, with every access and every copy of the body known.
+        let crossing = |c: &Copied| v.proto.sites.get(c.sites[0]).is_some_and(|s| s.crosses);
+        if v.copied.iter().any(crossing) {
+            let known = Rc::new(Known {
+                sites: v.proto.sites.clone(),
+                copied: v.copied.clone(),
+                binders: v.proto.binders.clone(),
+            });
+            v = values(capture, Some(known));
+        }
+        all_sites = Rc::new(Known {
+            sites: v.proto.sites.clone(),
+            copied: Vec::new(),
+            binders: v.proto.binders.clone(),
+        });
         lowerings = Rc::new(std::mem::take(&mut v.lower_log));
         round_values = Rc::new(std::mem::take(&mut v.round_log));
         let log: Vec<(usize, Option<(Sym, Ty)>)> = std::mem::take(&mut v.value_log)
@@ -8436,6 +8743,8 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
     w.lowerings = Some(lowerings);
     w.plan = plan.as_ref().ok().cloned().map(Rc::new);
     w.round_values = w.plan.as_ref().map(|_| round_values);
+    // (for the line of a copy that the body issues after the load that reads it)
+    w.known = Some(all_sites);
     w.block(&mut body);
     w.finish_copies();
     w.proto.async_copies = copies;

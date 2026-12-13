@@ -2939,6 +2939,183 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
     }
 
     #[test]
+    fn a_word_from_a_tile_fetched_one_round_ahead_is_what_the_copy_of_the_round_before_carried() {
+        // The tile of round `r + 1` is fetched while the warp multiplies the tile of round
+        // `r`: `before` is the copy before the loop, `ahead` the copy at the end of a round.
+        let rounds = |before: &str, ahead: &str| {
+            format!(
+                "kernel fn attend(q: &Buf, k: &Buf, c: &Buf<f32>, s: &Buf<f32>, tiles: u32)
+                    requires tiles >= 1,
+                {{
+                    let sq = shared_buf(128);
+                    let g = thread_idx() / 4;
+                    let t = thread_idx() % 4;
+                    let b = [k[g * 8 + t], k[g * 8 + t + 4]];
+                    let mut acc = [c[g * 8 + 2 * t], c[g * 8 + 2 * t + 1], c[(g + 8) * 8 + 2 * t], c[(g + 8) * 8 + 2 * t + 1]];
+                    {before}
+                    cp_async_commit();
+                    for r in 0..tiles {{
+                        cp_async_wait(0);
+                        sync_threads();
+                        let a = [sq[g * 8 + t], sq[(g + 8) * 8 + t], sq[g * 8 + t + 4], sq[(g + 8) * 8 + t + 4]];
+                        acc = mma_bf16(acc, a, b);
+                        sync_threads();
+                        {ahead}
+                        cp_async_commit();
+                    }}
+                    cp_async_wait(0);
+                    s[g * 8 + 2 * t] = acc[0];
+                }}"
+            )
+        };
+        let before = "cp_async16(&sq[4 * thread_idx()], &q[4 * thread_idx()]);";
+        let ahead = "cp_async16(&sq[4 * thread_idx()], &q[128 * (r + 1) + 4 * thread_idx()]);";
+        let src = rounds(before, ahead);
+        let a = analysed(&src);
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let m = &plan.mmas[0];
+        assert!(m.words.is_some());
+        assert_eq!(m.origins.len(), 4);
+        // The second register is of row `g + 8`: of the copy that thread `2 * (g + 8)`
+        // issued in the round before, and in the first round of its copy before the loop.
+        let o = &m.origins[1];
+        assert_eq!(text(&a, &o.bp), "(2int * (r as int))");
+        assert_eq!(text(&a, &o.thread), "((2int * ((tid as int) / 4int)) + 16int)");
+        assert_eq!(o.vars.iter().map(|v| text(&a, v)).collect::<Vec<_>>(), ["((r as int) - 1int)"]);
+        let first = o.first.as_ref().expect("the copy of the first round");
+        assert_eq!((first.sites.len(), first.vars.len()), (4, 0));
+        assert!(first.sites[0] < o.sites[0]);
+        let binder = o.round.expect("the round of the load");
+        assert_eq!(a.inferred.protocol.binders[binder].name, "r");
+        // What it carried is the tile of the round of the load, as the copy of a round
+        // that stages its own tile carries it.
+        let tile = o.tile.as_ref().expect("the copies stage a tile");
+        assert_eq!((tile.first.as_int(), tile.cells, tile.src.as_str()), (Some(0), 4, "q"));
+        assert_eq!(text(&a, &tile.src_first), "(128int * (r as int))");
+        let lemma = crate::mma::tile_name(o);
+        let (text_, errors) = expansion(&src);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text_ = squeezed(&text_);
+        let (pre, own) = (first.sites[0], o.sites[0]);
+        for part in [
+            format!("pubprooffn{lemma}(&self,l:Launch,i:int,r:int)requiresl.wf(),self.pre(l),0int<=r,r<(self.tilesasint),"),
+            "ensures(l.run.at(self.sq.id(),i,0,(((2int*(rasint)))+1)asnat)asint)==(l.run.grid().stable(self.q.id(),((128int*(rasint))+i))asint)".to_string(),
+            // the first round by the copy before the loop, the others by the copy of the
+            // round before
+            format!("ifr==0int{{#[verifier::custom_err("),
+            format!("assert(self.wr_{pre}_at(l,tid));"),
+            format!("self.held_{pre}(l,tid,((2int*(rasint)))asnat,i);}}else{{"),
+            format!("assert(self.wr_{own}_at(l,tid,((rasint)-1int)));"),
+            format!("self.held_{own}(l,tid,((2int*(rasint)))asnat,i,((rasint)-1int));"),
+            "in the iteration before, or in the first iteration the copy at line".replace(' ', ""),
+        ] {
+            assert!(text_.contains(&part), "{} is not in {}", part, text_);
+        }
+        assert_eq!(text_.matches("pubprooffntile_").count(), 1);
+        // A copy that takes its source only while there is a tile after this one: every
+        // tile that a round loads was taken, by the bounds of the loop. Not a tile (zeros
+        // elsewhere), and the word is stated with the lemma of its load.
+        let filled = "cp_async16_zfill(&sq[4 * thread_idx()], &q[128 * (r + 1) + 4 * thread_idx()], r + 1 < tiles);";
+        let src = rounds(before, filled);
+        let a = analysed(&src);
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let m = &plan.mmas[0];
+        assert!(m.words.is_some());
+        assert!(m.origins.iter().all(|x| x.first.is_some() && x.tile.is_none()));
+        let value = m.origins[1].value.as_ref().expect("what the copy carried");
+        assert!(!value.mentions(&|x| matches!(x, sym::Sym::Ite(..))), "{}", text(&a, value));
+        let (text_, errors) = expansion(&src);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text_ = squeezed(&text_);
+        assert!(text_.contains("pubprooffnmma_0_from_1(&self,l:Launch,tid:nat,r:int)"));
+        assert!(text_.contains("ifr==0int{"));
+        assert!(!text_.contains("pubprooffntile_"));
+        // Not followed: a copy before the loop that carries another tile than the copy of
+        // a round before the first would, a copy of a round that carries the tile after
+        // the next, one that may not have taken the tile of the round that loads it, and
+        // a tile that a round refills before it is loaded.
+        for (before, ahead) in [
+            ("cp_async16(&sq[4 * thread_idx()], &q[128 + 4 * thread_idx()]);", ahead),
+            (before, "cp_async16(&sq[4 * thread_idx()], &q[128 * (r + 2) + 4 * thread_idx()]);"),
+            (
+                before,
+                "cp_async16_zfill(&sq[4 * thread_idx()], &q[128 * (r + 1) + 4 * thread_idx()], r + 2 < tiles);",
+            ),
+            ("cp_async16(&sq[4 * (31 - thread_idx())], &q[4 * thread_idx()]);", ahead),
+        ] {
+            let a = analysed(&rounds(before, ahead));
+            let stated = a.inferred.values.as_ref().is_ok_and(|p| p.mmas[0].words.is_some());
+            assert!(!stated, "{} {}", before, ahead);
+        }
+    }
+
+    #[test]
+    fn a_stretch_that_does_nothing_to_the_copies_says_that_they_are_the_same() {
+        // The case of the suite with two tiles fetched one round ahead: while the warp
+        // multiplies the keys the copies of the values are in flight, and the other way.
+        let file = include_str!("../../../gpu/tests/kernels/tensor/tile_ahead.rs");
+        let start = file.find("kernel fn attend").expect("the kernel of the case");
+        let end = start + file[start..].find("\n}\n").expect("its end") + 3;
+        let a = analysed(&file[start..end]);
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        assert!(plan.mmas.iter().all(|m| m.words.is_some() && m.origins.len() == 4));
+        // (the copies of the values take their source while a tile follows: every tile
+        // that a round multiplies was taken, and a word is no choice between it and zero)
+        assert!(plan.mmas.iter().flat_map(|m| &m.origins).all(|o| {
+            o.first.is_some()
+                && o.value
+                    .as_ref()
+                    .is_some_and(|v| !v.mentions(&|x| matches!(x, sym::Sym::Ite(..))))
+        }));
+        let stretches = &a.inferred.protocol.stretches;
+        assert_eq!(stretches.len(), 7);
+        let same = "final(th__).flights() == old(th__).flights()".to_string();
+        let carried = |texts: &[String]| texts.iter().any(|t| t.contains(".value == self.val_"));
+        let in_flight =
+            |texts: &[String]| texts.iter().any(|t| t.contains(".flights().contains_key("));
+        // The wait and the barrier at the head of a round: what is in flight changes, and
+        // the stretch says what is in flight at its end, with what each copy carries.
+        assert!(carried(&stretches[0].requires) && carried(&stretches[0].ensures));
+        assert!(!stretches[0].ensures.contains(&same));
+        // The loads, the product and the barrier after it, of the keys and of the values:
+        // the stretch is told which copies are in flight (it may not load from a cell of
+        // one) and not what they carry, and says of them that they are the same.
+        for k in [1, 4] {
+            let s = &stretches[k];
+            assert_eq!(s.returns.as_deref(), Some("[f32; 4]"));
+            assert!(in_flight(&s.requires) && !carried(&s.requires), "{:?}", s.requires);
+            assert!(s.ensures.contains(&same) && !in_flight(&s.ensures), "{:?}", s.ensures);
+            // and its barrier does not say again what is in flight
+            let body = squeezed(&s.body.to_string());
+            let after = body.rsplit("th__.sync_threads()").next().unwrap();
+            assert!(
+                body.contains("th__.sync_threads()") && !after.contains("contains_key"),
+                "{}",
+                after
+            );
+            assert!(after.contains("assert(th__.flights()==fl__"), "{}", after);
+        }
+        let text = expand_analysed(&a).unwrap();
+        let text = squeezed(&quote::quote!(#(#text)*).to_string());
+        // After each call the iteration says that the thread and the launch are those of
+        // the entry: what the stretch before said of the copies names them.
+        let call = "acc=self.stretch_1(th__,e__,r,acc,b,g,t);proof{assert(th__@.launch==e__@.launch);assert(th__@.tid==e__@.tid);}";
+        assert!(text.contains(call), "{}", text);
+        assert_eq!(text.matches("assert(th__@.launch==e__@.launch);").count(), 7);
+        // The launch shows the four cells of a result that a thread stores to in one step:
+        // what the model says of the block is taken once for them.
+        for cell in ["s_cell", "o_cell"] {
+            let proof = format!(
+                "assertforall|b__:nat,t__:nat|#[trigger]Self::{cell}(b__,t__)&&b__<grid_dim&&t__<block_dimimplies"
+            );
+            assert_eq!(text.matches(&proof).count(), 1, "{}", cell);
+            let clause = format!("forall|b__:nat,t__:nat|#![triggerSelf::{cell}(b__,t__)]");
+            assert_eq!(text.matches(&clause).count(), 4, "{}", cell);
+        }
+        assert_eq!(text.matches("assert(block_ran(k__,l__,mem0__,*dev));").count(), 8);
+    }
+
+    #[test]
     fn a_cell_of_a_copy_of_16_bytes_that_depends_on_the_thread_has_its_copy_named() {
         // A lane sums its fragment of the tile of every round: lane `4 * g + t` loads cell
         // `t` of the copies of threads `2 * g` and `2 * g + 16`. `before` is issued before
@@ -3025,8 +3202,32 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         let part = "((((final(th__)@.tidasint)<16int))==>({letl__=final(th__)@.launch;";
         assert!(squeezed(&text_).contains(part), "{} is not in {}", part, squeezed(&text_));
         // The tile is fetched one round ahead: the copy of the round before, or the one
-        // before the loop, by cases at the load; every cell of the copy is a case.
+        // before the loop. The two carry one tile for the round that loads it, and the
+        // kernel's lemma about any cell of it has them as cases.
         let src = sum(&copy("0"), "", &copy("(r + 1)"));
+        let a = analysed(&src);
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        assert_eq!(plan.staged.len(), 2);
+        let o = &plan.staged[1].origin;
+        assert!(o.first.is_some() && o.tile.is_some() && plan.staged[0].origin.tile == o.tile);
+        assert_eq!(o.vars.iter().map(|v| text(&a, v)).collect::<Vec<_>>(), ["((r as int) - 1int)"]);
+        let lemma = crate::mma::tile_name(o);
+        let (text_, errors) = expansion(&src);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text_ = squeezed(&text_);
+        for part in [
+            format!("pubprooffn{lemma}(&self,l:Launch,i:int,r:int)"),
+            "ifr==0int{".to_string(),
+            format!(
+                "self.undisturbed__sq(th__@,{cell});self.{lemma}(th__@.launch,{cell},(rasint));"
+            ),
+        ] {
+            assert!(text_.contains(&part), "{} is not in {}", part, text_);
+        }
+        assert_eq!(text_.matches("pubprooffntile_").count(), 1);
+        // A copy before the loop that carries another tile: by cases at the load, as
+        // before; every cell of a copy is a case.
+        let src = sum(&copy("1"), "", &copy("(r + 1)"));
         let a = analysed(&src);
         let plan = a.inferred.values.as_ref().expect("the values are followed");
         assert!(plan.staged.is_empty());

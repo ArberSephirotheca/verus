@@ -12,7 +12,10 @@ to `KC59`, again with nothing changed in the trusted model and no syntax added; 
 built" under stage 2 says how, and where it differs from the target. Three differences
 were reported; the maintainer accepted two of them and asked for the third to go
 (2026-12-13), and the expansion now has the target's one lemma about any cell of a tile
-where it had a lemma for each load. Stage 3 has no target yet: what is said of it comes
+where it had a lemma for each load. The product on a tile that is fetched one round ahead,
+which the target of stage 2 left out, is built as well, next at the maintainer's word and
+without a target of its own written by hand (cases `KM31`, `KM38` to `KM40`). Stage 3 has
+no target yet: what is said of it comes
 from a small probe, and is marked so.
 
 ## The kernel
@@ -213,8 +216,8 @@ body and the stretches of a kernel with a loop of copies.
 |---|---|---|---|---|
 | `KC51` | the tile is fetched in the iteration that uses it (`TL2`) | 29 | 0.3 to 0.4 | |
 | `KC52` | the tile is fetched one iteration ahead (`TL1`, the kernel above) | 34 | 1.0 to 1.4 | |
-| `KC53` | `KC49` with an invariant: two arrays in turn, a row by a loop of copies of 16 bytes | 114 | 1.7 to 2.0 | 1.4 to 8.9 |
-| `KC54` | `KC46` with an invariant: keys and values, one group ahead of the work (`cp_async_wait(1)`) | 157 | 8.6 to 12.8 | at most 1.9 |
+| `KC53` | `KC49` with an invariant: two arrays in turn, a row by a loop of copies of 16 bytes | 114 | 1.8 to 2.2 | 4.7 to 8.9 |
+| `KC54` | `KC46` with an invariant: keys and values, one group ahead of the work (`cp_async_wait(1)`) | 157 | 8.0 to 12.4 | at most 2.4 |
 
 `KC55` is `TLN1` in the kernel syntax: the same tile fetched again, rejected at the author's
 invariant. `KC56` is a host that claims another number. `TLN2` is a lie of
@@ -274,7 +277,6 @@ What differs from what was proposed, and what is refused:
   refused by name as before (`async-long-flight`, `async-conditional`).
 - The products (`KM26`, `KM31`) are stage 2. Until it was built they were checked and not
   followed: the store of the result is of a value that is not followed (`store-value`).
-  `KM31` still is.
 
 The source of a copy has to be a buffer that the kernel has no store to, as for every copy
 whose value is followed.
@@ -338,18 +340,21 @@ tile 0 twice.
 
 Not in the target: the tile fetched ahead of the product, with zeros beyond the last tile
 (`KM31`). Its copies are those of `KC54`, whose values stage 1 follows, and its rounds are
-in stretches already; it is to follow from the same three things.
+in stretches already; it is to follow from the same three things. It is built ("A tile
+fetched one round ahead" below), with cases of the suite in the place of a target.
 
 ### What is built
 
 The cases. Costs are in units of the solver under six seeds; the limit is 10, 30 for a
-stretch, and 50 for the body of `KM26`.
+stretch, and 50 for the body of a kernel with a product on what copies staged.
 
 | case | the loop | functions | the body | the costliest stretch |
 |---|---|---|---|---|
 | `KM26` | the product on the tile of the round (`TL3`); the host learns element (9, 3) after two tiles | 100 | 0.6 to 0.9 | 2.5 to 9.1 |
 | `KC57` | the copies of `KM26` and two of its loads, with a sum in the place of the product | 57 | 0.1 to 0.3 | 0.3 to 0.7 |
-| `KC58` | `KC57` with the tile fetched one round ahead of the loads | 98 | 0.7 to 0.9 | 1.1 to 1.2 |
+| `KC58` | `KC57` with the tile fetched one round ahead of the loads | 100 | 0.5 to 0.7 | 0.4 to 0.7 |
+| `KM38` | `KM26` with the tile fetched one round ahead of the product; the host learns the same element | 151 | 1.2 to 1.8 | 2.5 to 6.2 |
+| `KM31` | two tiles, keys and values, each fetched one round ahead by a loop of copies and each multiplied, with the copies of the one in flight while the other is multiplied and zeros beyond the last tile; the host learns element (9, 3) of both results | 288 | 12.6 to 16.9 | 5.6 to 10.4 |
 
 `KM32` is `TLN4` in the kernel syntax. `KM33` is a kernel that fetches tile 0 in every
 round. Nothing in it races; the launch says the product on tile 0 twice, which its host
@@ -357,7 +362,9 @@ states, and what the host of `KM26` expects is rejected at the claim. `TLN3` is 
 `gpu/tools/tamper.py` (`product-on-another-tile`): the expansion of `KM33` is edited to say
 of the copies of round `r` a cell of tile `r`, in what a copy carries, in the lemma about
 a cell of the tile, at the loads and in the words of the product alike; the model rejects
-the first barrier of a round.
+the first barrier of a round. `KM39` is `KM38` with a host that claims the tiles that the
+rounds fetch, one too far, and `KM40` a kernel whose rounds fetch their own tile again
+where they are to fetch the next: both are rejected at the host's claim.
 
 How the expansion does it, and where that differs from the target:
 
@@ -400,17 +407,56 @@ How the expansion does it, and where that differs from the target:
 - **The gap of stage 1 is closed for both kinds of loop.** Where the copy is of the same
   round, a load of a cell that depends on the thread has the lemma of the tile (`KC57`),
   or one of its own where the copies stage no tile. Where the
-  copy is of the round before, or before the loop, the load is stated by cases as in stage
-  1, and every cell of the copy that the index names is a case (`KC58`).
+  copy is of the round before, or before the loop, and the two carry one tile for the
+  round that loads it, the load has the same lemma with the two copies as cases (`KC58`,
+  next bullet); where they do not, it is stated by cases as in stage 1, and every cell of
+  the copy that the index names is a case.
+- **A tile fetched one round ahead.** The store of the block phase before a load is then a
+  copy that the round before issued and a wait of this round ends, and in the first round
+  a copy from before the loop. The two are followed where they are alike: they name the
+  same thread and the same cell of its copy for the cell of the load, and what the copy
+  of a round carries is, for the round before the first, what the copy before the loop
+  carries. A word is then one value in every round, as it is where the round fetches its
+  own tile, and the lemma about the cell (of the tile in `KM38` and `KC58`, of the load in
+  `KM31`) has two cases: the first round by the copy before the loop, any other by the
+  copy of the round before. A copy that takes its source only while a tile follows
+  (`cp_async16_zfill(.., r + 1 < tiles)`, the values of `KM31`) took the source of every
+  tile that a round loads, by the bounds of the loop, and no word is a choice between a
+  cell and zero. The walk of the body meets a load before the copy that the same round
+  issues after it, and has the wait that ends a copy only at its end; for a kernel with a
+  copy that crosses rounds the values are walked twice, the second time with the accesses
+  and the copies of the first.
+- **A stretch that does nothing to the copies says that they are the same.** While the
+  warp of `KM31` multiplies the keys, the copies of the values are in flight. The stretch
+  with that product issues no copy, commits none and waits for none. Told what each copy
+  in flight carries, saying it again after its barrier and at its end, it took 5.8 to
+  25.6 units under six seeds, of a limit of 30. It is now told which copies are in flight
+  and not what they carry, and says at its end that the copies in flight are those of its
+  start; the iteration, which calls it, has the full statement from the stretch before
+  and says after each call that the thread and the launch are those of the entry. So it
+  takes 5.6 to 10.4. This changed two cases of stage 1 (`KC53`, `KC54`, in the table
+  above).
+- **One proof in the launch for the cells of a buffer.** The launch showed each clause of
+  its postcondition on its own, and took what the model says of a block once for each.
+  The solver then matched the model's statements about the memory of the device against
+  the cells of every clause: with two results of four cells each, the launch of `KM31`
+  took 1,992 instantiations of quantifiers, over the budget of `gpu/x step quant` for a
+  generated function (1,600). The clauses about the cells of one buffer that a thread
+  stores to are now shown together, and that launch takes 300.
 
 `gpu/x step quant` finds every query of these cases within its budget. For `KM26` the
 stretch with the loads and the product takes 1,096 instantiations of quantifiers, the body
-818, and the stretch with the issue 360.
+818, and the stretch with the issue 360. With the tile fetched one round ahead the body
+takes more, of its budget of 35,000: 7,108 for `KM38`, where the costliest stretch takes
+1,068, and 17,828 for `KM31`, where it takes 3,420.
 
 What is not followed:
 
-- The tile fetched ahead of the product (`KM31`). A word of a product is followed back to
-  a copy of the same round only; `KM31` stays checked and not followed.
+- A tile fetched ahead where the copy before the loop and the copies of the rounds are
+  not alike: `KM40` is checked, and its launch says nothing of the result. The same holds
+  of a word staged by a copy with a source size whose condition the bounds of the loop do
+  not decide for the rounds that load it (a unit test of the expansion, no case). A copy
+  in flight over a whole round is refused by name, as before.
 - A load under a condition of a cell that depends on the thread gets no lemma. It is
   stated by cases, as in stage 1, and what a stretch says of a load under a condition is
   under that condition (`KC59`; it was said of every thread before, which a thread that
