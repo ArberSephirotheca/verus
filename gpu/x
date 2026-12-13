@@ -58,9 +58,12 @@ STEPS = {
     "pass": ("the participation pass: its tests and the reproductions of its audit",
              "(cd source && source ../tools/activate && vargo test --release -p rust_verify_test --test warp_participation 2>&1 "
              "| { grep -E '^test result|FAILED' || true; }; test \"${PIPESTATUS[0]}\" -eq 0) && gpu/docs/participation/audit/check.sh"),
+    "quant": ("how often the solver instantiates the quantifiers of every case, against a budget",
+              "python3 gpu/tools/quant.py --self-test && python3 gpu/tools/quant.py check"),
 }
 FAST = ["lint", "unit", "events", "kernels", "conform", "tamper", "example", "probes"]
 FULL = FAST + ["reference", "model", "pass"]
+# (the step `quant` is in no tier: `gpu/x step quant` runs it)
 
 # ---- which steps a changed file calls for (first matching rule; `lint` always) -------------
 
@@ -78,6 +81,7 @@ RULES = [
     (r"^gpu/tools/(conform|events)\.py$", ["events", "conform"]),
     (r"^gpu/tools/oracle\.py$", ["reference"]),
     (r"^gpu/tools/tamper\.py$", ["tamper"]),
+    (r"^gpu/tools/quant\.py$", []),  # read by the step `quant` alone, which is in no tier
     (r"^gpu/docs/participation/", ["pass"]),
     (r"^gpu/tools/lint\.py$|^gpu/x$|^gpu/ci/", []),
     (r"^gpu/", FAST),
@@ -106,6 +110,7 @@ def plan_self_test():
     assert plan(["gpu/tests/model/tensor_values/tj1_layout.rs"]) == ["lint", "probes", "model"]
     assert plan(["source/vir/src/warp_participation.rs"]) == FULL
     assert plan(["gpu/tools/new_tool.py"]) == FAST
+    assert plan(["gpu/tools/quant.py"]) == ["lint"]
     assert plan(["README.md", "source/rust_verify/src/x.rs"]) == FULL
     for s in FAST + FULL:
         assert s in STEPS
@@ -206,8 +211,8 @@ def usage():
     for name, args, what in COMMANDS:
         print("  %-42s %s" % ((name + " " + args).strip(), what))
     print("\nsteps:")
-    for name in FULL:
-        print("  %-10s %s" % (name, STEPS[name][0]))
+    for name in STEPS:
+        print("  %-10s %s%s" % (name, STEPS[name][0], "" if name in FULL else " (in no tier)"))
     return 0
 
 
@@ -233,7 +238,7 @@ def main(argv):
     if cmd == "step":
         unknown = [a for a in args if a not in STEPS]
         if unknown or not args:
-            raise SystemExit("steps: " + " ".join(FULL))
+            raise SystemExit("steps: " + " ".join(STEPS))
         return run_steps(args)
     if cmd == "plan":
         if args == ["--self-test"]:
