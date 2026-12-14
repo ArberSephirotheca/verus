@@ -132,7 +132,8 @@ as is what the syntax cannot rewrite (`gpu-kernel capabilities`).
 
 What this leaves trusted is that interpreter: how it reads Rust (scopes, the order of
 evaluation, assignment, conditionals, loops, calls) and its dictionary between the kernel
-syntax and the model (`y[i] = v` is `y.write(i, v, th__)`).
+syntax and the model (`y[i] = v` is `y.write(i, v, th__)`). Its file is pinned in
+`trusted.lock` with the other trusted files.
 `source/gpu_kernel/tests/erasure.rs` tests both. Each point of the reading is stated as Rust,
 where the compiler decides it, next to an expansion that respects it and one that does not. And the check as a whole is tried on
 every expansion of `tests/kernels` with one thing changed in its executable code, in every

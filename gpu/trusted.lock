@@ -7,3 +7,4 @@
 d04a4eb37bfe7c046a31039e7a3c189b45546d5495ced81150d1440bca24644e  gpu/lib/gpu.rs  RFC 0014 (zero fill and copies of 16 bytes), 2026-12-11
 2e3db7bb4c11763a3d4748918acba65a295dd60e8a470256e0fd6e10881edaf4  gpu/tools/harness.py  the kernel profile as of 2026-11-29 (RFC 0001)
 1c91f9ac434c32dc5ae455efec24a6f2c066ae739dd8a66fd7d4e167816e2d22  source/vir/src/warp_participation.rs  rebase onto upstream 6b7d8968, 2026-12-05: a call has a list of destinations
+9601ebbdf137d075a87c4d19c066a5f23d23a46f21f99d18aad4a7a515f753bd  source/gpu_kernel/src/erase.rs  the erasure check as built 2026-12-13, accepted into the lock 2026-12-14
