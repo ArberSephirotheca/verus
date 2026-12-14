@@ -116,14 +116,36 @@ Verus, rustc and Z3, and the changes this branch makes to upstream files
 
 Of the kernel syntax (`source/gpu_kernel`), what it infers is not trusted: the protocol, the
 footprints and the values are stated to Verus, which checks them against the body the syntax
-produces, and `gpu/x step tamper` checks that a wrong inference is caught. That the body it
-produces does what the written body does is trusted. The syntax rewrites the body it is
-given (an early `return` becomes an `if` with an `else`, a store and a float operation
-become calls, a loop with copies becomes helper functions) and infers from the result, so a
-mistake in a rewrite makes the body and what is inferred wrong together; no check compares
-the produced body with the written one. What it cannot rewrite it must reject by name
-(`gpu-kernel capabilities`). Cases KB10, KB11, KU8 and KU9 of `tests/kernels` are the
-mistakes of this kind that were found.
+produces, and `gpu/x step tamper` checks that a wrong inference is caught.
+
+That the body it produces does what the written body does is not trusted either. The syntax
+rewrites the body it is given (an early `return` becomes an `if` with an `else`, a store and
+a float operation become calls, a loop with copies becomes helper functions) and infers from
+the result, so a mistake in a rewrite makes the body and what is inferred wrong together, and
+Verus sees nothing. The syntax therefore compares the two itself, for every kernel it
+expands (the erasure check, `source/gpu_kernel/src/erase.rs`): one interpreter reads the body
+as written and the executable functions of the expansion, and the two have to do the same
+operations of the device and the same calls of other functions, in the same order, with the
+same operands, under the same conditions. An expansion that differs is an internal error. A
+body with a form the interpreter has no rule for is rejected by name (capability `unchecked`),
+as is what the syntax cannot rewrite (`gpu-kernel capabilities`).
+
+What this leaves trusted is that interpreter: how it reads Rust (scopes, the order of
+evaluation, assignment, conditionals, loops, calls) and its dictionary between the kernel
+syntax and the model (`y[i] = v` is `y.write(i, v, th__)`).
+`source/gpu_kernel/tests/erasure.rs` tests both. Each point of the reading is stated as Rust,
+where the compiler decides it, next to an expansion that respects it and one that does not. And the check as a whole is tried on
+every expansion of `tests/kernels` with one thing changed in its executable code, in every
+place (`gpu/x step erasure`): the check has to see the change, or the changed expansion has
+to run as the unchanged one on a machine that shares nothing with the check. The mistakes of
+rewriting that were found before the check existed (cases KB10, KB11, KU8 and KU9 of
+`tests/kernels`) are among the expansions those tests have it refuse.
+
+The check does not look at types (rustc types the expansion), at whether a loop ends, or at
+the clauses of the launch contract. A clause that the author wrote (`requires`,
+`ensures ... by`) is restated by the syntax in the terms of the model, and nothing compares
+the two statements. A host is verified against the restated one (`gpu/x expand` shows it), so
+what Verus proves of a host holds of the expansion whatever the author meant.
 
 Comments cite the decisions behind the model and the kernel syntax as RFC 0001 to 0014. An RFC
 is in `rfcs/` while it is a decision that is not yet code. When all of it is built it is

@@ -11,6 +11,7 @@ pub mod check;
 pub mod cuda;
 pub mod emit;
 pub mod ensures;
+pub mod erase;
 pub mod export;
 pub mod fmt;
 pub mod infer;
@@ -111,15 +112,30 @@ impl Parse for Items {
 pub struct Analysed {
     pub kernel: kernel::Kernel,
     pub inferred: infer::Inferred,
+    /// The items the kernel expands to.
+    items: Vec<Item>,
 }
 
 pub fn analyse(f: ItemFn) -> Result<Analysed, Vec<Error>> {
     let kernel = kernel::parse(f)?;
     let inferred = infer::infer(&kernel)?;
-    // What only the expansion finds (a launch contract that mentions the thread) is an error
-    // of the kernel for every tool: a kernel without an expansion has no protocol either.
-    emit::expand(&kernel, &inferred)?;
-    Ok(Analysed { kernel, inferred })
+    // What only the expansion finds (a launch contract that mentions the thread, a body the
+    // erasure check cannot read) is an error of the kernel for every tool: a kernel without
+    // an expansion has no protocol either.
+    let tokens = emit::expand(&kernel, &inferred)?;
+    let items = match verus_syn::parse2::<Items>(tokens.clone()) {
+        Ok(items) => items.0,
+        Err(e) => {
+            return Err(vec![Error::new(
+                kernel.name.span(),
+                format!("internal error: the kernel expansion does not parse: {}\n{}", e, tokens),
+            )]);
+        }
+    };
+    // What Verus is given does what the body says. Everything inferred is checked by Verus
+    // against these items, and this is what ties them to the kernel that was written.
+    erase::check(&kernel, &items)?;
+    Ok(Analysed { kernel, inferred, items })
 }
 
 /// The tokens one `kernel fn` expands to.
@@ -135,14 +151,7 @@ pub fn expand_fn(f: ItemFn) -> Result<Vec<Item>, Vec<Error>> {
 
 /// The items an analysed kernel expands to.
 fn expand_analysed(a: &Analysed) -> Result<Vec<Item>, Vec<Error>> {
-    let tokens = emit::expand(&a.kernel, &a.inferred)?;
-    match verus_syn::parse2::<Items>(tokens.clone()) {
-        Ok(items) => Ok(items.0),
-        Err(e) => Err(vec![Error::new(
-            a.kernel.name.span(),
-            format!("internal error: the kernel expansion does not parse: {}\n{}", e, tokens),
-        )]),
-    }
+    Ok(a.items.clone())
 }
 
 /// Replace every kernel among `items` (also inside inline modules) by its expansion.
@@ -459,6 +468,9 @@ mod tests {
             }
             Missing::Macro => {
                 "kernel fn k(y: &Buf) { if thread_idx() == 0 { leave!(); } y[thread_idx()] = 1; }"
+            }
+            Missing::Unchecked => {
+                "kernel fn k(y: &Buf) { let mut v = 1u32; core::mem::swap(&mut v, &mut 2u32); y[thread_idx()] = v; }"
             }
         }
     }

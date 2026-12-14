@@ -87,6 +87,8 @@ missing! {
         "a compound assignment whose right side assigns to something, or has a `&mut` (`x += { x = 2.0; 3.0 }`)"
     Macro "macro"
         "a macro in a kernel, in its body, its proofs or its clauses (`m!(..)`): its text is not read"
+    Unchecked "unchecked"
+        "a form of statement or expression that the erasure check has no rule for (a `&mut`, a struct, a range that is not the range of a loop): the executable code of an expansion is compared with the body as written, and a body that the comparison cannot read is rejected"
     TypedBuffers "typed-buffers"
         "a reference parameter other than `&Buf`, `&Buf<u32>` or `&Buf<f32>`, a shared array of other cells than `u32` or `f32`, and a copy between a buffer of `f32` cells and one of `u32` cells"
     FloatOperation "float-operation"

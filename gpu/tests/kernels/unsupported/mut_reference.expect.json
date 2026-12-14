@@ -1,0 +1,5 @@
+{
+ "case": "unsupported/mut_reference.rs",
+ "twin": null,
+ "no_twin": "no CUDA form for this expression"
+}

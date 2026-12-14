@@ -15,6 +15,14 @@
 //!                                      printed as by `expand`
 //!   gpu-kernel capabilities            print what a kernel cannot contain yet, with the
 //!                                      name under which each is rejected
+//!   gpu-kernel same FILE.rs EXPANDED.rs
+//!                                      the erasure check on a given text: for every kernel
+//!                                      of FILE, does the executable code that EXPANDED has
+//!                                      for it do what its body says? One line a kernel,
+//!                                      `NAME same N` with the number of operations of the
+//!                                      device that were compared, or the difference as an
+//!                                      error. (`expand` runs the same check on what it
+//!                                      prints; this is for a text from elsewhere.)
 //!
 //! Exit status: 0, or 1 if a kernel was rejected, or 2 for a usage or parse error.
 
@@ -66,6 +74,49 @@ fn parts(path: &str, src: &str) -> Result<Vec<Part>, String> {
     Ok(out)
 }
 
+/// The items of every `verus!` block of a file. The second value: was it read?
+fn verus_items(path: &str) -> Option<Vec<Item>> {
+    let src = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{}: {}", path, e);
+            return None;
+        }
+    };
+    match parts(path, &src) {
+        Ok(parts) => Some(
+            parts
+                .into_iter()
+                .flat_map(|p| match p {
+                    Part::Verus(items) => items,
+                    Part::Other(_) => Vec::new(),
+                })
+                .collect(),
+        ),
+        Err(e) => {
+            eprintln!("{}", e);
+            None
+        }
+    }
+}
+
+fn same(path: &str, expanded: &str) -> ExitCode {
+    let (Some(written), Some(given)) = (verus_items(path), verus_items(expanded)) else {
+        return ExitCode::from(2);
+    };
+    let mut failed = false;
+    for k in verus_gpu_kernel::parse_items(&written) {
+        match k.and_then(|k| verus_gpu_kernel::erase::check(&k, &given).map(|n| (k, n))) {
+            Ok((k, n)) => println!("{} same {}", k.name, n),
+            Err(errors) => {
+                failed = true;
+                report(path, &errors);
+            }
+        }
+    }
+    if failed { ExitCode::from(1) } else { ExitCode::SUCCESS }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "capabilities" {
@@ -77,10 +128,13 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    if args.len() == 4 && args[1] == "same" {
+        return same(&args[2], &args[3]);
+    }
     let commands = ["expand", "emit-protocol", "emit-cuda", "followed"];
     if args.len() != 3 || !commands.contains(&args[1].as_str()) {
         eprintln!(
-            "usage: gpu-kernel expand FILE.rs\n       gpu-kernel emit-protocol FILE.rs\n       gpu-kernel emit-cuda FILE.rs\n       gpu-kernel followed FILE.rs\n       gpu-kernel capabilities"
+            "usage: gpu-kernel expand FILE.rs\n       gpu-kernel emit-protocol FILE.rs\n       gpu-kernel emit-cuda FILE.rs\n       gpu-kernel followed FILE.rs\n       gpu-kernel same FILE.rs EXPANDED.rs\n       gpu-kernel capabilities"
         );
         return ExitCode::from(2);
     }

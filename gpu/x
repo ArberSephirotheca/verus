@@ -60,20 +60,25 @@ STEPS = {
              "| { grep -E '^test result|FAILED' || true; }; test \"${PIPESTATUS[0]}\" -eq 0) && gpu/docs/participation/audit/check.sh"),
     "quant": ("how often the solver instantiates the quantifiers of every case, against a budget",
               "python3 gpu/tools/quant.py --self-test && python3 gpu/tools/quant.py check"),
+    "erasure": ("every expansion of the suite with one thing changed in its executable code, in every place: "
+                "the erasure check sees the change, or the changed expansion runs as before",
+                # (the step `unit` runs the same on a few cases; this is all of them, a minute or two)
+                "(cd source && cargo test -q --release -p verus_gpu_kernel --test erasure -- --ignored --nocapture 2>&1 "
+                "| grep -E '^[0-9]+ kernels, |^NOT SEEN|^test result: |FAILED|panicked|^error')"),
 }
 FAST = ["lint", "unit", "events", "kernels", "conform", "tamper", "example", "probes"]
-FULL = FAST + ["reference", "model", "pass"]
+FULL = FAST + ["reference", "model", "pass", "erasure"]
 # (the step `quant` is in no tier: `gpu/x step quant` runs it)
 
 # ---- which steps a changed file calls for (first matching rule; `lint` always) -------------
 
 RULES = [
     (r"\.md$", []),
-    (r"^source/(gpu_kernel|builtin_macros)/", ["unit", "events", "kernels", "conform", "tamper", "example"]),
+    (r"^source/(gpu_kernel|builtin_macros)/", ["unit", "events", "kernels", "conform", "tamper", "example", "erasure"]),
     (r"^source/|^dependencies/|^tools/", FULL),
     (r"^gpu/lib/|^gpu/tools/(harness|check|run_items)\.py$|^gpu/trusted\.lock$",
      ["kernels", "conform", "tamper", "example", "probes", "model"]),
-    (r"^gpu/tests/kernels/", ["kernels", "conform"]),
+    (r"^gpu/tests/kernels/", ["kernels", "conform", "erasure"]),
     (r"^gpu/tests/model/tensor_values/tj1_layout\.rs$", ["probes", "model"]),
     (r"^gpu/tests/model/", ["model"]),
     (r"^gpu/probes/|^gpu/tools/probes\.py$", ["probes"]),
@@ -103,8 +108,9 @@ def plan_self_test():
     assert plan([]) == ["lint"]
     assert plan(["gpu/README.md", "gpu/tests/kernels/DISAGREEMENTS.md"]) == ["lint"]
     assert plan(["gpu/tests/model/values/v1.rs"]) == ["lint", "model"]
-    assert plan(["gpu/tests/kernels/values/rotate.rs"]) == ["lint", "kernels", "conform"]
-    assert plan(["source/gpu_kernel/src/infer.rs"]) == ["lint", "unit", "events", "kernels", "conform", "tamper", "example"]
+    assert plan(["gpu/tests/kernels/values/rotate.rs"]) == ["lint", "kernels", "conform", "erasure"]
+    assert plan(["source/gpu_kernel/src/infer.rs"]) == [
+        "lint", "unit", "events", "kernels", "conform", "tamper", "example", "erasure"]
     assert plan(["gpu/lib/gpu.rs"]) == ["lint", "kernels", "conform", "tamper", "example", "probes", "model"]
     assert plan(["gpu/probes/observed/bf16.txt"]) == ["lint", "probes"]
     assert plan(["gpu/tests/model/tensor_values/tj1_layout.rs"]) == ["lint", "probes", "model"]
