@@ -19,6 +19,7 @@
 use crate::kernel::{Cell, Error, Kernel, ParamKind};
 use proc_macro2::Span;
 use verus_syn::spanned::Spanned;
+use verus_syn::visit::{self, Visit};
 use verus_syn::{BinOp, Block, Expr, Lit, Pat, RangeLimits, Stmt, Type, UnOp};
 
 struct Printer<'k> {
@@ -60,6 +61,38 @@ fn ident_of(e: &Expr) -> Option<String> {
         Expr::Paren(p) => ident_of(&p.expr),
         _ => None,
     }
+}
+
+/// The names the block assigns to (`m = e`, `m += e`), at any depth.
+fn assigned(b: &Block) -> Vec<String> {
+    struct Assigned(Vec<String>);
+    impl<'ast> Visit<'ast> for Assigned {
+        fn visit_expr(&mut self, e: &'ast Expr) {
+            let left = match e {
+                Expr::Assign(a) => ident_of(&a.left),
+                Expr::Binary(b) if assign_text(&b.op).is_some() => ident_of(&b.left),
+                _ => None,
+            };
+            self.0.extend(left);
+            visit::visit_expr(self, e);
+        }
+    }
+    let mut found = Assigned(Vec::new());
+    found.visit_block(b);
+    found.0
+}
+
+/// Does the expression mention the name? By its tokens: a mention too many costs a twin, a
+/// mention missed would cost a wrong one.
+fn mentions(e: &Expr, name: &str) -> bool {
+    fn within(tokens: proc_macro2::TokenStream, name: &str) -> bool {
+        tokens.into_iter().any(|t| match t {
+            proc_macro2::TokenTree::Ident(i) => i == name,
+            proc_macro2::TokenTree::Group(g) => within(g.stream(), name),
+            _ => false,
+        })
+    }
+    within(quote::ToTokens::to_token_stream(e), name)
 }
 
 fn bin_text(op: &BinOp) -> Option<&'static str> {
@@ -417,6 +450,15 @@ impl Printer<'_> {
                 }
                 match &local.init {
                     Some(init) => {
+                        // `let i = i + 1` reads the `i` before it. A declaration of C is in
+                        // scope in its own initialiser, which would read the new variable.
+                        if mentions(&init.expr, &name) {
+                            self.no(
+                                local.span(),
+                                "a `let` whose initialiser reads the name it declares (in C that is the new variable, not the one before it)",
+                            );
+                            return;
+                        }
                         let value = self.expr(&init.expr);
                         Self::line(indent, &format!("{} {} = {};", ty, name, value), out);
                     }
@@ -471,6 +513,22 @@ impl Printer<'_> {
                         return;
                     }
                 };
+                // (as for a `let`: `for i in i..n` starts at the `i` before it)
+                if mentions(&f.expr, &var) {
+                    self.no(
+                        f.expr.span(),
+                        "a loop whose range reads the name of its variable (in C that is the variable of the loop, not the one before it)",
+                    );
+                    return;
+                }
+                // Rust evaluates the range once, C the bound and the step in every round
+                if assigned(&f.body).iter().any(|name| mentions(&f.expr, name)) {
+                    self.no(
+                        f.expr.span(),
+                        "a loop that assigns to a name its range reads (in C that is read again in every round)",
+                    );
+                    return;
+                }
                 let mut range: &Expr = &f.expr;
                 while let Expr::Paren(p) = range {
                     range = &p.expr;

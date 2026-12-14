@@ -454,6 +454,9 @@ mod tests {
                     x[thread_idx()] = x[thread_idx()] + 1;
                 }"
             }
+            Missing::CompoundOperand => {
+                "kernel fn k(y: &Buf<f32>) { let mut x: f32 = 1.0; x += { x = 2.0; 3.0 }; y[thread_idx()] = x; }"
+            }
         }
     }
 
@@ -1012,6 +1015,66 @@ mod tests {
                 cp_async_wait(0);
                 sync_threads();
                 if thread_idx() < n { out[thread_idx()] = s[thread_idx()]; }
+            }",
+        );
+        assert!(a.inferred.values.is_ok());
+    }
+
+    #[test]
+    fn the_else_of_an_early_exit_is_a_block_of_its_own() {
+        // what the `else` binds ends with it: the store is to cell 0, by every thread but one
+        let (text, errors) = expansion(
+            "kernel fn k(output: &Buf)
+                requires grid_dim() == 1, block_dim() == 32, output.len() >= 32
+            {
+                let i = 0u32;
+                if thread_idx() == 0 { return; } else { let i = thread_idx(); }
+                output[i] = thread_idx();
+            }",
+        );
+        assert!(errors.is_empty(), "{:?}", errors);
+        let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        for part in [
+            "ifth__.thread_idx()==0{}else{{leti=th__.thread_idx();}{letval__0=th__.thread_idx();letidx__0=i;output.write(idx__0,val__0,th__);};}",
+            "buf==self.output.id()&&i==0int",
+        ] {
+            assert!(text.contains(part), "{} is not in {}", part, text);
+        }
+        // an exit in the `else` would have to skip the rest as well: it is not rewritten away
+        for body in [
+            "if block_idx() > 0 { return; } else { if thread_idx() == 0 { return; } } output[thread_idx()] = 1;",
+            "if block_idx() > 0 { return; } else if thread_idx() == 0 { return; } output[thread_idx()] = 1;",
+            "if block_idx() > 0 { return; } else { { if thread_idx() == 0 { return; } } } output[thread_idx()] = 1;",
+            "if block_idx() > 0 { return; } else { output[thread_idx()] = 2; return; } output[thread_idx()] = 1;",
+        ] {
+            let msg = rejection(&format!("kernel fn k(output: &Buf) {{ {} }}", body));
+            assert!(msg.contains("(capability `early-exit`)"), "{}: {}", body, msg);
+        }
+    }
+
+    #[test]
+    fn a_compound_assignment_whose_right_side_assigns_is_refused() {
+        // (the right side is evaluated before the left side is read)
+        for body in [
+            "let mut x: f32 = 1.0; x += { x = 2.0; 3.0 }; y[thread_idx()] = x;",
+            "let mut x: f32 = 1.0; let mut z: f32 = 1.0; x *= { z += 1.0; z }; y[thread_idx()] = x;",
+            "let mut r = [0.0; 4]; r[0] += { r[0] = 2.0; 3.0 }; y[thread_idx()] = r[0];",
+            "let mut x: f32 = 1.0; let mut n: u32 = 1; n += { x = 2.0; 3 }; y[thread_idx()] = x;",
+            // (what a macro or a `&mut` does is not read: it may assign)
+            "let mut x: f32 = 1.0; x += { set!(x); 3.0 }; y[thread_idx()] = x;",
+            "let mut x: f32 = 1.0; x += set(&mut x); y[thread_idx()] = x;",
+        ] {
+            let msg = rejection(&format!("kernel fn k(y: &Buf<f32>) {{ {} }}", body));
+            assert!(msg.contains("(capability `compound-operand`)"), "{}: {}", body, msg);
+        }
+        // one that assigns to nothing is what it was
+        let a = analysed(
+            "kernel fn k(y: &Buf<f32>) requires grid_dim() == 1 {
+                let mut x: f32 = 1.0;
+                let mut n: u32 = 1;
+                x += x * 2.0;
+                n += n * 2;
+                y[thread_idx() + n] = x;
             }",
         );
         assert!(a.inferred.values.is_ok());
@@ -3705,6 +3768,34 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
             ),
             "(f32_to_bits(fadd(x, 1.0f32)) as int)"
         );
+    }
+
+    #[test]
+    fn a_name_that_c_would_read_differently_has_no_twin() {
+        let twin = |body: &str| {
+            let src = format!("kernel fn k(n: u32, y: &Buf) {{ {} }}", body);
+            let items = verus_syn::parse2::<Items>(preprocess(src.parse().unwrap())).unwrap().0;
+            let k = parse_items(&items).remove(0).ok().unwrap();
+            cuda::emit(&k).map_err(|es| es.into_iter().map(|e| e.msg).collect::<Vec<String>>())
+        };
+        // the declaration of C is in scope in its own initialiser, the `let` of Rust is not
+        for body in [
+            "let i = thread_idx(); if i < n { let i = i + 1; y[i] = 1; }",
+            "let i = thread_idx(); let i = (i * 2) as u32; y[i] = 1;",
+            "let i = thread_idx(); for i in i..n { y[i] = 1; }",
+            "let i = 2u32; for i in (0..n).step_by(i as usize) { y[i] = 1; }",
+            // Rust evaluates a range once, C the bound in every round
+            "let mut m: u32 = 4; for j in 0..m { m = 1; y[j] = 1; }",
+            "let mut m: u32 = 4; for j in 0..n + m { if j > 2 { m -= 1; } y[j] = 1; }",
+        ] {
+            let why = twin(body).err().expect(body);
+            assert!(why.len() == 1 && why[0].contains("in C that is"), "{}: {:?}", body, why);
+        }
+        // a name of an inner block that reads another is what it is in C
+        let text = twin("let i = thread_idx(); if i < n { let i = n - 1; y[i] = 1; } y[i] = 2;")
+            .ok()
+            .unwrap();
+        assert!(text.contains("unsigned int i = n - 1;"), "{}", text);
     }
 
     #[test]

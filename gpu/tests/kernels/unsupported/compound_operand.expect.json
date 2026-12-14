@@ -1,0 +1,5 @@
+{
+ "case": "unsupported/compound_operand.rs",
+ "twin": null,
+ "no_twin": "no CUDA form for this expression"
+}

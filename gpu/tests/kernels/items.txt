@@ -10,6 +10,8 @@ KB6      verifies block/indirect_read.rs
 KB7      verifies block/row_ownership.rs
 KB8      rejected block/racy_row_overlap.rs
 KB9      verifies block/early_exit.rs
+KB10     verifies block/early_exit_else.rs
+KB11     rejected block/racy_early_exit_else.rs
 # ---- host: the launch contract at the host's call
 KH1      rejected host/breaks_contract.rs
 KH2      rejected host/same_buffer_twice.rs
@@ -287,3 +289,5 @@ KU4      rejected unsupported/float_le.rs
 KU5      rejected unsupported/float_reduce.rs
 KU6      rejected unsupported/buffer_of_other_cells.rs
 KU7      rejected unsupported/contents_of_a_stored_buffer.rs
+KU8      rejected unsupported/return_in_else.rs
+KU9      rejected unsupported/compound_operand.rs

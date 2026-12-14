@@ -112,9 +112,18 @@ contraction, and not treat a load from a cell that was never stored to as undefi
 ## Also trusted, and not trusted
 
 Verus, rustc and Z3, and the changes this branch makes to upstream files
-(`ci/upstream-files.txt`). Not trusted: the kernel syntax (`source/gpu_kernel`). Verus
-checks everything it produces, and `gpu/x step tamper` checks that a wrong inference is
-caught.
+(`ci/upstream-files.txt`).
+
+Of the kernel syntax (`source/gpu_kernel`), what it infers is not trusted: the protocol, the
+footprints and the values are stated to Verus, which checks them against the body the syntax
+produces, and `gpu/x step tamper` checks that a wrong inference is caught. That the body it
+produces does what the written body does is trusted. The syntax rewrites the body it is
+given (an early `return` becomes an `if` with an `else`, a store and a float operation
+become calls, a loop with copies becomes helper functions) and infers from the result, so a
+mistake in a rewrite makes the body and what is inferred wrong together; no check compares
+the produced body with the written one. What it cannot rewrite it must reject by name
+(`gpu-kernel capabilities`). Cases KB10, KB11, KU8 and KU9 of `tests/kernels` are the
+mistakes of this kind that were found.
 
 Comments cite the decisions behind the model and the kernel syntax as RFC 0001 to 0014. An RFC
 is in `rfcs/` while it is a decision that is not yet code. When all of it is built it is

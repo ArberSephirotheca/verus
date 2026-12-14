@@ -567,6 +567,30 @@ fn halves_facts(span: Span) -> proc_macro2::TokenStream {
     }
 }
 
+/// Does the expression assign to anything: to a local, to an element of a register, to a
+/// cell? (Asked of the right side of a compound assignment, `Walker::assigning_operand`.)
+/// What could assign without showing it counts as well: a `&mut`, and a macro, whose text
+/// is not read here.
+fn assigns(e: &Expr) -> bool {
+    struct Assigns(bool);
+    impl<'ast> Visit<'ast> for Assigns {
+        fn visit_expr(&mut self, e: &'ast Expr) {
+            match e {
+                Expr::Assign(_) => self.0 = true,
+                Expr::Binary(b) if is_assign_op(&b.op) => self.0 = true,
+                Expr::Reference(r) if r.mutability.is_some() => self.0 = true,
+                _ => visit::visit_expr(self, e),
+            }
+        }
+        fn visit_macro(&mut self, _: &'ast verus_syn::Macro) {
+            self.0 = true;
+        }
+    }
+    let mut found = Assigns(false);
+    found.visit_expr(e);
+    found.0
+}
+
 fn is_assign_op(op: &BinOp) -> bool {
     matches!(
         op,
@@ -1928,6 +1952,23 @@ impl<'k> Walker<'k> {
 
     fn unsupported(&mut self, span: Span, capability: Missing, what: &str) {
         self.errors.push(Error::unsupported(span, capability, what));
+    }
+
+    /// `x op= e` on numbers is `e`, then the value of `x`, then the operation: Rust evaluates
+    /// the right side first. The inference takes `x` as it is before `e`, and so does the
+    /// assignment that it writes for a float (`x = f_op(x, e)`). The two orders differ only
+    /// where `e` changes `x`, and a right side that assigns to anything, or may (`assigns`),
+    /// is refused: `true` then.
+    fn assigning_operand(&mut self, right: &Expr) -> bool {
+        let refused = assigns(right);
+        if refused {
+            self.unsupported(
+                right.span(),
+                Missing::CompoundOperand,
+                "a compound assignment whose right side assigns to something, or has a macro or a `&mut`, which may: the right side is evaluated before the left is read; assign the right side to a local first",
+            );
+        }
+        refused
     }
 
     fn lookup(&self, name: &str) -> Option<&Slot> {
@@ -5851,7 +5892,12 @@ impl<'k> Walker<'k> {
                             _ => None,
                         };
                         let k = reg.index(&ix.index);
+                        let refused = self.assigning_operand(&b.right);
                         let right = self.expr(&mut b.right);
+                        if refused {
+                            self.set_reg(&name, None);
+                            return Some(None);
+                        }
                         let (Some(op), Some(k)) = (op, k) else {
                             self.set_reg(&name, None);
                             self.unsupported(
@@ -5938,6 +5984,11 @@ impl<'k> Walker<'k> {
                     }
                     Form::Assign(op) => {
                         let name = local_name(&b.left)?;
+                        if self.assigning_operand(&b.right) {
+                            self.expr(&mut b.right);
+                            self.assign(&name, None, span);
+                            return Some(None);
+                        }
                         let old = match self.lookup(&name) {
                             Some(Slot::Float(v)) => v.clone(),
                             _ => None,
@@ -6079,12 +6130,13 @@ impl<'k> Walker<'k> {
                     self.set_reg(&name, None);
                     return None;
                 }
+                let refused = self.assigning_operand(&b.right);
                 let old = match self.lookup(&name) {
                     Some(Slot::Val(v)) => v.clone(),
                     _ => None,
                 };
                 let r = self.expr(&mut b.right);
-                let new = match (old, r, op) {
+                let new = match (old.filter(|_| !refused), r, op) {
                     (Some(o), Some(r), BinOp::AddAssign(_)) => Ty::unify(o.ty, r.ty)
                         .filter(|t| t.is_int())
                         .map(|ty| Val { sym: add(o.sym, r.sym), ty }),
@@ -8911,6 +8963,12 @@ fn is_return(e: &Expr) -> bool {
 /// that the rest is analysed under the negated condition (and, if it contains a barrier, the
 /// condition is required to be uniform like any other guard around a barrier). A `return`
 /// anywhere else (inside a loop, in a nested branch) stays and is rejected by the walk.
+///
+/// Where the `if` has an `else`, the rest comes after it in the new `else`, and the `else`
+/// that was written stays the block it is: what it binds ends with it, so a name of the rest
+/// is the one it was. It is not searched for exits either. A `return` in it would have to
+/// skip the rest as well, which no rewriting of the block alone does: it stays, and the walk
+/// rejects it.
 fn early_exits(stmts: Vec<Stmt>) -> Vec<Stmt> {
     let mut out = Vec::new();
     let mut iter = stmts.into_iter();
@@ -8927,13 +8985,8 @@ fn early_exits(stmts: Vec<Stmt>) -> Vec<Stmt> {
                 let rest: Vec<Stmt> = early_exits(iter.collect());
                 let els: Expr = match i.else_branch.take() {
                     None => parse_quote!({ #(#rest)* }),
-                    Some((_, e)) => match *e {
-                        Expr::Block(b) => {
-                            let first = early_exits(b.block.stmts);
-                            parse_quote!({ #(#first)* #(#rest)* })
-                        }
-                        other => parse_quote!({ #other #(#rest)* }),
-                    },
+                    // (a block or another `if`: a statement of its own without a `;`)
+                    Some((_, written)) => parse_quote!({ #written #(#rest)* }),
                 };
                 i.else_branch = Some((Default::default(), Box::new(els)));
                 out.push(Stmt::Expr(Expr::If(i), None));

@@ -82,6 +82,8 @@ missing! {
         "a barrier or warp collective on the right of `&&` or `||`, or inside the index of a store"
     CompoundStore "compound-store"
         "a compound assignment to a buffer cell (`b[i] += v`)"
+    CompoundOperand "compound-operand"
+        "a compound assignment whose right side assigns to something, or has a macro or a `&mut` (`x += { x = 2.0; 3.0 }`)"
     TypedBuffers "typed-buffers"
         "a reference parameter other than `&Buf`, `&Buf<u32>` or `&Buf<f32>`, a shared array of other cells than `u32` or `f32`, and a copy between a buffer of `f32` cells and one of `u32` cells"
     FloatOperation "float-operation"
