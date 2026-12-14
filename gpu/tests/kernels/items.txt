@@ -20,6 +20,11 @@ KH4      rejected host/wrong_shape.rs
 KH5      verifies host/loaded_flag.rs
 KH6      rejected host/loaded_flag_unknown_buffer.rs
 KH7      rejected host/buffer_of_unknown_kind.rs
+# ---- host: what a launch leaves alone. A global buffer that is not an argument of the kernel holds what it held, so a host can fill a buffer before a launch that does not have it, and a host function that launches kernels can say in its own contract which buffers it changed (a layer, and a loop over layers). Rejected: a host that takes a buffer the kernel stores to for unchanged, and a host function that says so in its contract
+KH8      verifies host/buffer_of_a_later_kernel.rs
+KH9      verifies host/layers.rs
+KH10     rejected host/stored_buffer_claimed_as_uploaded.rs
+KH11     rejected host/layer_claims_its_output.rs
 # ---- grid: several blocks, no barrier between them
 KG1      verifies grid/saxpy.rs
 KG2      rejected grid/racy_no_block_offset.rs

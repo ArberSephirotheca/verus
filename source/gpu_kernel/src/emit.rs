@@ -1600,6 +1600,20 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             "{{ assert forall|i__: int| #[trigger] dev.mem({b}.id(), i__) == mem0__.mem({b}.id(), i__) by {{ assert forall|b__: nat| b__ < grid_dim implies never_writes(k__, #[trigger] block_of(run__@, grid_dim as nat, b__, block_dim as nat), {b}.id(), i__) by {{}} }} }}"
         )));
     }
+    // A global buffer that is not an argument of the kernel holds what it held: no
+    // footprint of the kernel names it, and the model says of a cell that no thread of the
+    // grid may write that it is as it was. (Of the buffer arguments the clauses above
+    // speak.) Without it a host knows nothing, after a launch, of a buffer that it filled
+    // before for a later kernel.
+    {
+        let others: String = param_bufs.iter().map(|b| format!(" && buf__ != {b}.id()")).collect();
+        post_clauses.push(em.parse(&format!(
+            "forall|buf__: nat, i__: int| #![trigger final(dev).mem(buf__, i__)] old(dev).allocated().contains(buf__) && !is_shared(buf__){others} ==> final(dev).mem(buf__, i__) == old(dev).mem(buf__, i__)"
+        )));
+        post_proofs.push(em.parse(&format!(
+            "{{ assert forall|buf__: nat, i__: int| mem0__.allocated().contains(buf__) && !is_shared(buf__){others} implies #[trigger] dev.mem(buf__, i__) == mem0__.mem(buf__, i__) by {{ assert forall|b__: nat| b__ < grid_dim implies never_writes(k__, #[trigger] block_of(run__@, grid_dim as nat, b__, block_dim as nat), buf__, i__) by {{}} }} }}"
+        )));
+    }
     // Asynchronous copies: the kernel says that it issues them, and has a name for what
     // the body states of a copy in flight.
     let mut copy_fns = Vec::new();
@@ -1695,7 +1709,10 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             }
         });
     }
-    let launch_doc = format!("{}{}{}", launch_doc, values_doc, ensures_doc);
+    let launch_doc = format!(
+        "{}{}{} A global buffer of the device that is not an argument of the kernel holds what it held.",
+        launch_doc, values_doc, ensures_doc
+    );
     let launch_body = quote! {
         let ghost mem0__ = *dev;
         #(#shared_allocs)*

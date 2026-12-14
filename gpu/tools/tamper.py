@@ -695,6 +695,22 @@ EXPERIMENTS = [
         ],
         "operand-inv",
     ),
+    (
+        "launch-leaves-what-it-stores",
+        "host/stored_buffer_claimed_as_uploaded.rs",
+        "the launch says of the buffer the kernel stores to what it says of the buffers the kernel does not "
+        "have: that it holds what it held, which is what the host claims; the proof of the clause, which asks "
+        "the model whether any thread may write the cell, is left out",
+        [
+            ("old(dev).allocated().contains(buf__) && !is_shared(buf__) && buf__ != y.id() ==>",
+             "old(dev).allocated().contains(buf__) && !is_shared(buf__) ==>", 1),
+            ("{ assert forall | buf__: nat, i__: int | mem0__.allocated().contains(buf__) && !is_shared(buf__) && "
+             "buf__ != y.id() implies #[trigger] dev.mem(buf__, i__) == mem0__.mem(buf__, i__) by { assert forall | "
+             "b__: nat | b__ < grid_dim implies never_writes(k__, #[trigger] block_of(run__@, grid_dim as nat, b__, "
+             "block_dim as nat), buf__, i__) by {} } }", "{ }", 1),
+        ],
+        "postcondition",
+    ),
 ]
 
 
