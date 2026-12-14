@@ -457,6 +457,9 @@ mod tests {
             Missing::CompoundOperand => {
                 "kernel fn k(y: &Buf<f32>) { let mut x: f32 = 1.0; x += { x = 2.0; 3.0 }; y[thread_idx()] = x; }"
             }
+            Missing::Macro => {
+                "kernel fn k(y: &Buf) { if thread_idx() == 0 { leave!(); } y[thread_idx()] = 1; }"
+            }
         }
     }
 
@@ -1053,6 +1056,25 @@ mod tests {
     }
 
     #[test]
+    fn a_macro_in_a_kernel_is_refused() {
+        // wherever it is: a statement, an expression, a proof, an invariant, a clause
+        for kernel in [
+            "kernel fn k(y: &Buf) { if thread_idx() == 0 { leave!(); } y[thread_idx()] = 1; }",
+            "kernel fn k(y: &Buf) { let v = one!(); y[thread_idx()] = v; }",
+            "kernel fn k(y: &Buf<f32>) { let mut x: f32 = 1.0; x += { set!(x); 3.0 }; y[thread_idx()] = x; }",
+            "kernel fn k(y: &Buf) { proof { calc! { (==) 1int; { } 1int; } } y[thread_idx()] = 1; }",
+            "kernel fn k(n: u32, y: &Buf) { for i in 0..n invariant holds!(i), { y[thread_idx()] = i; } }",
+            "kernel fn k(y: &Buf) requires fits!(y), { y[thread_idx()] = 1; }",
+            "kernel fn k(y: &Buf) ensures forall|i: int| 0 <= i < 4 ==> y[i] == 1 by { shown!(); } { y[thread_idx()] = 1; }",
+        ] {
+            let msg = rejection(kernel);
+            assert!(msg.contains("(capability `macro`)"), "{}: {}", kernel, msg);
+        }
+        // the name it is rejected under is in the message
+        assert!(rejection("kernel fn k(y: &Buf) { y[thread_idx()] = one!(); }").contains("`one!`"));
+    }
+
+    #[test]
     fn a_compound_assignment_whose_right_side_assigns_is_refused() {
         // (the right side is evaluated before the left side is read)
         for body in [
@@ -1060,8 +1082,7 @@ mod tests {
             "let mut x: f32 = 1.0; let mut z: f32 = 1.0; x *= { z += 1.0; z }; y[thread_idx()] = x;",
             "let mut r = [0.0; 4]; r[0] += { r[0] = 2.0; 3.0 }; y[thread_idx()] = r[0];",
             "let mut x: f32 = 1.0; let mut n: u32 = 1; n += { x = 2.0; 3 }; y[thread_idx()] = x;",
-            // (what a macro or a `&mut` does is not read: it may assign)
-            "let mut x: f32 = 1.0; x += { set!(x); 3.0 }; y[thread_idx()] = x;",
+            // (what is done through a `&mut` is not read: it may assign)
             "let mut x: f32 = 1.0; x += set(&mut x); y[thread_idx()] = x;",
         ] {
             let msg = rejection(&format!("kernel fn k(y: &Buf<f32>) {{ {} }}", body));

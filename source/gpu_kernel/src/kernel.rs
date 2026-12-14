@@ -3,6 +3,7 @@
 use crate::sym::Ty;
 use proc_macro2::Span;
 use verus_syn::spanned::Spanned;
+use verus_syn::visit::Visit;
 use verus_syn::{
     Attribute, Block, Expr, FnArgKind, FnMode, Ident, ItemFn, Lit, Pat, ReturnType, Stmt, Type,
     Visibility,
@@ -83,7 +84,9 @@ missing! {
     CompoundStore "compound-store"
         "a compound assignment to a buffer cell (`b[i] += v`)"
     CompoundOperand "compound-operand"
-        "a compound assignment whose right side assigns to something, or has a macro or a `&mut` (`x += { x = 2.0; 3.0 }`)"
+        "a compound assignment whose right side assigns to something, or has a `&mut` (`x += { x = 2.0; 3.0 }`)"
+    Macro "macro"
+        "a macro in a kernel, in its body, its proofs or its clauses (`m!(..)`): its text is not read"
     TypedBuffers "typed-buffers"
         "a reference parameter other than `&Buf`, `&Buf<u32>` or `&Buf<f32>`, a shared array of other cells than `u32` or `f32`, and a copy between a buffer of `f32` cells and one of `u32` cells"
     FloatOperation "float-operation"
@@ -120,6 +123,16 @@ missing! {
         "a copy operation in a loop with barriers that is not a `for v in lo..hi` loop outside every other loop"
     StoredContents "stored-contents"
         "a clause of the launch contract (`requires`) about a cell of a buffer that the kernel stores to"
+}
+
+/// The macros of a piece of a kernel: where, and by what name.
+struct Macros(Vec<(Span, String)>);
+
+impl<'ast> Visit<'ast> for Macros {
+    fn visit_macro(&mut self, m: &'ast verus_syn::Macro) {
+        let name = m.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
+        self.0.push((m.path.span(), name));
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -482,6 +495,30 @@ pub fn parse(f: ItemFn) -> Result<Kernel, Vec<Error>> {
         }
     }
     body.stmts = rest;
+
+    // A macro is text that nothing here reads: the inference, the rewriting of the body and
+    // the CUDA twin would go by what stands around it. Rejected wherever it is.
+    let mut macros = Macros(Vec::new());
+    for clause in &requires {
+        macros.visit_expr(clause);
+    }
+    for e in &ensures {
+        macros.visit_expr(&e.clause);
+        if let Some(proof) = &e.proof {
+            macros.visit_block(proof);
+        }
+    }
+    macros.visit_block(&body);
+    for (span, name) in macros.0 {
+        errors.push(Error::unsupported(
+            span,
+            Missing::Macro,
+            &format!(
+                "a macro (`{}!`): its text is not read by the kernel syntax; write what it expands to",
+                name
+            ),
+        ));
+    }
 
     if errors.is_empty() {
         Ok(Kernel { attrs: f.attrs, vis: f.vis, name, params, requires, ensures, shared, body })

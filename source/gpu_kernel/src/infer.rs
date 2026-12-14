@@ -569,8 +569,8 @@ fn halves_facts(span: Span) -> proc_macro2::TokenStream {
 
 /// Does the expression assign to anything: to a local, to an element of a register, to a
 /// cell? (Asked of the right side of a compound assignment, `Walker::assigning_operand`.)
-/// What could assign without showing it counts as well: a `&mut`, and a macro, whose text
-/// is not read here.
+/// What could assign without showing it counts as well: a `&mut`. (A kernel has no macro,
+/// `Missing::Macro`.)
 fn assigns(e: &Expr) -> bool {
     struct Assigns(bool);
     impl<'ast> Visit<'ast> for Assigns {
@@ -581,9 +581,6 @@ fn assigns(e: &Expr) -> bool {
                 Expr::Reference(r) if r.mutability.is_some() => self.0 = true,
                 _ => visit::visit_expr(self, e),
             }
-        }
-        fn visit_macro(&mut self, _: &'ast verus_syn::Macro) {
-            self.0 = true;
         }
     }
     let mut found = Assigns(false);
@@ -1965,7 +1962,7 @@ impl<'k> Walker<'k> {
             self.unsupported(
                 right.span(),
                 Missing::CompoundOperand,
-                "a compound assignment whose right side assigns to something, or has a macro or a `&mut`, which may: the right side is evaluated before the left is read; assign the right side to a local first",
+                "a compound assignment whose right side assigns to something, or has a `&mut`, which may: the right side is evaluated before the left is read; assign the right side to a local first",
             );
         }
         refused

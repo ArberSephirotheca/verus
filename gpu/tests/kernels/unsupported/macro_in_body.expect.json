@@ -1,0 +1,5 @@
+{
+ "case": "unsupported/macro_in_body.rs",
+ "twin": null,
+ "no_twin": "not supported in a kernel yet (capability `macro`): a macro (`leave!`): its text is not read by the kernel syntax; write what it expands to"
+}

@@ -291,3 +291,4 @@ KU6      rejected unsupported/buffer_of_other_cells.rs
 KU7      rejected unsupported/contents_of_a_stored_buffer.rs
 KU8      rejected unsupported/return_in_else.rs
 KU9      rejected unsupported/compound_operand.rs
+KU10     rejected unsupported/macro_in_body.rs
