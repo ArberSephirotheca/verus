@@ -1,5 +1,6 @@
 __pycache__/
 tools/.tmp/
+proto/gate/.tmp/
 docs/participation/audit/findings/roots/
 *.rlib
 *.vir

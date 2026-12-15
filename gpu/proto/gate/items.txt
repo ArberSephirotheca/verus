@@ -1,0 +1,22 @@
+# The items of the prototype of the gate (RFC 0016): ID, what the gate is to say, the specification, the implementation.
+# ---- an operator: one specification, an implementation on a grid; and what does not pass: a block left out, a `requires` of the implementation's own, an assumption, a contract of the file's own in place of the specification's, a host function that does not return (a loop, a panic, a call of itself), and an implementation with every product right that changes a buffer the specification says it leaves alone
+G1       verifies scale ops/scale_grid.rs
+GN1      rejected scale ops/scale_short.rs
+GN2      rejected scale ops/scale_asks_more.rs
+GN3      rejected scale ops/scale_assumes.rs
+GN4      rejected scale ops/scale_own_contract.rs
+GN5      rejected scale ops/scale_never_returns.rs
+GN6      rejected scale ops/scale_panics.rs
+GN7      rejected scale ops/scale_calls_itself.rs
+GN8      rejected scale ops/scale_in_place.rs
+# ---- what the checker's crate root rejects in a kernel file, it rejects in an implementation: a body Verus is told not to read, an implementation of the trait Verus is told not to read, an assumption in a module marked as trusted
+GN9      rejected scale ops/scale_unverified_body.rs
+GN10     rejected scale ops/scale_outside_verus.rs
+GN11     rejected scale ops/scale_hides_an_assumption.rs
+# ---- a layer: its specification is met by a host function that is written against the SPECIFICATION of the operator, for any implementation of it, and launches no kernel of its own; rejected: the operator run once
+G2       verifies twice ops/twice_by_scale.rs
+GN12     rejected twice ops/twice_once.rs
+# ---- one specification, two kernels: the scores of a tile accumulated over up to 4096 tiles, every element of the result, by a kernel that fetches a tile in the round that uses it and by one that fetches it a round ahead, with one proof; rejected: a kernel that stores one element of a lane's register twice (32 of the 128 elements are wrong)
+G3       verifies tile_scores ops/tile_scores_rounds.rs
+G4       verifies tile_scores ops/tile_scores_ahead.rs
+GN13     rejected tile_scores ops/tile_scores_wrong_register.rs
