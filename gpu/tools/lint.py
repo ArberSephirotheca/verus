@@ -7,9 +7,9 @@ usage: lint.py [--base REF] [--allow ID ...] [CHECK ...]        (no CHECK: all o
 
 Every message says what to do. Exit status 0 iff no check complains.
 
-  items         every test file is an item: `gpu/tests/model` and `gpu/tests/kernels` have no
-                .rs file that is not in `items.txt` (or loaded by an item with `mod NAME;`), no
-                item without its file, no ID twice.
+  items         every test file is an item: `gpu/tests/model`, `gpu/tests/kernels` and `gpu/ops`
+                have no .rs file that is not in `items.txt` (or loaded by an item with
+                `mod NAME;` or `#[path = "NAME.rs"]`), no item without its file, no ID twice.
   obligations   every obligation that `gpu/lib/gpu.rs` names (`// OBL[name: ...]`) is the one a
                 rejected item is marked to be rejected at (`//~ ERROR[name]`). By name: of
                 several clauses with one name, one is enough.
@@ -17,6 +17,14 @@ Every message says what to do. Exit status 0 iff no check complains.
                 records are of one commit of the reference.
   trusted       the trusted files are what `gpu/trusted.lock` says. A change to one of them is
                 the maintainer's to accept; after that, `--accept "RFC NNNN, DATE"` records it.
+                The same holds for the files that say what is asked, which are verified and
+                not trusted: every specification (`gpu/spec/*.rs`) and the definitions they
+                are written with (`gpu/lib/host.rs`) have a line in the lock.
+  specs         every implementation of `gpu/ops/items.txt` names a specification that
+                exists; every specification has the function `client` that the gate calls,
+                and an implementation that is rejected against it (a specification that
+                rejects nothing has not been seen to ask for anything). A specification that
+                no implementation meets yet is reported, and is not a complaint.
   upstream      the files of upstream Verus that this branch changes are those listed in
                 `gpu/ci/upstream-files.txt`, and what it adds under `source/` is where that
                 file allows it. (Needs git history; skipped without it.)
@@ -41,6 +49,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.normpath(os.path.join(HERE, "..", ".."))
 GPU = os.path.join(REPO, "gpu")
 SUITES = ("gpu/tests/model", "gpu/tests/kernels")
+OPS = "gpu/ops"  # implementations: items with one more column, the specification
+ITEM_DIRS = SUITES + (OPS,)
+SPECS = "gpu/spec"
+HOST = "gpu/lib/host.rs"
 LOCK = "gpu/trusted.lock"
 UPSTREAM_FILES = "gpu/ci/upstream-files.txt"
 PASS_FILE = "source/vir/src/warp_participation.rs"  # added by the first commit of this branch
@@ -74,9 +86,12 @@ def parse_items(text):
 
 # ---- items ---------------------------------------------------------------------------------
 
+HELPER = re.compile(r'^\s*(?:pub\s+)?mod\s+([A-Za-z0-9_]+)\s*;|#\s*\[\s*path\s*=\s*"([^"]+)\.rs"\s*\]', re.M)
+
+
 def check_items():
     msgs = []
-    for suite in SUITES:
+    for suite in ITEM_DIRS:
         items = parse_items(read(suite + "/items.txt"))
         seen = {}
         for ident, expected, rel in items:
@@ -93,8 +108,8 @@ def check_items():
         for rel in registered:
             path = os.path.join(REPO, suite, rel)
             if os.path.exists(path):
-                for name in re.findall(r"^\s*(?:pub\s+)?mod\s+([A-Za-z0-9_]+)\s*;", open(path).read(), re.M):
-                    helpers.add(os.path.normpath(os.path.join(os.path.dirname(rel), name + ".rs")))
+                for by_mod, by_path in HELPER.findall(open(path).read()):
+                    helpers.add(os.path.normpath(os.path.join(os.path.dirname(rel), (by_mod or by_path) + ".rs")))
         for dirpath, _dirs, files in os.walk(os.path.join(REPO, suite)):
             for f in sorted(files):
                 if not f.endswith(".rs"):
@@ -180,26 +195,52 @@ def read_lock():
     return entries, comments
 
 
+def asked():
+    """The files that say what is asked: the definitions for host code and every specification.
+    Verified, not trusted; pinned by rule, whether or not the lock has their line yet."""
+    out = [HOST] if os.path.exists(os.path.join(REPO, HOST)) else []
+    d = os.path.join(REPO, SPECS)
+    if os.path.isdir(d):
+        out += sorted("%s/%s" % (SPECS, f) for f in os.listdir(d) if f.endswith(".rs"))
+    return out
+
+
+ASKED = ("%s says what is asked (a specification, or the definitions specifications are written with) and %s. "
+         "What is asked is the maintainer's to decide: an implementation is changed until it meets its "
+         "specification, never the other way round. Leave the file as it was; if what it asks is wrong, propose "
+         "the change to the maintainer. After the maintainer accepted it: `gpu/x trusted --accept \"WHY, DATE\" %s`")
+
+
 def check_trusted():
     msgs = []
+    by_rule = asked()
+    listed = set()
     for sha, path, note in read_lock()[0]:
+        listed.add(path)
         if not os.path.exists(os.path.join(REPO, path)):
             msgs.append("%s names %s, which does not exist" % (LOCK, path))
+        elif sha256(path) != sha and path in by_rule:
+            msgs.append(ASKED % (path, "differs from what was accepted (%s)" % (note or "no note"), path))
         elif sha256(path) != sha:
             msgs.append("%s is TRUSTED and differs from what was accepted (%s). A change to it is the "
                         "maintainer's to accept: propose it in an RFC under gpu/rfcs/ with a copy of the "
                         "file under gpu/proto/ and the items that check it, and leave the file as it is. "
                         "After the maintainer accepted it: `gpu/x trusted --accept \"RFC NNNN, DATE\" %s`"
                         % (path, note or "no note", path))
+    for path in by_rule:
+        if path not in listed:
+            msgs.append(ASKED % (path, "has no line in %s" % LOCK, path))
     return msgs
 
 
 def accept(note, files):
     entries, comments = read_lock()
     known = {path for _, path, _ in entries}
+    by_rule = asked()
     for f in files:
-        if f not in known:
-            raise SystemExit("%s is not in %s" % (f, LOCK))
+        if f not in known and f not in by_rule:
+            raise SystemExit("%s is not in %s, and is not a file that is pinned by rule (%s, %s/*.rs)"
+                             % (f, LOCK, HOST, SPECS))
     out = []
     for sha, path, old in entries:
         new = sha256(path)
@@ -208,8 +249,56 @@ def accept(note, files):
             print("accepted: %s (%s)" % (path, note))
         else:
             out.append((sha, path, old))
+    for f in files:  # a file pinned by rule gets its line when it is first accepted
+        if f not in known:
+            out.append((sha256(f), f, note))
+            print("accepted: %s (%s)" % (f, note))
     with open(os.path.join(REPO, LOCK), "w") as f:
         f.write("\n".join(comments) + "\n" + "".join("%s  %s  %s\n" % e for e in out))
+
+
+# ---- specs ---------------------------------------------------------------------------------
+
+CLIENT = re.compile(r"\bpub\s+fn\s+client\s*<")
+
+
+def check_specs():
+    if not os.path.exists(os.path.join(REPO, OPS, "items.txt")):
+        return []
+    msgs = []
+    names = [os.path.basename(p)[:-3] for p in asked() if p.startswith(SPECS + "/")]
+    passing, rejecting = set(), set()
+    for line in read(OPS + "/items.txt").split("\n"):
+        parts = line.split()
+        if len(parts) < 3 or parts[0].startswith("#"):
+            continue
+        if len(parts) < 4:
+            msgs.append("%s/items.txt: %s names no specification: write `%s %s %s NAME`, with NAME a file of %s "
+                        "(without .rs)" % (OPS, parts[0], parts[0], parts[1], parts[2], SPECS))
+            continue
+        if parts[3] not in names:
+            msgs.append("%s/items.txt: %s is against the specification `%s`, and there is no %s/%s.rs"
+                        % (OPS, parts[0], parts[3], SPECS, parts[3]))
+        (passing if parts[1] == "verifies" else rejecting).add(parts[3])
+    for name in names:
+        rel = "%s/%s.rs" % (SPECS, name)
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", name):
+            msgs.append("%s: the gate loads a specification as a module of its name: lower-case letters, digits "
+                        "and `_`, a letter first. Rename the file" % rel)
+            continue
+        if not CLIENT.search(read(rel)):
+            msgs.append("%s declares no `pub fn client<T: TRAIT>()`. The gate calls it with the implementation: "
+                        "write there the host that knows the operator by the trait alone, with what it may "
+                        "conclude as assertions (see %s/scale.rs)" % (rel, SPECS))
+        if name not in rejecting:
+            msgs.append("no implementation of %s/items.txt is rejected against the specification `%s`. A "
+                        "specification that rejects nothing has not been seen to ask for anything: add an "
+                        "implementation with one thing wrong, expected `rejected`, with `//~ ERROR[...]` on the "
+                        "line to blame" % (OPS, name))
+        if name not in passing:
+            msgs.append("OPEN: no implementation of %s/items.txt meets the specification `%s` yet "
+                        "(`gpu/x gate %s FILE.rs` says whether one does)" % (OPS, name, name))
+    return msgs
 
 
 # ---- upstream ------------------------------------------------------------------------------
@@ -265,7 +354,7 @@ def check_expectations(base, allow):
     if git("rev-parse", "--verify", "-q", base + "^{commit}") is None:
         return ["SKIPPED expectations: no commit `%s` here" % base]
     msgs = []
-    for suite in SUITES:
+    for suite in ITEM_DIRS:
         old_text = git("show", "%s:%s/items.txt" % (base, suite))
         if old_text is None:
             continue
@@ -402,6 +491,9 @@ def self_test():
     assert len(MARKER.findall("a //~ ERROR[x]\nb //~ ERROR?[y]\nc // ERROR")) == 2
     assert OBLIGATION.findall("a,  // OBL[bounds: out of bounds]\nb, // OBL [x: y]") == ["bounds"]
     assert BLAMED.findall("f(); //~ ERROR[bounds]\ng(); //~ ERROR?[values]\nh(); //~ ERROR[msg:assertion failed]") == ["bounds"]
+    assert HELPER.findall('mod a;\n  pub mod b;\n#[path = "c_d.rs"]\nmod e;\n// mod f;') == [
+        ("a", ""), ("b", ""), ("", "c_d"), ("e", "")]
+    assert CLIENT.search("pub fn client<T: Scale>() {") and not CLIENT.search("fn client<T>() {")
     print("lint.py self-test: ok")
     return 0
 
@@ -432,7 +524,7 @@ def main(argv):
             i += 1
     checks = [
         ("items", check_items), ("obligations", check_obligations), ("records", check_records),
-        ("trusted", check_trusted),
+        ("trusted", check_trusted), ("specs", check_specs),
         ("upstream", check_upstream), ("expectations", lambda: check_expectations(base, allow)),
         ("publication", check_publication), ("docs", check_docs),
     ]
@@ -444,9 +536,9 @@ def main(argv):
         if names and name not in names:
             continue
         msgs = fn()
-        real = [m for m in msgs if not m.startswith("SKIPPED")]
+        real = [m for m in msgs if not m.startswith(("SKIPPED", "OPEN"))]
         for m in msgs:
-            print(m if m.startswith("SKIPPED") else "lint[%s]: %s" % (name, m))
+            print(m if m.startswith(("SKIPPED", "OPEN")) else "lint[%s]: %s" % (name, m))
         bad += len(real)
     print("---- lint: %s" % ("ok" if bad == 0 else "%d complaint%s" % (bad, "" if bad == 1 else "s")))
     return 0 if bad == 0 else 1

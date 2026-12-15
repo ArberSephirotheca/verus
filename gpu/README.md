@@ -27,10 +27,13 @@ race proof: they are inferred by a port of faial-subgroup and then checked by Ve
 gpu/x build                                    # Verus with the kernel syntax, and the gpu-kernel tool
 gpu/x fast                                     # every check of the fast tier
 gpu/x check KG1                                # one case, with the reasons
+gpu/x gate scale gpu/ops/scale_grid.rs         # whether an implementation meets a specification
 gpu/x expand gpu/tests/kernels/barrier/cav21.rs | less
 ```
 
-`examples/engine_slice.rs` has host code and two kernels verified in one run.
+`examples/engine_slice.rs` has host code and two kernels verified in one run. `spec/` holds
+what is asked of an operator or a layer, as a trait with a contract, and `ops/` the kernels
+and host code that meet it; the author of an implementation does not write what is asked.
 `ASSUMPTIONS.md` says what is trusted, `gpu/x capabilities` what a kernel cannot contain
 yet, and `tests/kernels/DISAGREEMENTS.md` where the port and the original faial-subgroup
 differ.

@@ -48,6 +48,8 @@ STEPS = {
                "python3 gpu/tools/tamper.py | grep -vE '^[a-z0-9-]+ +rejected |^ +lie: '"),
     "example": ("host code and kernels together",
                 "python3 gpu/tools/check.py EX1 verifies gpu/examples/engine_slice.rs"),
+    "gate": ("every implementation of gpu/ops against its specification of gpu/spec",
+             "python3 gpu/tools/run_items.py gpu/ops/items.txt" + FAILED_ITEMS),
     "probes": ("what a device was seen to do (the records of gpu/probes), against the model",
                "python3 gpu/tools/probes.py check"),
     "reference": ("the reference itself, run again on every twin (needs faial-subgroup built)",
@@ -66,7 +68,7 @@ STEPS = {
                 "(cd source && cargo test -q --release -p verus_gpu_kernel --test erasure -- --ignored --nocapture 2>&1 "
                 "| grep -E '^[0-9]+ kernels, |^NOT SEEN|^test result: |FAILED|panicked|^error')"),
 }
-FAST = ["lint", "unit", "events", "kernels", "conform", "tamper", "example", "probes"]
+FAST = ["lint", "unit", "events", "kernels", "conform", "tamper", "example", "gate", "probes"]
 FULL = FAST + ["reference", "model", "pass", "erasure"]
 # (the step `quant` is in no tier: `gpu/x step quant` runs it)
 
@@ -74,10 +76,11 @@ FULL = FAST + ["reference", "model", "pass", "erasure"]
 
 RULES = [
     (r"\.md$", []),
-    (r"^source/(gpu_kernel|builtin_macros)/", ["unit", "events", "kernels", "conform", "tamper", "example", "erasure"]),
+    (r"^source/(gpu_kernel|builtin_macros)/", ["unit", "events", "kernels", "conform", "tamper", "example", "gate", "erasure"]),
     (r"^source/|^dependencies/|^tools/", FULL),
+    (r"^gpu/lib/host\.rs$|^gpu/spec/|^gpu/ops/", ["gate"]),
     (r"^gpu/lib/|^gpu/tools/(harness|check|run_items)\.py$|^gpu/trusted\.lock$",
-     ["kernels", "conform", "tamper", "example", "probes", "model"]),
+     ["kernels", "conform", "tamper", "example", "gate", "probes", "model"]),
     (r"^gpu/tests/kernels/", ["kernels", "conform", "erasure"]),
     (r"^gpu/tests/model/tensor_values/tj1_layout\.rs$", ["probes", "model"]),
     (r"^gpu/tests/model/", ["model"]),
@@ -110,8 +113,10 @@ def plan_self_test():
     assert plan(["gpu/tests/model/values/v1.rs"]) == ["lint", "model"]
     assert plan(["gpu/tests/kernels/values/rotate.rs"]) == ["lint", "kernels", "conform", "erasure"]
     assert plan(["source/gpu_kernel/src/infer.rs"]) == [
-        "lint", "unit", "events", "kernels", "conform", "tamper", "example", "erasure"]
-    assert plan(["gpu/lib/gpu.rs"]) == ["lint", "kernels", "conform", "tamper", "example", "probes", "model"]
+        "lint", "unit", "events", "kernels", "conform", "tamper", "example", "gate", "erasure"]
+    assert plan(["gpu/lib/gpu.rs"]) == ["lint", "kernels", "conform", "tamper", "example", "gate", "probes", "model"]
+    assert plan(["gpu/lib/host.rs"]) == ["lint", "gate"]
+    assert plan(["gpu/spec/scale.rs", "gpu/ops/items.txt"]) == ["lint", "gate"]
     assert plan(["gpu/probes/observed/bf16.txt"]) == ["lint", "probes"]
     assert plan(["gpu/tests/model/tensor_values/tj1_layout.rs"]) == ["lint", "probes", "model"]
     assert plan(["source/vir/src/warp_participation.rs"]) == FULL
@@ -175,19 +180,46 @@ def changed_paths(base):
 
 
 def find_items(what):
-    """(suite directory, id, expected, file) for an item ID or a file of an item."""
+    """(suite directory, id, expected, file, arguments for check.py) for an item ID or a file of an item."""
     sys.path.insert(0, TOOLS)
     import run_items
     hits = []
-    for suite in ("tests/model", "tests/kernels"):
+    for suite in ("tests/model", "tests/kernels", "ops"):
         d = os.path.join(HERE, suite)
         for l in run_items.read_items(os.path.join(d, "items.txt")):
             if l[0] != "item":
                 continue
             path = os.path.join(d, l[3])
             if what == l[1] or os.path.abspath(what) == path:
-                hits.append((d, l[1], l[2], l[3]))
+                hits.append((d, l[1], l[2], l[3], ["--spec", l[4]] if len(l) > 4 else []))
     return hits
+
+
+def gate(name, path, flags):
+    """Whether the implementation `path` meets the specification gpu/spec/NAME.rs: Verus on the root
+    of the gate, and the files that say what is asked as the maintainer accepted them."""
+    sys.path.insert(0, TOOLS)
+    import harness
+    import lint
+    if name not in harness.spec_names():
+        raise SystemExit("no specification `%s`; there are: %s" % (name, ", ".join(harness.spec_names()) or "none"))
+    if not os.path.isfile(path):
+        raise SystemExit("no file %s" % path)
+    code = subprocess.call([PY, os.path.join(TOOLS, "harness.py"), "--gate", name, path] + flags)
+    spec = "gpu/spec/%s.rs" % name
+    what = "%s, sha256 %s" % (spec, lint.sha256(spec)[:16])
+    if code != 0:
+        print("\nDOES NOT PASS: %s does not meet the specification `%s` (%s)" % (path, name, what))
+        return 1
+    moved = lint.check_trusted()
+    if moved:
+        for m in moved:
+            print("lint[trusted]: " + m)
+        print("\nNO VERDICT: Verus verifies %s against `%s` (%s), and a file that says what is asked, or a "
+              "trusted file, is not what the maintainer accepted (above)" % (path, name, what))
+        return 1
+    print("\nPASSES: %s meets the specification `%s` (%s, as accepted in gpu/trusted.lock)" % (path, name, what))
+    return 0
 
 
 COMMANDS = [
@@ -198,6 +230,7 @@ COMMANDS = [
     ("changed", "[--base REF] [--dry-run]", "the steps that the files changed since REF call for (default REF: origin/gpu)"),
     ("step", "NAME ...", "run steps by name"),
     ("check", "ID|FILE ... [verifies|rejected]", "check items by ID or file, with the reasons (an unregistered FILE needs the expectation)"),
+    ("gate", "NAME FILE.rs [verus flags]", "whether the implementation FILE meets the specification gpu/spec/NAME.rs"),
     ("explain", "ID|FILE ...", "all that Verus says about items, and about the expansion of a case in the kernel syntax"),
     ("model", "[-j N] [--only ID ...]", "the suite of kernels written against the model"),
     ("kernels", "[-j N] [--only ID ...]", "the suite of kernels in the kernel syntax"),
@@ -265,22 +298,26 @@ def main(argv):
         for what in [a for a in args if a not in ("verifies", "rejected")]:
             hits = find_items(what)
             if hits:
-                for d, ident, expected, rel in hits:
-                    code |= subprocess.call([PY, os.path.join(TOOLS, "check.py"), ident, expected, rel, "--verbose"], cwd=d)
+                for d, ident, expected, rel, more in hits:
+                    code |= subprocess.call([PY, os.path.join(TOOLS, "check.py"), ident, expected, rel, "--verbose"] + more, cwd=d)
             elif os.path.exists(what) and expect:
                 code |= subprocess.call([PY, os.path.join(TOOLS, "check.py"), "NEW", expect[0], os.path.abspath(what), "--verbose"])
             else:
                 raise SystemExit("%s is not the ID or the file of an item; for a new file say: gpu/x check FILE verifies|rejected" % what)
         return code
+    if cmd == "gate":
+        if len(args) < 2:
+            raise SystemExit("usage: gpu/x gate NAME FILE.rs [verus flags]     (NAME: a file of gpu/spec, without .rs)")
+        return gate(args[0], args[1], args[2:])
     if cmd == "explain":
         code = 0
         for what in args:
             hits = find_items(what)
             if not hits:
                 raise SystemExit("%s is not the ID or the file of an item" % what)
-            for d, ident, expected, rel in hits:
+            for d, ident, expected, rel, more in hits:
                 print("\n==== %s: %s, expected: %s" % (ident, rel, expected), flush=True)
-                code |= subprocess.call([PY, os.path.join(TOOLS, "check.py"), ident, expected, rel, "--verbose"], cwd=d)
+                code |= subprocess.call([PY, os.path.join(TOOLS, "check.py"), ident, expected, rel, "--verbose"] + more, cwd=d)
                 if not d.endswith(os.path.join("tests", "kernels")):
                     continue
                 # a case in the kernel syntax: in its expansion a line is a line of the proof

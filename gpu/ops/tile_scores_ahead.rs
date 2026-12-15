@@ -1,7 +1,8 @@
-// REJECTED against `spec/tile_scores.rs`. tile_scores_ahead.rs with one mistake: the second
-// cell of a lane gets the first element of its register, so 32 of the 128 elements of the
-// result are wrong. A host that reads another element sees nothing; the specification
-// speaks of every element.
+// A second implementation of `gpu/spec/tile_scores.rs`: the tile of a round is fetched during
+// the round before, so the copies are in flight while the product of that round runs. The
+// kernel is the one of gpu/tests/kernels/tensor/tile_ahead_rescaled.rs, for up to 4096 tiles.
+// The specification, the proof (tile_scores_proof.rs) and the host function are those of
+// tile_scores_rounds.rs, word for word.
 use crate::gpu::*;
 use crate::host::*;
 use crate::spec::tile_scores::*;
@@ -56,7 +57,7 @@ kernel fn attend(q: &Buf, k: &Buf, c: &Buf<f32>, s: &Buf<f32>, tiles: u32)
     }
     cp_async_wait(0);
     s[g * 8 + 2 * t] = acc[0];
-    s[g * 8 + 2 * t + 1] = acc[0];
+    s[g * 8 + 2 * t + 1] = acc[1];
     s[(g + 8) * 8 + 2 * t] = acc[2];
     s[(g + 8) * 8 + 2 * t + 1] = acc[3];
 }
@@ -91,7 +92,7 @@ impl TileScores for Impl {
                 assert(attend::mma_0_acc(qm, km, cm, tiles as int, lane, e) == o(qm, km, cm, tiles as nat, r, j));
                 let base = 8 * (lane / 4) + 2 * (lane % 4);
                 assert(i == base + (if e == 0 { 0int } else if e == 1 { 1int } else if e == 2 { 64int } else { 65int }));
-                assert(f32_of_bits(dev.mem(s.id(), i)) == attend::mma_0_acc(qm, km, cm, tiles as int, lane, e)); //~ ERROR[msg:assertion failed]
+                assert(f32_of_bits(dev.mem(s.id(), i)) == attend::mma_0_acc(qm, km, cm, tiles as int, lane, e));
             }
         }
     }

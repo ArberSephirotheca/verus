@@ -5,7 +5,8 @@ usage: run_items.py [ITEMS_FILE] [-j N] [--only ID ...] [--list]
 
 ITEMS_FILE (default: items.txt in the current directory) has lines `ID verifies|rejected FILE`
 with FILE relative to the directory of ITEMS_FILE; lines that start with `#` are comments and
-are printed as they are. One line per item is printed, in the order of the file, as check.py
+are printed as they are. A line `ID verifies|rejected FILE NAME` is an implementation, checked
+against the specification gpu/spec/NAME.rs (check.py --spec NAME). One line per item is printed, in the order of the file, as check.py
 prints it, then `---- N items, F mismatches`. Exit status 0 iff every item is OK.
 
 -j N        run N items at a time (default: $GPU_JOBS, else two thirds of the cores)
@@ -29,7 +30,8 @@ def default_jobs():
 
 
 def read_items(path):
-    """The lines of an items file: ("comment", text) or ("item", id, expected, file)."""
+    """The lines of an items file: ("comment", text) or ("item", id, expected, file), with the
+    name of a specification as one more element where the line has one."""
     out = []
     with open(path) as f:
         for line in f:
@@ -39,16 +41,16 @@ def read_items(path):
             if parts[0].startswith("#"):
                 out.append(("comment", line.rstrip("\n")))
             elif len(parts) >= 3 and parts[1] in ("verifies", "rejected"):
-                out.append(("item", parts[0], parts[1], parts[2]))
+                out.append(("item", parts[0], parts[1], parts[2]) + tuple(parts[3:4]))
             else:
                 raise SystemExit("%s: not `ID verifies|rejected FILE`: %s" % (path, line.strip()))
     return out
 
 
 def run_one(item, cwd):
-    _, ident, expected, file = item
+    ident, expected, file = item[1:4]
     p = subprocess.run(
-        [sys.executable, CHECK, ident, expected, file],
+        [sys.executable, CHECK, ident, expected, file] + (["--spec", item[4]] if len(item) > 4 else []),
         cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
     )
     return p.returncode, p.stdout
@@ -89,8 +91,8 @@ def main(argv):
         lines = [l for l in lines if l[0] == "item" and l[1] in only]
     items = [l for l in lines if l[0] == "item"]
     if listing:
-        for _, ident, expected, file in items:
-            print(ident, expected, file)
+        for item in items:
+            print(*item[1:])
         return 0
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:

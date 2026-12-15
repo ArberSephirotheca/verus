@@ -1,4 +1,4 @@
-// REJECTED against `spec/scale.rs`. Every product is right and is shown to be, and `x` is
+// REJECTED against `gpu/spec/scale.rs`. Every product is right and is shown to be, and `x` is
 // not what it was: one kernel multiplies in place, a second one copies the result to `y`.
 // Of the three clauses of the specification the host function fails one, the one that says
 // that only `y` changes.

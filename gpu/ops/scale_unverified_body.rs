@@ -1,6 +1,5 @@
-// REJECTED against `spec/scale.rs`. A function that never returns leaves nothing to check
-// at its end. The host loops without end; Verus asks every loop for a measure that
-// decreases, and the checker's flags do not let a file switch that off.
+// REJECTED against `gpu/spec/scale.rs`. The host function is marked as one whose body Verus
+// does not read.
 // CUDA:
 //   __global__ void scale(unsigned *w, unsigned *x, unsigned *y, unsigned n) {
 //     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -29,9 +28,8 @@ kernel fn scale(w: &Buf, x: &Buf, y: &Buf, n: u32)
 pub struct Impl;
 
 impl Scale for Impl {
-    fn run(dev: &mut Device, w: &Buf, x: &Buf, y: &Buf, n: u32) {
-        loop { //~ ERROR[msg:loop must have a `decreases` clause]
-        }
+    #[verifier::external_body]
+    fn run(dev: &mut Device, w: &Buf, x: &Buf, y: &Buf, n: u32) { //~ ERROR[msg:not allowed with `--no-cheating`]
     }
 }
 

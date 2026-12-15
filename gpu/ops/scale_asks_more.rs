@@ -1,4 +1,4 @@
-// REJECTED against `spec/scale.rs`. The implementation wants whole blocks only and says so
+// REJECTED against `gpu/spec/scale.rs`. The implementation wants whole blocks only and says so
 // in a `requires` of its own. What an implementation may assume is the specification's to
 // say: Verus refuses a `requires` on the method of an implementation.
 // CUDA:

@@ -1,4 +1,4 @@
-// An implementation of `spec/twice.rs` by ANY implementation of `spec/scale.rs`. The layer
+// An implementation of `gpu/spec/twice.rs` by ANY implementation of `gpu/spec/scale.rs`. The layer
 // launches no kernel of its own: it runs the operator twice, and what it shows it shows from
 // the operator's specification. Verus checks it once, for every operator that passes the
 // gate of `scale`; the last line picks the one this engine uses.

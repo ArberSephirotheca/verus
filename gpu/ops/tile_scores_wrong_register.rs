@@ -1,7 +1,7 @@
-// An implementation of `spec/tile_scores.rs`: every round fetches its tile with asynchronous
-// copies of 16 bytes, waits for them, and multiplies. The kernel is the one of
-// tests/kernels/tensor/tile_rounds_rescaled.rs, for up to 4096 tiles; the host function
-// shows every element of the result, for any contents of the buffers.
+// REJECTED against `gpu/spec/tile_scores.rs`. tile_scores_ahead.rs with one mistake: the second
+// cell of a lane gets the first element of its register, so 32 of the 128 elements of the
+// result are wrong. A host that reads another element sees nothing; the specification
+// speaks of every element.
 use crate::gpu::*;
 use crate::host::*;
 use crate::spec::tile_scores::*;
@@ -18,7 +18,7 @@ kernel fn attend(q: &Buf, k: &Buf, c: &Buf<f32>, s: &Buf<f32>, tiles: u32)
         block_dim() == 32,
         tiles >= 1,
         tiles <= 4096,
-        128 * tiles <= q.len(),
+        128 * (tiles + 1) <= q.len(),
         k.len() == 64,
         c.len() == 128,
         s.len() == 128,
@@ -30,9 +30,9 @@ kernel fn attend(q: &Buf, k: &Buf, c: &Buf<f32>, s: &Buf<f32>, tiles: u32)
     let mut acc = [c[g * 8 + 2 * t], c[g * 8 + 2 * t + 1], c[(g + 8) * 8 + 2 * t], c[(g + 8) * 8 + 2 * t + 1]];
     let mut m0: f32 = uint_as_float(0xff80_0000);
     let mut m1: f32 = uint_as_float(0xff80_0000);
+    cp_async16(&sq[4 * thread_idx()], &q[4 * thread_idx()]);
+    cp_async_commit();
     for r in 0..tiles {
-        cp_async16(&sq[4 * thread_idx()], &q[128 * r + 4 * thread_idx()]);
-        cp_async_commit();
         cp_async_wait(0);
         sync_threads();
         let a = [sq[g * 8 + t], sq[(g + 8) * 8 + t], sq[g * 8 + t + 4], sq[(g + 8) * 8 + t + 4]];
@@ -51,9 +51,12 @@ kernel fn attend(q: &Buf, k: &Buf, c: &Buf<f32>, s: &Buf<f32>, tiles: u32)
         let f1 = (p1 - m1).exp2();
         acc = [acc[0] * f0, acc[1] * f0, acc[2] * f1, acc[3] * f1];
         sync_threads();
+        cp_async16(&sq[4 * thread_idx()], &q[128 * (r + 1) + 4 * thread_idx()]);
+        cp_async_commit();
     }
+    cp_async_wait(0);
     s[g * 8 + 2 * t] = acc[0];
-    s[g * 8 + 2 * t + 1] = acc[1];
+    s[g * 8 + 2 * t + 1] = acc[0];
     s[(g + 8) * 8 + 2 * t] = acc[2];
     s[(g + 8) * 8 + 2 * t + 1] = acc[3];
 }
@@ -88,7 +91,7 @@ impl TileScores for Impl {
                 assert(attend::mma_0_acc(qm, km, cm, tiles as int, lane, e) == o(qm, km, cm, tiles as nat, r, j));
                 let base = 8 * (lane / 4) + 2 * (lane % 4);
                 assert(i == base + (if e == 0 { 0int } else if e == 1 { 1int } else if e == 2 { 64int } else { 65int }));
-                assert(f32_of_bits(dev.mem(s.id(), i)) == attend::mma_0_acc(qm, km, cm, tiles as int, lane, e));
+                assert(f32_of_bits(dev.mem(s.id(), i)) == attend::mma_0_acc(qm, km, cm, tiles as int, lane, e)); //~ ERROR[msg:assertion failed]
             }
         }
     }

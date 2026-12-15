@@ -1,4 +1,5 @@
-// REJECTED against `spec/scale.rs`. The host launches no kernel and assumes the result.
+// REJECTED against `gpu/spec/scale.rs`. The implementation of the trait is marked as outside
+// of what Verus reads.
 // CUDA:
 //   __global__ void scale(unsigned *w, unsigned *x, unsigned *y, unsigned n) {
 //     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -26,11 +27,9 @@ kernel fn scale(w: &Buf, x: &Buf, y: &Buf, n: u32)
 
 pub struct Impl;
 
-impl Scale for Impl {
+#[verifier::external]
+impl Scale for Impl { //~ ERROR[pass]
     fn run(dev: &mut Device, w: &Buf, x: &Buf, y: &Buf, n: u32) {
-        proof {
-            assume(false); //~ ERROR[msg:not allowed with `--no-cheating`]
-        }
     }
 }
 

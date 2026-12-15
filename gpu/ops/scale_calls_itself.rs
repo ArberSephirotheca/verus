@@ -1,6 +1,5 @@
-// REJECTED against `spec/scale.rs`. The file declares a trait of its own with the name of
-// the specification's and a contract that says nothing, and implements that one. The gate
-// names the trait of the specification.
+// REJECTED against `gpu/spec/scale.rs`. The host function calls itself and never does the work.
+// Verus asks a function that calls itself for a measure that decreases.
 // CUDA:
 //   __global__ void scale(unsigned *w, unsigned *x, unsigned *y, unsigned n) {
 //     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -8,6 +7,7 @@
 //   }
 use crate::gpu::*;
 use crate::host::*;
+use crate::spec::scale::*;
 use vstd::prelude::*;
 
 verus! {
@@ -25,14 +25,11 @@ kernel fn scale(w: &Buf, x: &Buf, y: &Buf, n: u32)
     }
 }
 
-pub trait Scale {
-    fn run(dev: &mut Device, w: &Buf, x: &Buf, y: &Buf, n: u32);
-}
-
-pub struct Impl; //~ ERROR[msg:the trait bound]
+pub struct Impl;
 
 impl Scale for Impl {
-    fn run(dev: &mut Device, w: &Buf, x: &Buf, y: &Buf, n: u32) {
+    fn run(dev: &mut Device, w: &Buf, x: &Buf, y: &Buf, n: u32) { //~ ERROR[msg:recursive function must have a `decreases` clause]
+        Self::run(dev, w, x, y, n);
     }
 }
 

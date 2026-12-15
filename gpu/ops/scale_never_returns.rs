@@ -1,5 +1,6 @@
-// REJECTED against `spec/scale.rs`. The host launches the blocks that `n` fills completely
-// and forgets the last, partly filled one: the cells of that block are not written.
+// REJECTED against `gpu/spec/scale.rs`. A function that never returns leaves nothing to check
+// at its end. The host loops without end; Verus asks every loop for a measure that
+// decreases, and the checker's flags do not let a file switch that off.
 // CUDA:
 //   __global__ void scale(unsigned *w, unsigned *x, unsigned *y, unsigned n) {
 //     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -28,15 +29,9 @@ kernel fn scale(w: &Buf, x: &Buf, y: &Buf, n: u32)
 pub struct Impl;
 
 impl Scale for Impl {
-    fn run(dev: &mut Device, w: &Buf, x: &Buf, y: &Buf, n: u32) { //~ ERROR[postcondition]
-        if n == 0 {
-            return;
+    fn run(dev: &mut Device, w: &Buf, x: &Buf, y: &Buf, n: u32) {
+        loop { //~ ERROR[msg:loop must have a `decreases` clause]
         }
-        let grid: u32 = n / 256;
-        if grid == 0 {
-            return;
-        }
-        scale::launch(dev, grid, 256, w, x, y, n);
     }
 }
 

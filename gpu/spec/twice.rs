@@ -1,5 +1,5 @@
 //! SPECIFICATION. `y[i] = w[i] * (w[i] * x[i])` for the first `n` cells: the operator of
-//! `scale.rs` twice, with a buffer `t` for the products in between.
+//! `gpu/spec/scale.rs` twice, with a buffer `t` for the products in between.
 use crate::gpu::*;
 use crate::host::*;
 use crate::spec::scale::wmul;

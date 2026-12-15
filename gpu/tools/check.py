@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check one benchmark item with the complete checker and decide OK / MISMATCH.
 
-usage: check.py ID EXPECTED FILE [--verbose]        EXPECTED is 'verifies' or 'rejected'
+usage: check.py ID EXPECTED FILE [--spec NAME] [--verbose]     EXPECTED is 'verifies' or 'rejected'
 
 The complete checker is ONE tool: Verus with the participation pass (this repository's
 Verus), run as `verus --no-cheating --no-external-by-default` on the crate root
@@ -26,6 +26,12 @@ postcondition" / "invariants opened by caller" carries a comment `// OBL[short-n
 So the obligation printed is the one Verus blamed, not one this script guessed. Other tags:
     msg:TEXT   any Verus/rustc error whose message contains TEXT
     pass       an error of the participation pass (`lint` is accepted as an old name for it)
+
+With `--spec NAME`, FILE is an implementation and the root is the root of the gate (harness.py):
+FILE is measured against the specification gpu/spec/NAME.rs. An error that is not located in
+the implementation's files (the gate's own line, when `Impl` does not implement the trait; the
+expansion of a macro of the standard library, such as `panic!`) is blamed at the line of FILE
+that declares `Impl`, or at its first line.
 """
 import json
 import os
@@ -123,9 +129,9 @@ class Sources:
         return expected, optional
 
 
-def run_verus(path, src):
+def run_verus(path, src, spec=None):
     work = harness.tmp_dir("vir-")
-    root = harness.make_root(path, work)
+    root = harness.make_root(path, work, spec)
     cmd = [harness.VERUS] + harness.BASE_FLAGS + ["--multiple-errors", "20", "--error-format=json"]
     cmd += os.environ.get("VERUS_EXTRA", "").split()
     cmd.append(root)
@@ -192,6 +198,19 @@ def run_verus(path, src):
     return ok, summary, found, vir, text, p.returncode
 
 
+IMPL = re.compile(r"\b(struct|type|enum)\s+Impl\b")
+
+
+def at_impl(src, f):
+    """(the gate) Where an error outside the implementation's files is blamed: the line of `Impl`."""
+    file, line, short, tag, where = f
+    if file is not None:
+        return f
+    line = next((no for no, l in enumerate(src.lines(src.main), 1) if IMPL.search(l)), 1)
+    origin = "the gate" if where.startswith(harness.CRATE + ".rs:") else "from " + where
+    return (src.main, line, short, tag, "%s:%d (%s)" % (src.main, line, origin))
+
+
 def locate_lint(src, file, line, msg):
     """Rule X has no source position in the VIR: blame the unique `fn NAME` line if there is one."""
     if line:
@@ -215,13 +234,16 @@ def matches(exp_tag, f):
 def main():
     ident, expect, path = sys.argv[1], sys.argv[2], sys.argv[3]
     verbose = "--verbose" in sys.argv
+    spec = sys.argv[sys.argv.index("--spec") + 1] if "--spec" in sys.argv else None
     src = Sources(path)
     expected, optional = src.markers()
 
-    v_ok, summary, found, vir, raw, rc = run_verus(path, src)
-    problems = list(found)
+    v_ok, summary, found, vir, raw, rc = run_verus(path, src, spec)
+    problems = [at_impl(src, f) for f in found] if spec else list(found)
 
     layers = "verus=%s" % ("verifies" if v_ok else "REJECTS")
+    if spec:
+        layers += " spec=" + spec
     accepted = v_ok
     observed = "verifies" if accepted else "rejected"
     ok = observed == expect

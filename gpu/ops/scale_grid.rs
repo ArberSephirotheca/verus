@@ -1,4 +1,4 @@
-// An implementation of `spec/scale.rs`: one thread for each cell, on as many blocks of 256
+// An implementation of `gpu/spec/scale.rs`: one thread for each cell, on as many blocks of 256
 // threads as the cells need; a thread beyond `n` does nothing.
 // CUDA:
 //   __global__ void scale(unsigned *w, unsigned *x, unsigned *y, unsigned n) {

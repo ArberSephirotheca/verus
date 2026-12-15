@@ -1,4 +1,4 @@
-// REJECTED against `spec/twice.rs`. The layer runs the operator once, into `y`: one factor
+// REJECTED against `gpu/spec/twice.rs`. The layer runs the operator once, into `y`: one factor
 // is missing from every element.
 use crate::gpu::*;
 use crate::host::*;

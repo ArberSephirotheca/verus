@@ -1,5 +1,5 @@
-// REJECTED against `spec/scale.rs`. The host function stops the program instead of
-// returning. Verus asks for a proof that a panic is not reached.
+// REJECTED against `gpu/spec/scale.rs`. The assumption is in a module the file declares, behind
+// an attribute that marks it as trusted.
 // CUDA:
 //   __global__ void scale(unsigned *w, unsigned *x, unsigned *y, unsigned n) {
 //     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -25,11 +25,23 @@ kernel fn scale(w: &Buf, x: &Buf, y: &Buf, n: u32)
     }
 }
 
-pub struct Impl; //~ ERROR[precondition]
+pub struct Impl;
+
+#[verus::trusted] //~ ERROR[msg:cannot be marked trusted]
+mod quiet {
+    use vstd::prelude::*;
+    verus! {
+    pub proof fn anything()
+        ensures false,
+    {
+        admit();
+    }
+    }
+}
 
 impl Scale for Impl {
     fn run(dev: &mut Device, w: &Buf, x: &Buf, y: &Buf, n: u32) {
-        panic!("not today");
+        proof { quiet::anything(); }
     }
 }
 

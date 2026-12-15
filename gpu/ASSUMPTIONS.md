@@ -77,6 +77,26 @@ reference execution; it has not been checked against the mechanised development.
 `--no-verify` skips the pass, and the flags that select modules or functions skip its
 per-function rules for what they do not select.
 
+## What is asked: specifications and the gate
+
+`gpu/x gate NAME FILE` says that an implementation meets the specification `spec/NAME.rs`.
+It rests on the root that `tools/harness.py` writes for it (the header of that file says
+what each line buys) and on the profile above. A specification and the definitions it is
+written with (`lib/host.rs`) are verified, not trusted: nothing in them is assumed. They
+are pinned in `trusted.lock` all the same, because they are what is asked.
+
+- Whether a specification asks for the right thing is its reader's judgement. The lock
+  makes a change to a specification visible. A change of the file together with its line
+  in the lock is stopped by review and by nothing else, as for the trusted files; the
+  verdict of the gate prints the hash of the specification it measured against.
+- Over floats a specification fixes which operations of the device are applied to which
+  values in which order: the model gives them names, not numbers. An implementation that
+  orders them otherwise does not meet it, whatever bits a device would give.
+- A specification says nothing about time or memory.
+- The kernels of `ops/` are expanded and verified like any kernel, the erasure check
+  included. They are not cases of `tests/kernels`: they are not compared with the
+  reference and not held to the quantifier budget.
+
 ## Seen on one device
 
 `gpu/x probe` runs the programs of `probes/` on the device of the machine and records what
@@ -148,7 +168,7 @@ the clauses of the launch contract. A clause that the author wrote (`requires`,
 the two statements. A host is verified against the restated one (`gpu/x expand` shows it), so
 what Verus proves of a host holds of the expansion whatever the author meant.
 
-Comments cite the decisions behind the model and the kernel syntax as RFC 0001 to 0014. An RFC
+Comments cite the decisions behind the model and the kernel syntax as RFC 0001 to 0016. An RFC
 is in `rfcs/` while it is a decision that is not yet code. When all of it is built it is
 deleted: the code, the cases and this file say what holds, and the text is in the history
 of this branch (`git log --diff-filter=D --name-only -- gpu/rfcs`).

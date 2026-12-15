@@ -1,5 +1,5 @@
 // The proof that a kernel `attend` of the file that loads this one leaves the matrix of
-// `spec/tile_scores.rs` in the registers of its lanes. It names the kernel only by what the
+// `gpu/spec/tile_scores.rs` in the registers of its lanes. It names the kernel only by what the
 // kernel syntax generates for it (`attend::mma_0_acc`, `attend::m0_at`, `attend::shfl_N` and
 // their lemmas), so the same text serves a kernel that fetches a tile in the round that
 // uses it and one that fetches it a round ahead.

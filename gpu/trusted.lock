@@ -2,9 +2,16 @@
 # `gpu/x lint` fails when a file differs from its line. A change to one of them is the
 # maintainer's to accept (an RFC under gpu/rfcs/ with a copy under gpu/proto/ and the items
 # that check it); after that: gpu/x trusted --accept "RFC NNNN, DATE" [FILE ...]
+# Listed as well, and verified, not trusted: the files that say what is asked, that is every
+# specification (gpu/spec/*.rs) and the definitions they are written with (gpu/lib/host.rs).
+# They are the maintainer's to change in the same way.
 # Also trusted and not listed here: upstream Verus, rustc, Z3, and the changes this branch
 # makes to upstream files (gpu/ci/upstream-files.txt).
 d04a4eb37bfe7c046a31039e7a3c189b45546d5495ced81150d1440bca24644e  gpu/lib/gpu.rs  RFC 0014 (zero fill and copies of 16 bytes), 2026-12-11
-2e3db7bb4c11763a3d4748918acba65a295dd60e8a470256e0fd6e10881edaf4  gpu/tools/harness.py  the kernel profile as of 2026-11-29 (RFC 0001)
+fdc7815acd0e0c3f1ea67c49a265b515b741096061f94c7bfee8979cf4ec7765  gpu/tools/harness.py  RFC 0016 (the root of the gate), 2026-12-14
 1c91f9ac434c32dc5ae455efec24a6f2c066ae739dd8a66fd7d4e167816e2d22  source/vir/src/warp_participation.rs  rebase onto upstream 6b7d8968, 2026-12-05: a call has a list of destinations
 9601ebbdf137d075a87c4d19c066a5f23d23a46f21f99d18aad4a7a515f753bd  source/gpu_kernel/src/erase.rs  the erasure check as built 2026-12-13, accepted into the lock 2026-12-14
+f4e9e35391f849d9fb1fd40402848e8ae9d053d556e400b0dbc8ac314904eb47  gpu/lib/host.rs  RFC 0016, 2026-12-14: definitions for host code, verified and not trusted
+31e0a4cc69a9deaa857c0869de6d772b46776457460439fa4fab8f88cd2e8960  gpu/spec/scale.rs  RFC 0016, 2026-12-14: a specification, verified and not trusted
+ce8ea7ef806cc294a431bc083fef0652375fdb2be2e0a804dd979cfb190cc0db  gpu/spec/twice.rs  RFC 0016, 2026-12-14: a specification, verified and not trusted
+80126e8b833c8f5927978b6a99ac25a9db27aaea348d0c2843e7f9f4c38e46bf  gpu/spec/tile_scores.rs  RFC 0016, 2026-12-14: a specification, verified and not trusted
