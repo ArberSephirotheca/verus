@@ -2613,7 +2613,7 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
             // the lemma is about one iteration, at its place in the schedule of the warp
             "requires0int<=v<4int,pos==((2int*(vasint))+1int),".to_string(),
             // which iteration a position of the schedule belongs to
-            "letv__:int=0int+((posasint)-1int)/2int;(1int<=(posasint)&&((posasint)-1int)%2int==0&&v__<4int)==>v==Self::mma_0_word(".to_string(),
+            "letv__:int=0int+(posasint)/2int;((posasint)%2int==1&&0int<=v__&&v__<4int)==>v==Self::mma_0_word(".to_string(),
             // the loop keeps the register, and the instruction is given the iteration
             "d@[0]==(Self::mma_0_acc(".to_string(),
             "d@[3]==(Self::mma_0_acc(".to_string(),
@@ -2662,20 +2662,24 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         // register is then what the iteration before left (RFC 0015, stage 3)
         assert_eq!(looped("", "", "for i in 0..4", "d = mma_bf16(d, a, b); d[0] = 0.0;"), yes);
         assert_eq!(looped("", "", "for i in 0..4", "d = mma_bf16(d, a, b); d = acc;"), yes);
-        // not: the body changes the register before the instruction of the iteration
+        // or before it: what the instruction takes is then made of what the register holds at
+        // the head of the iteration, in the register or on the way to it
+        for body in [
+            "d[0] = d[0] * 0.5; d = mma_bf16(d, a, b);",
+            "if t < 2 { d[0] = d[0] * 0.5; } d = mma_bf16(d, a, b);",
+            "d = mma_bf16([d[0] * 0.5, d[1], d[2], d[3]], a, b);",
+            "let e = [d[0] * 0.5, d[1], d[2], d[3]]; d = mma_bf16(e, a, b);",
+            // and so may its A be
+            "let a2 = [float_as_uint(d[0]), a[1], a[2], a[3]]; d = mma_bf16(d, a2, b);",
+        ] {
+            assert_eq!(looped("", "", "for i in 0..4", body), yes, "{}", body);
+        }
         let no = |r: Option<Vec<(bool, bool)>>| r.is_none() || r == Some(vec![(false, false)]);
-        assert!(no(looped("", "", "for i in 0..4", "d[0] = 0.0; d = mma_bf16(d, a, b);")));
         // not: the instruction is in a loop inside the loop (under a condition in the loop
         // it is not accepted at all: the iterations then differ in their collectives)
         assert!(no(looped("", "", "for i in 0..4", "for j in 0..2 { d = mma_bf16(d, a, b); }")));
-        // not: its C is another register, or its A depends on the register
+        // not: its C is another register
         assert!(no(looped("", "", "for i in 0..4", "d = mma_bf16(acc, a, b);")));
-        assert!(no(looped(
-            "",
-            "",
-            "for i in 0..4",
-            "let a2 = [float_as_uint(d[0]), a[1], a[2], a[3]]; d = mma_bf16(d, a2, b);"
-        )));
         // not: what the register holds before the loop is not known
         assert!(no(found(
             ", n: u32",
@@ -2770,8 +2774,8 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
             found("let mut s0 = [0.0; 4]; for j in 0..2 { s0 = mma_bf16([0.0; 4], a, b2); }", ""),
             None
         );
-        // not in a loop that carries locals: the register is changed after its instruction
-        assert_eq!(found("let s0 = mma_bf16([0.0; 4], a, b2);", "d[0] = d[0] * 0.5;"), None);
+        // so in a loop that carries locals: the register is changed after its instruction
+        assert_eq!(found("let s0 = mma_bf16([0.0; 4], a, b2);", "d[0] = d[0] * 0.5;"), yes);
         // and what such an instruction returns is not known after the loop
         let a = analysed(&tile(
             "",
@@ -2817,7 +2821,7 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
             // the functions of the loop are folded, and one group by their ranks
             format!("#[verifier::opaque]pubopenspecfnmma_0_acc({sig}v__:int,tid__:nat,e__:nat)->f32decreasesv__-0int,0int"),
             format!("#[verifier::opaque]pubopenspecfnmma_0_frag({sig}v__:int,tid__:nat,e__:nat)->f32"),
-            format!("specfnmma_0_d({sig}v__:int,warp__:nat,r__:int,j__:int)->f32decreasesv__-0int,2int"),
+            format!("specfnmma_0_d({sig}v__:int,warp__:nat,r__:int,j__:int)->f32decreasesv__-0int,5int"),
             // by elements: what the round before left
             "elseife__==0{fmul((Self::mma_0_frag(".to_string(),
             // the lemmas that unfold a round, and the fragment as the device's function
@@ -2825,7 +2829,7 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
             format!("pubprooffnmma_0_frag_d({sig}v__:int,tid__:nat,e__:nat)"),
             format!("pubprooffnmma_0_frag_is({sig}v__:int,tid__:nat,e__:nat)"),
             "ensuresSelf::mma_0_frag(q,kt,c,v__,tid__,e__)==mma_bf16_elem(mma_row(tid__%32,e__),mma_col(tid__%32,e__),".to_string(),
-            // in the body: before the loop, and at the end of a round
+            // in the body: before the loop, and at the head of a round
             "Self::mma_0_acc_is(|i__:int|(th__@.launch.run.grid().stable(self.q.id(),i__)),".to_string(),
             // at the instruction the result is the fragment
             "Self::mma_0_frag_d(".to_string(),
@@ -2904,6 +2908,91 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         }
     }
 
+    /// The round of a head of attention in small: the scores, their maximum, the register
+    /// rescaled to it, and weights relative to it as the A of the product.
+    fn rescaled_round() -> String {
+        tile(
+            ", n: u32",
+            "let mut d = acc;
+             let mut m: f32 = 0.0;
+             for i in 0..n {
+                 let b2 = [kt[i * 64 + g * 8 + t], kt[i * 64 + g * 8 + t + 4]];
+                 let s0 = mma_bf16([0.0; 4], a, b2);
+                 let w = s0[0].max(s0[1]);
+                 let p = m;
+                 m = m.max(w.max(shfl_xor(w, 1)));
+                 let f = (p - m).exp2();
+                 d = [d[0] * f, d[1] * f, d[2], d[3]];
+                 let a2 = [float_as_uint(s0[0] - m), a[1], a[2], a[3]];
+                 d = mma_bf16(d, a2, b);
+             }
+             s[g * 8 + 2 * t] = d[0];",
+        )
+    }
+
+    #[test]
+    fn what_a_product_of_a_round_takes_may_be_made_of_what_the_loop_carries() {
+        let src = rescaled_round();
+        let a = analysed(&src);
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let system = plan.carried.as_ref().expect("the loop carries the float and the register");
+        assert_eq!(system.locals.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["m"]);
+        assert_eq!(system.accs, vec![1]);
+        // the scores are values of the round, outside the recursion
+        assert!(plan.mmas[0].in_loop.is_some() && plan.mmas[0].acc.is_none());
+        // the register as the product takes it: what it holds at the head of the round by
+        // the factor; and the product's A is made of the maximum of the round
+        let acc = plan.mmas[1].acc.as_ref().expect("the register is a function of the round");
+        assert!(acc.linked);
+        let taken = acc.taken.as_ref().expect("the round changes it before the product");
+        assert!(
+            text(&a, &taken[0]).starts_with("fmul((Self::mma_1_acc("),
+            "{}",
+            text(&a, &taken[0])
+        );
+        assert!(text(&a, &taken[2]).starts_with("(Self::mma_1_acc("), "{}", text(&a, &taken[2]));
+        // in the order of the round: the shuffle of the maximum is before the product
+        assert_eq!(system.shuffles.len(), 1);
+        assert!(acc.rank.0 < system.shuffles[0].rank && system.shuffles[0].rank < acc.rank.1);
+        // the last value of the maximum has the name of the maximum of the next round
+        let words = plan.mmas[1].words.as_ref().expect("what the lanes supply is stated");
+        assert!(!text(&a, &words[0]).contains(" + 1int)"), "{}", text(&a, &words[0]));
+        assert!(
+            text(&a, &system.named(&words[0])).contains(" + 1int), "),
+            "{}",
+            text(&a, &system.named(&words[0]))
+        );
+        let (out, errors) = expansion(&src);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let out = squeezed(&out);
+        let (p, q) = ("q:spec_fn(int)->u32,", "kt:spec_fn(int)->u32,");
+        let round = format!("({p}{q}c:spec_fn(int)->u32,v__:int,");
+        for part in [
+            // what the product takes: functions of the recursion, folded
+            format!(
+                "#[verifier::opaque]pubopenspecfnmma_1_ab{round}tid__:nat,slot__:nat)->u32decreasesv__-0int,3int"
+            ),
+            format!(
+                "#[verifier::opaque]pubopenspecfnmma_1_held{round}tid__:nat,e__:nat)->f32decreasesv__-0int,4int"
+            ),
+            format!(
+                "#[verifier::opaque]pubopenspecfnmma_1_row{round}warp__:nat,r__:int)->Seq<u32>decreasesv__-0int,5int"
+            ),
+            // (the elements of A are not in it: a proof names them)
+            format!("pubopenspecfnmma_1_a{round}warp__:nat,r__:int,k__:int)->u32{{"),
+            // the lemmas that say what they are, from the first round on
+            format!("pubprooffnmma_1_ab_is{round}tid__:nat)ensuresv__>=0int==>Self::mma_1_ab("),
+            format!("pubprooffnmma_1_held_is{round}tid__:nat)ensuresv__>=0int==>Self::mma_1_held("),
+            format!("pubprooffnmma_1_row_is{round}warp__:nat,r__:int)"),
+            // the C of the device's function is the register as the product takes it
+            "Self::mma_1_held(q,kt,c,v__,tid__,e__))".to_string(),
+        ] {
+            assert!(out.contains(&part), "{} is not in {}", part, out);
+        }
+        // what the locals hold is said once, at the head of the round
+        assert_eq!(out.matches("Self::shfl_is(").count(), 1);
+    }
+
     #[test]
     fn what_a_loop_does_not_carry() {
         let carried = |requires: &str, params: &str, body: &str| {
@@ -2963,7 +3052,7 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
             }",
         );
         assert!(a.inferred.values.is_err());
-        // a register is carried when its product takes it as it was at the head of the round
+        // a register is carried when a product of the round accumulates into it
         let registers = |rest: &str| {
             let a = analysed(&tile("", rest));
             let plan = a.inferred.values.as_ref().ok()?;
@@ -2975,7 +3064,8 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         };
         assert_eq!(looped("d = mma_bf16(d, a, b); d[0] = d[0] * 0.5;"), Some(1));
         assert_eq!(looped("d = mma_bf16(d, a, b); if t < 2 { d[0] = d[0] * 0.5; }"), Some(1));
-        assert_ne!(looped("d[0] = d[0] * 0.5; d = mma_bf16(d, a, b);"), Some(1));
+        assert_eq!(looped("d[0] = d[0] * 0.5; d = mma_bf16(d, a, b);"), Some(1));
+        // not: the product is given to a local of the round first
         assert_ne!(
             looped("let x = mma_bf16(d, a, b); d = [x[0] * 0.5, x[1], x[2], x[3]];"),
             Some(1)

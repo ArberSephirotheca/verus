@@ -1316,7 +1316,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             for item in sig.items(words, m.acc.as_ref(), line) {
                 let f = format_ident!("{}", sig.item(item.what));
                 let last: TokenStream = item.last.parse().expect("parameters");
-                let ty = format_ident!("{}", item.ty);
+                let ty: TokenStream = item.ty.parse().expect("a type");
                 let decreases: TokenStream = match &item.decreases {
                     Some(d) => format!("decreases {}", d).parse().expect("what decreases"),
                     None => TokenStream::new(),
@@ -1374,7 +1374,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                     "mma_d(l.run, warp, {pos}, r, j) == Self::{}({prefix}warp, r, j)",
                     sig.item("d")
                 ));
-                let proof = em.parse(&sig.kept_proof(&prefix, &pos, false));
+                let proof = em.parse(&sig.kept_proof(&prefix, &pos, None));
                 mma_fns.push(quote! {
                     #[doc = #doc]
                     pub proof fn #kept(&self, l: Launch, warp: nat, r: int, j: int)
@@ -1404,11 +1404,21 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                 var: &of_v,
                 param_prefix: "self.",
             };
-            let first = sym::verus(&m.pos.subst(binder, lo), &names);
+            // The position is `rest + step * (v - lo + skipped) + offset`: the iteration and the
+            // place in it are the quotient and the remainder of one division, the same for
+            // every instruction of the loop. (With a division for each, the body of a loop
+            // with three instructions and eight shuffles took 11.2 units of the solver on
+            // average over 72 seeds and 27.4 at most; so, 9.4 and 16.7.)
             let step = sym::var_coeff(&m.pos, binder).unwrap_or(1);
+            let first = m.pos.subst(binder, lo);
+            let constant = sym::polynomial(&first).map_or(0, |(k, _)| k);
+            let (skipped, offset) = (constant.div_euclid(step), constant.rem_euclid(step));
+            let place_in = match sym::sub(first, sym::int(constant)) {
+                rest if rest.as_int() == Some(0) => "(pos as int)".to_string(),
+                rest => format!("((pos as int) - {})", sym::verus(&rest, &names)),
+            };
+            let skipped = if skipped == 0 { String::new() } else { format!(" - {}int", skipped) };
             let (lo, end) = (sym::verus(lo, &names), sym::verus(end, &names));
-            // (a register that the loop carries: its function is folded)
-            let carries = m.acc.as_ref().filter(|acc| acc.next.is_some());
             let range = em.parse(&format!("{lo} <= v < {end}"));
             let place = em.parse(&format!("pos == {}", sym::verus(&m.pos, &at_v)));
             let all = em.parse(
@@ -1418,8 +1428,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                 "mma_d(l.run, warp, pos, r, j) == Self::{}({prefix}v, warp, r, j)",
                 sig.item("d")
             ));
-            let proof =
-                em.parse(&sig.kept_proof(&format!("{prefix}v, "), "pos", carries.is_some()));
+            let proof = em.parse(&sig.kept_proof(&format!("{prefix}v, "), "pos", m.acc.as_ref()));
             mma_fns.push(quote! {
                 #[doc = #doc]
                 pub proof fn #kept(&self, l: Launch, v: int, pos: nat, warp: nat, r: int, j: int)
@@ -1439,7 +1448,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             // it is folded, and `mma_K_acc` reaches it through the recursion.
             // (what every lane supplies there: the position says which iteration it is)
             said.push(format!(
-                "({{ let v__: int = {lo} + ((pos as int) - {first}) / {step}int; ({first} <= (pos as int) && ((pos as int) - {first}) % {step}int == 0 && v__ < {end}{also}) ==> v == Self::{}({prefix}v__, warp * 32 + lane, slot) }})",
+                "({{ let v__: int = {lo} + {place_in} / {step}int{skipped}; ({place_in} % {step}int == {offset} && {lo} <= v__ && v__ < {end}{also}) ==> v == Self::{}({prefix}v__, warp * 32 + lane, slot) }})",
                 sig.item("word")
             ));
             // (an instruction that accumulates into no register: nothing goes to the next
@@ -1447,7 +1456,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             let Some(acc) = &m.acc else { continue };
             if let (Some(_), Some(c)) = (&acc.next, &plan.carried) {
                 // (a register that the loop carries: what it holds next is by `mma_K_acc_is`)
-                for l in sig.acc_lemmas(acc, c) {
+                for l in sig.acc_lemmas(words, acc, c) {
                     mma_fns.push(lemma_tokens(&mut em, &params, &l));
                 }
                 continue;

@@ -18,8 +18,10 @@ without a target of its own written by hand (cases `KM31`, `KM38` to `KM40`). St
 its target (`TL4`, with the rejected variants `TLN5` to `TLN7`); the maintainer answered
 its three decisions as recommended (2026-12-13), and it is built: cases `KM41` to `KM46`
 and `KFP22` to `KFP24`, and `KM16` is followed where it was not. Again nothing changed in
-the trusted model and no syntax was added. "What is built" under stage 3 says how, what is
-not followed, and where it differs from the target.
+the trusted model and no syntax was added. Since then (2026-12-15) the operands of a
+round's product may be made of what the loop carries, which is the kernel's whole round
+(`KM49` to `KM52`). "What is built" under stage 3 says how, what is not followed, and where
+it differs from the target.
 
 ## The kernel
 
@@ -587,9 +589,13 @@ something.
 
 - A float that the loop assigns and that holds a known value before the loop. A float that
   an invariant of the author states (`local == e`) stays the author's.
-- A register that one statement of the loop, `r = mma_bf16(r, a, b);`, takes as its C as
-  the round found it. After the statement the round may assign the register, or elements
-  of it, also under a condition. A and B do not depend on what the loop carries.
+- A register that one statement of the loop, `r = mma_bf16(c, a, b);`, accumulates into,
+  where `c` is the register or is made of it. The round may assign the register, or
+  elements of it, before the statement and after it, also under a condition: `c` may be
+  what was accumulated so far, rescaled. A and B may be made of what the loop carries and
+  of what the shuffles of the round give: the weights of a round relative to the maximum
+  that the round has found. (As first built, the round could assign the register only
+  after its product, and A and B were values of the round alone.)
 
 The body is walked with every such local holding its function of the round, and what the
 local holds where the walk ends is the function of the next round. A local of which the
@@ -614,9 +620,11 @@ Without such a clause the kernel is checked as before and its values are not fol
 
 **In the body.** The loop has `local == K::local_at(.., r, tid)` for every float as an
 invariant, and the four elements of every register. The lemmas that unfold a round are
-called before the loop and at the end of a round, and at the end of every stretch where the
-round is verified in stretches. At the product the result is shown to be the lane's
-fragment (`mma_N_frag_d`), where an accumulator of RFC 0012 has `mma_N_carried`.
+called before the loop and at the head of a round, and at the start of every stretch where
+the round is verified in stretches. Before a product whose operands are made of what the
+loop carries, two more say what the thread supplies (`mma_N_ab_is`, `mma_N_held_is`). At the
+product the result is shown to be the lane's fragment (`mma_N_frag_d`), where an accumulator
+of RFC 0012 has `mma_N_carried`.
 
 **The cases.**
 
@@ -640,6 +648,18 @@ fragment (`mma_N_frag_d`), where an accumulator of RFC 0012 has `mma_N_carried`.
   case cannot make the expansion lie. The experiment `shuffle-states-another-lane` of
   `gpu/tools/tamper.py` does it to `KFP23`, so that the host's wrong claim would hold, and
   is rejected by `operand-inv`.
+- `KM49` is the whole round of the kernel this port aims at first, over a tile: the scores
+  of the tile, the running maximum that the lanes of a row agree on, the output so far
+  rescaled to the new maximum, the weights relative to it, their running sum, the product
+  of the weights with the values of the tile, and after the loop the division by the sum.
+  The launch says each element with the maximum and the sum as the lane that stores it has
+  computed them, and the host learns element (9, 3) after two tiles in terms of the
+  scores. `KM50` takes the weights relative to the maximum of the round before, and the
+  host of `KM51` claims the sum of another lane; both are rejected.
+- `KM52` has two registers without a local besides: one is halved in an element before its
+  product takes it, and the other feeds the A of its own product. The experiment
+  `weights-of-the-new-maximum` makes the expansion say of `KM50` what its author meant,
+  and is rejected by `operand-inv`.
 
 **What is not followed**, and is checked as before:
 
@@ -648,8 +668,9 @@ fragment (`mma_N_frag_d`), where an accumulator of RFC 0012 has `mma_N_carried`.
   author's invariant, as before;
 - a shuffle that names a lane by its number (`shfl`), a shuffle by a mask that is not a
   literal, a shuffle of an integer, and a shuffle outside a loop that carries (`KFP17`);
-- a register whose product is bound to another name (`let x = mma_bf16(r, a, b);`), or
-  that the round assigns before its product;
+- a register whose product is bound to another name (`let x = mma_bf16(r, a, b);`);
+- a product that accumulates into nothing, whose operands are made of what the loop
+  carries;
 - a local that is not a float.
 
 **Where it differs from the target.**
@@ -666,12 +687,12 @@ fragment (`mma_N_frag_d`), where an accumulator of RFC 0012 has `mma_N_carried`.
    `mma_N_acc` by its definition in the one kind of loop and by `mma_N_acc_is` in the
    other.
 3. *Where the lemmas are called.* The target calls the lemmas that unfold a round in the
-   stretch that needs them. The expansion calls them at the end of every stretch of the
-   round, and at every shuffle.
+   stretch that needs them. The expansion calls them at the start of every stretch of the
+   round.
 4. *The order of the recursion.* The functions of a loop are one group, defined by
    recursion on the round, and the second component of `decreases` orders them within a
-   round. The expansion orders them otherwise than the target (floats, registers, the
-   functions of each product, shuffles). No statement depends on it.
+   round. The expansion orders them otherwise than the target (floats, registers, and then
+   the products and the shuffles as the round meets them). No statement depends on it.
 
 ### The decisions of stage 3
 

@@ -66,6 +66,9 @@ def copied_cell(tid, k):
     return "(4int * (%s as int))" % tid if k == 0 else "((4int * (%s as int)) + %dint)" % (tid, k)
 
 
+# What the local `m1` of thread `tid__` holds at the head of round `v__`, as an expansion says it.
+RUNNING_MAX = "(Self::m1_at(q, kt, vt, (v__ as int), (((tid__ as int)) as nat)))"
+
 
 EXPERIMENTS = [
     (
@@ -711,6 +714,33 @@ EXPERIMENTS = [
             ("weights(qm, km, n - 1, 9)", "weights(qm, km, 0, 9)", 2),
             ("== bf16_of_f32(fexp2(score(qm, km, n - 1, 9, k))) by { score_9(qm, km, n - 1, k); }",
              "== bf16_of_f32(fexp2(score(qm, km, 0, 9, k))) by { score_9(qm, km, 0, k); }", 1),
+        ],
+        "operand-inv",
+    ),
+    (
+        "weights-of-the-new-maximum",
+        "tensor/head_normalised_old_maximum.rs",
+        "the kernel makes the weights of a round relative to the running maximum before the round, and the "
+        "host states them relative to the maximum after it; the kernel's function of what a lane supplies to "
+        "the product that accumulates, which is defined by recursion with the maximum, says the maximum after "
+        "the round, and the lemmas follow it; the body's proof that the lane supplies what the kernel says is "
+        "left out",
+        [
+            *(
+                (f"mma_col((((tid__ as int)) as nat) % 32, {e}))), {RUNNING_MAX}",
+                 f"mma_col((((tid__ as int)) as nat) % 32, {e}))), fmax({RUNNING_MAX}, fmax("
+                 "(Self::shfl_3(q, kt, vt, (v__ as int), (((tid__ as int)) as nat))), "
+                 "(Self::shfl_3(q, kt, vt, (v__ as int), ((((tid__ as int)) as nat) / 32) * 32 "
+                 "+ xor_lane((((tid__ as int)) as nat) % 32, 2u32)))))", 4)
+                for e in (2, 3)
+            ),
+            ("reveal(attend::mma_2_ab); reveal(attend::m0_at);",
+             "reveal(attend::mma_2_ab); reveal(attend::m0_at); reveal(attend::shfl_3);", 1),
+            ("attend::mma_2_ab_is(qm, km, vm, n as int, 4 + t);",
+             "attend::mma_2_ab_is(qm, km, vm, n as int, 4 + t); "
+             "attend::m_at_is(qm, km, vm, n as int + 1, 4 + t);", 1),
+            ("assert forall | s__: nat | s__ < 10 implies th__@.mma_ok(th__@.lane(), s__, #[trigger] "
+             "mma_word(mma_c__21, mma_a__21, mma_b__21, s__)) by {}", "", 1),
         ],
         "operand-inv",
     ),

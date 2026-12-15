@@ -812,6 +812,27 @@ impl<'ast> Visit<'ast> for Changes<'_> {
     }
 }
 
+/// Is `e` the local `name`, or made of it: does it name that local, or one that the
+/// statements before it declare from such a value?
+fn made_of(e: &Expr, name: &str, before: &[Stmt]) -> bool {
+    let mut from: BTreeSet<String> = [name.to_string()].into();
+    let names_one = |from: &BTreeSet<String>, e: &Expr| {
+        let mut m = Mentioned::default();
+        m.visit_expr(e);
+        !m.names.is_disjoint(from)
+    };
+    for stmt in before {
+        let Stmt::Local(l) = stmt else { continue };
+        let Some(init) = &l.init else { continue };
+        if names_one(&from, &init.expr) {
+            let mut bound = Bound::default();
+            bound.visit_pat(&l.pat);
+            from.extend(bound.0);
+        }
+    }
+    names_one(&from, e)
+}
+
 /// How many multiply-accumulates a piece of code has.
 struct MmaCalls(usize);
 
@@ -869,6 +890,21 @@ struct Carrying {
     /// (`complete_warps`). Where that is not known a shuffle is not followed: what it gives
     /// a lane of a short warp may be anything.
     complete: bool,
+    /// While the functions of the loop are looked for (`carried`): the instructions whose
+    /// registers it may carry, of which the walk finds what they take.
+    sought: Vec<usize>,
+    /// Those instructions and the shuffles, in the order of the walk: in one iteration each
+    /// is made of what the locals hold at its head and of those before it.
+    order: Vec<Step>,
+}
+
+/// A step of an iteration that gives a lane what depends on other lanes (`Carrying::order`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    /// A multiply-accumulate, by its number.
+    Product(usize),
+    /// A shuffle, by its place in `Carrying::shuffles`.
+    Shuffle(usize),
 }
 
 /// Is every warp of a block one of 32 threads where a loop runs, as far as the kernel says
@@ -4520,11 +4556,8 @@ impl<'k> Walker<'k> {
     /// Is the word of a multiply-accumulate in a loop a value of one iteration: made of
     /// nothing that a register or a local of the loop holds at the head of an iteration?
     /// The functions of an accumulator and of a carried local are defined by recursion on
-    /// the iteration, and those of an instruction of the iteration are kept out of it.
-    /// (Nothing is lost by that here: no accumulator takes what such an instruction would
-    /// compute, since `accumulators` finds what an accumulator takes with every register
-    /// of the loop unknown.) What an earlier instruction computed that is no accumulator
-    /// may be named.
+    /// the iteration, and those of an instruction that accumulates into nothing are kept out
+    /// of it. What an earlier instruction of that kind computed may be named.
     fn of_one_iteration(&self, w: &Sym) -> bool {
         !w.mentions(&|x| match x {
             Sym::Spec(template, _) if mma::derived(template) => !mma::result_of(template)
@@ -4615,9 +4648,10 @@ impl<'k> Walker<'k> {
 
     /// The locals that a loop carries (RFC 0015, stage 3), asked where `accumulators` is and
     /// of the same loops: floats that the loop assigns (`floats`, as they are before it)
-    /// and registers that a multiply-accumulate of the loop takes as its C and that the
-    /// iteration may assign again after it (`regs`). `accs` are the accumulators of RFC
-    /// 0012 among them: `None` where the loop carries nothing else.
+    /// and registers that a multiply-accumulate of the loop accumulates into and that the
+    /// iteration may assign besides, before the instruction (what was accumulated so far,
+    /// rescaled) or after it (`regs`). `accs` are the accumulators of RFC 0012 among them:
+    /// `None` where the loop carries nothing else.
     ///
     /// What a local holds at the head of an iteration is a function of the iteration and
     /// the thread. The body is walked on a copy with each local holding that function of
@@ -4625,6 +4659,10 @@ impl<'k> Walker<'k> {
     /// iteration. A local of which the walk loses track is not carried: the walk is made
     /// again without it. The functions take what the values mention, which the walk shows
     /// only at its end: it is made again where that is more than the functions were given.
+    ///
+    /// The same walk finds what each of those instructions takes (`Carrying::sought`). Its
+    /// words may be made of what the locals hold and the shuffles give in the iteration:
+    /// the weights of a round relative to the maximum that the round has found.
     ///
     /// Returns the registers as accumulators, the locals, and the names of the last values
     /// (`Carrying::ends`).
@@ -4650,11 +4688,12 @@ impl<'k> Walker<'k> {
         let end = add(lo.clone(), trips);
         let mut rebound = Bound::default();
         rebound.visit_block(body);
-        // By the syntax: `r = mma_bf16(r, .., ..);`, once among the statements of the body.
+        // By the syntax: `r = mma_bf16(c, .., ..);`, once among the statements of the body,
+        // where `c` is `r` or is made of it.
         let mut registers: Vec<(String, Vec<Sym>, usize)> = Vec::new();
         let mut twice: Vec<String> = Vec::new();
         let mut seen = 0;
-        for stmt in &body.stmts {
+        for (k, stmt) in body.stmts.iter().enumerate() {
             let before = seen;
             let mut calls = MmaCalls(0);
             calls.visit_stmt(stmt);
@@ -4663,7 +4702,7 @@ impl<'k> Walker<'k> {
             let (Some(name), Expr::Call(c)) = (local_name(&a.left), &*a.right) else { continue };
             if call_name(&c.func).as_deref() != Some(mma::CALL)
                 || c.args.len() != 3
-                || local_name(&c.args[0]).as_ref() != Some(&name)
+                || !made_of(&c.args[0], &name, &body.stmts[..k])
                 || calls.0 != 1
                 || rebound.0.contains(&name)
             {
@@ -4687,25 +4726,9 @@ impl<'k> Walker<'k> {
             .filter(|(n, v)| !rebound.0.contains(n) && mma::can_carry(n) && self.word(&v.sym, None))
             .map(|(n, v)| (n.clone(), v.sym.clone()))
             .collect();
-        // What each instruction takes as A and B: from a walk in which no local of the loop
-        // is known, so that they are values of the iteration alone.
-        // (and no instruction is stated for an iteration on its own: in a loop that carries
-        // locals the functions are one recursion, which such an instruction is not part of)
-        let mut blind = self.clone();
-        blind.looping = None;
-        blind.block(&mut body.clone());
-        let ab_of = |id: usize| {
-            blind
-                .proto
-                .mmas
-                .get(id)
-                .and_then(|m| m.ab.clone())
-                .filter(|ab| ab.iter().all(|w| self.word(w, Some(b))))
-        };
-        registers.retain(|(_, _, id)| ab_of(*id).is_some());
         let at = Sym::Var(b);
         let mut mentions: Vec<Sym> = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..12 {
             // (nothing but the accumulators there were: they stay what they are)
             let only_plain = registers.iter().all(|(n, _, _)| accs.iter().any(|a| a.acc.reg == *n));
             if locals.is_empty() && only_plain {
@@ -4714,10 +4737,7 @@ impl<'k> Walker<'k> {
             let ids: Vec<usize> = registers.iter().map(|(_, _, id)| *id).collect();
             let mut base: Vec<Sym> = vec![lo.clone()];
             base.extend(locals.iter().map(|(_, init)| init.clone()));
-            for (_, init, id) in &registers {
-                base.extend(init.iter().cloned());
-                base.extend(ab_of(*id).into_iter().flatten());
-            }
+            base.extend(registers.iter().flat_map(|(_, init, _)| init.iter().cloned()));
             let mut all = base.clone();
             all.extend(mentions.iter().cloned());
             let shell = mma::Carried {
@@ -4727,32 +4747,15 @@ impl<'k> Walker<'k> {
                 locals: Vec::new(),
                 shuffles: Vec::new(),
                 accs: ids.clone(),
-                mentions: all.clone(),
+                mentions: all,
+                names: Vec::new(),
             };
             let sig = mma::Sig::carried(self.kernel, &shell);
-            let (n_locals, n_regs) = (locals.len(), registers.len());
-            let accum =
-                |reg: &(String, Vec<Sym>, usize), j: usize, next: Vec<Sym>, also: &[Sym]| {
-                    let (name, init, id) = reg;
-                    let acc = mma::Acc {
-                        reg: name.clone(),
-                        binder: b,
-                        lo: lo.clone(),
-                        end: end.clone(),
-                        init: init.clone(),
-                        next: Some(next),
-                        also: also.to_vec(),
-                        rank: (n_locals + j, n_locals + n_regs + 3 * j),
-                    };
-                    Accum { id: *id, ab: ab_of(*id).unwrap_or_default(), acc }
-                };
             let mut probe = self.clone();
-            for (j, reg) in registers.iter().enumerate() {
-                let a = accum(reg, j, Vec::new(), &all);
-                let s = mma::Sig::looped(self.kernel, a.id, &a.ab, &a.acc);
+            for (name, _, id) in &registers {
+                let s = sig.numbered(*id);
                 let elems = (0..4).map(|e| Some(Val { sym: s.acc(e, &at), ty: Ty::F32 })).collect();
-                probe.set_reg(&a.acc.reg, Some(Reg { float: true, elems }));
-                probe.accs.push(a);
+                probe.set_reg(name, Some(Reg { float: true, elems }));
             }
             for (name, _) in &locals {
                 probe.set_local(name, Some(Val { sym: sig.local_at(name, &at), ty: Ty::F32 }));
@@ -4765,19 +4768,22 @@ impl<'k> Walker<'k> {
                 names: Vec::new(),
                 ends: Vec::new(),
                 complete,
+                sought: ids.clone(),
+                order: Vec::new(),
             });
             probe.block(&mut body.clone());
+            let (mut shuffles, order) =
+                probe.carrying.take().map(|c| (c.shuffles, c.order)).unwrap_or_default();
             // What the walk made of each local. One that it lost track of is not carried.
             let mut dropped = false;
             let mut reg_ends: Vec<Vec<Sym>> = Vec::new();
+            // (what the instruction of a register takes: the six words of A and B, and C)
+            let takes = |id: usize| -> Option<(Vec<Sym>, Vec<Sym>)> {
+                let m = probe.proto.mmas.get(id).filter(|m| m.words.is_some())?;
+                Some((m.ab.clone()?, m.c.clone()?))
+            };
             registers.retain(|(name, _, id)| {
-                let product = probe.proto.mmas.get(*id).is_some_and(|m| {
-                    m.acc.is_some()
-                        && m.words.is_some()
-                        && m.guards == self.path
-                        && m.pos.vars() == [b]
-                        && sym::var_coeff(&m.pos, b).is_some_and(|k| k > 0)
-                });
+                let product = order.contains(&Step::Product(*id)) && takes(*id).is_some();
                 let ends: Vec<Sym> = match probe.lookup(name) {
                     Some(Slot::Reg(r)) if r.float => {
                         r.elems.iter().flatten().map(|v| v.sym.clone()).collect()
@@ -4806,10 +4812,12 @@ impl<'k> Walker<'k> {
                 mentions.clear();
                 continue;
             }
-            let shuffles = probe.carrying.take().map(|c| c.shuffles).unwrap_or_default();
+            let taken: Vec<(Vec<Sym>, Vec<Sym>)> =
+                registers.iter().filter_map(|(_, _, id)| takes(*id)).collect();
             let mut found = base;
             found.extend(local_ends.iter().cloned());
             found.extend(reg_ends.iter().flatten().cloned());
+            found.extend(taken.iter().flat_map(|(ab, c)| ab.iter().chain(c).cloned()));
             found.extend(shuffles.iter().map(|sh| sh.operand.clone()));
             let wider = mma::Sig::carried(
                 self.kernel,
@@ -4827,8 +4835,8 @@ impl<'k> Walker<'k> {
                 x.walk(&mut |_| n += 1);
                 n
             };
-            let mut order: Vec<usize> = (0..locals.len()).collect();
-            order.sort_by_key(|k| size(&local_ends[*k]));
+            let mut by_size: Vec<usize> = (0..locals.len()).collect();
+            by_size.sort_by_key(|k| size(&local_ends[*k]));
             let next_at = add(at.clone(), int(1));
             let under = |x: &Sym, names: &[(Sym, Sym)]| {
                 let mut x = x.clone();
@@ -4839,7 +4847,7 @@ impl<'k> Walker<'k> {
             };
             let mut names: Vec<(Sym, Sym)> = Vec::new();
             let mut carried_locals: Vec<mma::Local> = Vec::new();
-            for &k in &order {
+            for &k in &by_size {
                 let (name, init) = &locals[k];
                 let last = &local_ends[k];
                 carried_locals.push(mma::Local {
@@ -4853,18 +4861,55 @@ impl<'k> Walker<'k> {
                     names.push((last.clone(), sig.local_at(name, &next_at)));
                 }
             }
+            // What decreases within an iteration: first what the locals hold at its head, then
+            // the instructions and the shuffles in the order of the walk.
+            let mut place = locals.len() + registers.len();
+            let mut products: HashMap<usize, usize> = HashMap::new();
+            for step in &order {
+                match step {
+                    Step::Product(id) => {
+                        products.insert(*id, place);
+                        place += mma::PLACES;
+                    }
+                    Step::Shuffle(k) => {
+                        shuffles[*k].rank = place;
+                        place += 1;
+                    }
+                }
+            }
             let mut out: Vec<Accum> = Vec::new();
             let mut ends: Vec<(Sym, Sym)> = names.iter().rev().cloned().collect();
-            for (j, last) in reg_ends.iter().enumerate() {
-                let next: Vec<Sym> = last.iter().map(|x| under(x, &names)).collect();
-                let a = accum(&registers[j], j, next.clone(), &found);
-                let s = mma::Sig::looped(self.kernel, a.id, &a.ab, &a.acc);
+            let names = ends.clone();
+            for (j, (last, (ab, c))) in reg_ends.iter().zip(taken).enumerate() {
+                let (name, init, id) = &registers[j];
+                let next: Vec<Sym> = last
+                    .iter()
+                    .map(|x| {
+                        names.iter().fold(x.clone(), |x, (from, to)| {
+                            x.replace(&|part| (part == from).then(|| to.clone()))
+                        })
+                    })
+                    .collect();
+                let s = sig.numbered(*id);
                 for (e, x) in next.iter().enumerate() {
                     if !matches!(x, Sym::F(F::Kept, _)) {
                         ends.push((x.clone(), s.acc(e, &next_at)));
                     }
                 }
-                out.push(a);
+                let at_head = (0..4).all(|e| c[e] == s.acc(e, &at));
+                let acc = mma::Acc {
+                    reg: name.clone(),
+                    binder: b,
+                    lo: lo.clone(),
+                    end: end.clone(),
+                    init: init.clone(),
+                    next: Some(next),
+                    also: found.clone(),
+                    taken: (!at_head).then_some(c),
+                    linked: !ab.iter().all(|w| probe.of_one_iteration(w)),
+                    rank: (locals.len() + j, products[id]),
+                };
+                out.push(Accum { id: *id, ab, acc });
             }
             let system = mma::Carried {
                 binder: b,
@@ -4874,6 +4919,7 @@ impl<'k> Walker<'k> {
                 shuffles,
                 accs: ids,
                 mentions: found,
+                names,
             };
             return Some((out, system, ends, complete));
         }
@@ -5379,6 +5425,10 @@ impl<'k> Walker<'k> {
         }
         let origins = origins.into_inner();
         let ab: Option<Vec<Sym>> = each[..6].iter().cloned().collect();
+        let c_floats: Option<Vec<Sym>> = operands[0]
+            .as_ref()
+            .filter(|r| r.float)
+            .and_then(|r| r.elems.iter().map(|v| v.as_ref().map(|v| v.sym.clone())).collect());
         let words: Option<Vec<Sym>> = each.into_iter().collect();
         let id = self.proto.mmas.len();
         let pos = self.c.wpc.clone();
@@ -5392,32 +5442,43 @@ impl<'k> Walker<'k> {
             && self.maybe.is_empty()
             && pos.vars().is_empty()
             && guards.iter().all(|g| named(g) && uniform(g, Level::Warp) && g.vars().is_empty());
-        // Or an instruction of a loop that accumulates into no register, at one place of
-        // every iteration under the conditions of the head of the loop, whose words are
-        // values of the iteration alone. (Not in a loop that carries locals.)
-        let in_loop = match (&self.looping, &words) {
+        // Or an instruction of a loop, at one place of every iteration under the conditions
+        // of the head of the loop, whose words can be stated for every iteration.
+        let in_iteration = match (&self.looping, &words) {
             (Some((lp, path)), Some(ws))
                 if self.value_mode
                     && self.capture
-                    && self.carrying.is_none()
                     && self.active == [lp.binder]
                     && self.in_while == 0
                     && self.maybe.is_empty()
                     && guards == *path
                     && pos.vars() == [lp.binder]
                     && sym::var_coeff(&pos, lp.binder).is_some_and(|c| c > 0)
-                    && !self.accs.iter().any(|a| a.id == id)
-                    && ws
-                        .iter()
-                        .all(|w| self.word(w, Some(lp.binder)) && self.of_one_iteration(w)) =>
+                    && ws.iter().all(|w| self.word(w, Some(lp.binder))) =>
             {
                 Some(lp.clone())
             }
             _ => None,
         };
+        // While the locals that the loop carries are looked for: one of the instructions that
+        // accumulate into a register that it may carry, whatever its words are made of.
+        let sought = self.carrying.as_ref().is_some_and(|c| c.sought.contains(&id));
+        // One that accumulates into no register: its words are values of the iteration alone.
+        let in_loop = in_iteration.clone().filter(|_| {
+            !sought
+                && !self.accs.iter().any(|a| a.id == id)
+                && words.iter().flatten().all(|w| self.of_one_iteration(w))
+        });
         // Or an accumulator of the loop it is in: found at the head of the loop, from where
         // the register holds `mma_K_acc`. Here it has to be the instruction that was meant.
         let (words, acc) = match self.accs.iter().find(|a| a.id == id).cloned() {
+            // (of a register that the loop carries: what the instruction takes is stated as
+            // the walk in `carried` found it, without the names that the last values of the
+            // locals have by now, and the body proves that the thread supplies that)
+            Some(a) if a.acc.next.is_some() => {
+                let sig = mma::Sig::looped(self.kernel, id, &a.ab, &a.acc);
+                (words.map(|_| sig.acc_words(&a.ab, &a.acc)), Some(a.acc))
+            }
             Some(a) => {
                 let sig = mma::Sig::looped(self.kernel, id, &a.ab, &a.acc);
                 if words.as_ref() == Some(&sig.acc_words(&a.ab, &a.acc)) && guards == self.path {
@@ -5431,6 +5492,7 @@ impl<'k> Walker<'k> {
                 }
             }
             None if in_loop.is_some() => (words, None),
+            None if sought => (words.filter(|_| in_iteration.is_some()), None),
             None => (words.filter(|ws| stated && ws.iter().all(|w| self.word(w, None))), None),
         };
         self.event(Ev::Mma, span);
@@ -5440,6 +5502,17 @@ impl<'k> Walker<'k> {
                 let at = Sym::Var(acc.binder);
                 let elems = (0..4)
                     .map(|k| Some(Val { sym: sig.fragment(k, &at, acc), ty: Ty::F32 }))
+                    .collect();
+                Reg { float: true, elems }
+            }
+            // (what `carried` asks about: the lane's fragment, by the name that it will have)
+            (Some(_), None) if sought => {
+                if let Some(c) = self.carrying.as_mut() {
+                    c.order.push(Step::Product(id));
+                }
+                let at = self.carrying.as_ref().map(|c| (c.sig.numbered(id), Sym::Var(c.binder)));
+                let elems = (0..4)
+                    .map(|k| at.as_ref().map(|(s, v)| Val { sym: s.frag(k, v), ty: Ty::F32 }))
                     .collect();
                 Reg { float: true, elems }
             }
@@ -5460,7 +5533,18 @@ impl<'k> Walker<'k> {
             _ => unknown,
         };
         let origins = if words.is_some() { origins } else { Vec::new() };
-        self.proto.mmas.push(Mma { id, span, pos, guards, words, acc, in_loop, ab, origins });
+        self.proto.mmas.push(Mma {
+            id,
+            span,
+            pos,
+            guards,
+            words,
+            acc,
+            in_loop,
+            ab,
+            c: c_floats,
+            origins,
+        });
 
         let th = Ident::new(TH, span);
         let Expr::Call(c) = e else { return result };
@@ -5613,6 +5697,28 @@ impl<'k> Walker<'k> {
                 assert(0 <= #thread && self.#wr(#l, 0, (#bp) as nat, 0, (#thread) as nat, self.#b.id(), #cell));
                 self.#held(#l, (#thread) as nat, (#bp) as nat, #cell #(, #vars)*);
             });
+        }
+        // What the thread supplies is made of what the loop carries: the lemmas that say what
+        // the instruction takes. (What the locals hold and what the shuffles of the iteration
+        // are given is said where the iteration or its stretch begins: `carried_calls`.)
+        if let (Some(acc), Some(ws), Some(system)) = (&looped, &said, self.carrying_here()) {
+            let mut open: Vec<&str> = Vec::new();
+            if acc.linked {
+                open.push("ab_is");
+            }
+            if acc.taken.is_some() {
+                open.push("held_is");
+            }
+            if !open.is_empty() {
+                let now = format!("({} as int)", self.proto.binders[system.binder].exec);
+                let sig = mma::Sig::looped(self.kernel, id, &ws[..6], acc);
+                let prefix = self.prefix_text(&sig, &l.to_string());
+                for what in open {
+                    let call = format!("Self::{}({prefix}{now}, {t})", sig.item(what));
+                    let call = parse_expr(&call, span, &mut self.errors);
+                    stored.extend(quote::quote_spanned! {span=> #call; });
+                }
+            }
         }
         let (hints, kept) = match &said {
             Some(ws) => {
@@ -6484,12 +6590,14 @@ impl<'k> Walker<'k> {
         let operand = self.named(Some(x.clone()))?.sym;
         let (own, result) = (c.sig.supplied(id, &at), c.sig.shuffled(id, mask, &at));
         let c = self.carrying.as_mut()?;
+        c.order.push(Step::Shuffle(c.shuffles.len()));
         c.shuffles.push(mma::Shuffle {
             id,
             span,
             pos: place.clone(),
             mask,
             operand: operand.clone(),
+            rank: 0,
         });
         // (a value that is a function of the loop already keeps its name)
         if !matches!(operand, Sym::F(F::Kept, _)) {
@@ -6542,14 +6650,6 @@ impl<'k> Walker<'k> {
             sh.mask
         );
         let other = parse_expr(&other, span, &mut self.errors);
-        // what the locals hold where the iteration has assigned them last, and what the
-        // thread supplies to the shuffles of the iteration
-        let opened = self.carried_calls(
-            system,
-            &format!("({} as int) + 1", var),
-            Some(&format!("({} as int)", var)),
-            span,
-        );
         let line = sh.span.start().line;
         let supplies = format!(
             "the kernel inference takes what the thread supplies to the shuffle at line {} to be `{}` of the iteration and the thread; that could not be shown",
@@ -6563,7 +6663,6 @@ impl<'k> Walker<'k> {
         parse_quote_spanned! {span=>
             uint_as_float(({
                 let #x: f32 = #sent;
-                #opened
                 proof {
                     #[verifier::custom_err(#supplies)]
                     assert(#x == #own);
@@ -7340,8 +7439,12 @@ impl<'k> Walker<'k> {
                 _ => quote::quote_spanned! {span=> (#(#outs),*) },
             };
             // (in a loop that carries locals: what each holds where the iteration has
-            // assigned it last is its function of the next iteration, which is folded)
-            let closing = match self.carrying_here().filter(|_| !self.value_mode) {
+            // assigned it last is its function of the next iteration, and what a thread
+            // supplies to a shuffle the function of that one; the functions are folded. Said
+            // once, at the start: said again at each of the eight shuffles of a kernel, the
+            // stretch that has them took 10 to 22 units of the solver under six seeds, and
+            // 7 to 18 so under eighteen.)
+            let opened = match self.carrying_here().filter(|_| !self.value_mode) {
                 Some(c) => {
                     let v = self.proto.binders[c.binder].exec.clone();
                     let (next, now) = (format!("({} as int) + 1", v), format!("({} as int)", v));
@@ -7349,16 +7452,10 @@ impl<'k> Walker<'k> {
                 }
                 None => proc_macro2::TokenStream::new(),
             };
-            // (a block before a value in parentheses would read as a call: `;`)
-            let closing = if closing.is_empty() {
-                closing
-            } else {
-                quote::quote_spanned! {span=> #closing ; }
-            };
             let inner = quote::quote_spanned! {span=>
                 #(let mut #outs = #outs;)*
+                #opened
                 #(#piece)*
-                #closing
                 #value
             };
             let returns = match results.len() {
@@ -7806,6 +7903,8 @@ impl<'k> Walker<'k> {
                 names: Vec::new(),
                 ends,
                 complete,
+                sought: Vec::new(),
+                order: Vec::new(),
             });
             system
         });
@@ -8299,10 +8398,10 @@ impl<'k> Walker<'k> {
         }
         // The floats that this loop carries (RFC 0015, stage 3): what each holds at the head
         // of an iteration. The functions are folded: their lemmas say what they are before
-        // the loop, and (where the iteration is not verified in stretches, which say it
-        // themselves) at the head of the next iteration.
+        // the loop, and at the head of the iteration what they are in it and at the next
+        // (which each stretch of an iteration says again, at its start).
         let mut carried_before = proc_macro2::TokenStream::new();
-        let mut carried_at_end = proc_macro2::TokenStream::new();
+        let mut carried_at_head = proc_macro2::TokenStream::new();
         let system =
             self.plan.as_ref().and_then(|p| p.carried.clone()).filter(|c| c.binder == this_loop);
         if let Some(c) = &system {
@@ -8315,7 +8414,7 @@ impl<'k> Walker<'k> {
             let first = self.body_text(&c.lo);
             carried_before = self.carried_calls(c, &first, None, span);
             let (next, now) = (format!("({} as int) + 1", var), format!("({} as int)", var));
-            carried_at_end = self.carried_calls(c, &next, Some(&now), span);
+            carried_at_head = self.carried_calls(c, &next, Some(&now), span);
         }
         // A kernel with values and stores in this loop: what the loop keeps true of the
         // thread's stores of the block phase.
@@ -8495,9 +8594,9 @@ impl<'k> Walker<'k> {
                 decreases #v_hi - #var,
             {
                 #flights_at_head
+                #carried_at_head
                 #body
                 #induction_hints
-                #carried_at_end
                 #flights_at_end
                 #var = #var + 1;
             }
