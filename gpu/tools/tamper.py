@@ -696,6 +696,25 @@ EXPERIMENTS = [
         "operand-inv",
     ),
     (
+        "weights-of-another-round",
+        "tensor/head_rounds_wrong_claim.rs",
+        "every round of a loop makes the weights from the scores of its own tile, and the host claims the "
+        "weights on tile 0 for both rounds; the kernel's function of what a lane supplies to the product that "
+        "accumulates says, of every round, the weights made of the scores of round 0, and the host's own "
+        "definitions and lemma follow it; the body's proof that the lane supplies what the kernel says is "
+        "left out",
+        [
+            ("Self::mma_0_d(q, kt, (v__ as int), ", "Self::mma_0_d(q, kt, 0int, ", 4),
+            ("Self::mma_1_d(q, kt, (v__ as int), ", "Self::mma_1_d(q, kt, 0int, ", 4),
+            ("assert forall | s__: nat | s__ < 10 implies th__@.mma_ok(th__@.lane(), s__, #[trigger] "
+             "mma_word(mma_c__21, mma_a__21, mma_b__21, s__)) by {}", "", 1),
+            ("weights(qm, km, n - 1, 9)", "weights(qm, km, 0, 9)", 2),
+            ("== bf16_of_f32(fexp2(score(qm, km, n - 1, 9, k))) by { score_9(qm, km, n - 1, k); }",
+             "== bf16_of_f32(fexp2(score(qm, km, 0, 9, k))) by { score_9(qm, km, 0, k); }", 1),
+        ],
+        "operand-inv",
+    ),
+    (
         "launch-leaves-what-it-stores",
         "host/stored_buffer_claimed_as_uploaded.rs",
         "the launch says of the buffer the kernel stores to what it says of the buffers the kernel does not "

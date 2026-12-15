@@ -989,6 +989,16 @@ pub fn plan(
             });
         }
     }
+    // (of an instruction that a loop states for every iteration: the bounds)
+    for l in mmas.iter().filter_map(|m| m.in_loop.as_ref()) {
+        for w in [&l.lo, &l.end] {
+            w.walk(&mut |x| {
+                if let Sym::Load(..) = x {
+                    loads.insert(x.clone());
+                }
+            });
+        }
+    }
     // What the device holds after the launch in the cell of a store to a buffer argument.
     // A kernel without a loop with barriers is followed only if that is derived for every
     // such store. With such a loop the kernel is followed for the promises of its phases,

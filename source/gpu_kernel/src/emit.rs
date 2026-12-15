@@ -1293,7 +1293,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             }
             // (a word of a multiply-accumulate has the lemma of its instruction)
             let of_a_product = |m: &crate::mma::Mma| {
-                m.words.is_some() && m.acc.is_some() && m.origins.contains(&s.origin)
+                m.words.is_some() && m.looped().is_some() && m.origins.contains(&s.origin)
             };
             if plan.mmas.iter().any(of_a_product) {
                 continue;
@@ -1306,10 +1306,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
         let mut said: Vec<String> = Vec::new();
         for m in &plan.mmas {
             let Some(words) = &m.words else { continue };
-            let sig = match &m.acc {
-                Some(acc) => Sig::looped(kernel, m.id, &words[..6], acc),
-                None => Sig::of(kernel, m.id, words),
-            };
+            let sig = Sig::stated(kernel, m, words);
             let line = m.span.start().line;
             let params: Vec<TokenStream> = sig
                 .params()
@@ -1350,7 +1347,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                     }
                     continue;
                 }
-                let round = m.acc.as_ref().map(|acc| (acc.binder, &acc.lo, &acc.end));
+                let round = m.looped();
                 let name = format!("mma_{}_from_{}", m.id, j);
                 let uses = ("for this multiply-accumulate", "a word of this instruction");
                 mma_fns.extend(from_lemma(&mut em, &name, o, m.span, &m.guards, round, uses));
@@ -1365,7 +1362,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                 " Every lane of the warp supplied what `mma_inv` says (the model gives this to a lane after the instruction): the device then computed `{}`.",
                 sig.item("d")
             );
-            let Some(acc) = &m.acc else {
+            let Some((binder, lo, end)) = m.looped() else {
                 let pos = match m.pos.as_int() {
                     Some(k) => k.to_string(),
                     None => format!("(({}) as nat)", sym::verus(&m.pos, &names)),
@@ -1396,7 +1393,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                 ));
                 continue;
             };
-            // An accumulator: the same of the iteration in which the loop variable is `v`,
+            // In a loop: the same of the iteration in which the loop variable is `v`,
             // where the warp is at position `pos`. The positions of two iterations are
             // `step` apart, so the position says which iteration it is.
             let of_v = |_: usize| "v".to_string();
@@ -1407,9 +1404,11 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                 var: &of_v,
                 param_prefix: "self.",
             };
-            let (lo, end) = (sym::verus(&acc.lo, &names), sym::verus(&acc.end, &names));
-            let first = sym::verus(&m.pos.subst(acc.binder, &acc.lo), &names);
-            let step = sym::var_coeff(&m.pos, acc.binder).unwrap_or(1);
+            let first = sym::verus(&m.pos.subst(binder, lo), &names);
+            let step = sym::var_coeff(&m.pos, binder).unwrap_or(1);
+            let (lo, end) = (sym::verus(lo, &names), sym::verus(end, &names));
+            // (a register that the loop carries: its function is folded)
+            let carries = m.acc.as_ref().filter(|acc| acc.next.is_some());
             let range = em.parse(&format!("{lo} <= v < {end}"));
             let place = em.parse(&format!("pos == {}", sym::verus(&m.pos, &at_v)));
             let all = em.parse(
@@ -1420,7 +1419,7 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                 sig.item("d")
             ));
             let proof =
-                em.parse(&sig.kept_proof(&format!("{prefix}v, "), "pos", acc.next.is_some()));
+                em.parse(&sig.kept_proof(&format!("{prefix}v, "), "pos", carries.is_some()));
             mma_fns.push(quote! {
                 #[doc = #doc]
                 pub proof fn #kept(&self, l: Launch, v: int, pos: nat, warp: nat, r: int, j: int)
@@ -1438,15 +1437,19 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             // The register at the head of the next iteration is the lane's fragment of that
             // result. Stated here, where the definition of an element is open: in the body
             // it is folded, and `mma_K_acc` reaches it through the recursion.
+            // (what every lane supplies there: the position says which iteration it is)
+            said.push(format!(
+                "({{ let v__: int = {lo} + ((pos as int) - {first}) / {step}int; ({first} <= (pos as int) && ((pos as int) - {first}) % {step}int == 0 && v__ < {end}{also}) ==> v == Self::{}({prefix}v__, warp * 32 + lane, slot) }})",
+                sig.item("word")
+            ));
+            // (an instruction that accumulates into no register: nothing goes to the next
+            // iteration)
+            let Some(acc) = &m.acc else { continue };
             if let (Some(_), Some(c)) = (&acc.next, &plan.carried) {
                 // (a register that the loop carries: what it holds next is by `mma_K_acc_is`)
                 for l in sig.acc_lemmas(acc, c) {
                     mma_fns.push(lemma_tokens(&mut em, &params, &l));
                 }
-                said.push(format!(
-                    "({{ let v__: int = {lo} + ((pos as int) - {first}) / {step}int; ({first} <= (pos as int) && ((pos as int) - {first}) % {step}int == 0 && v__ < {end}{also}) ==> v == Self::{}({prefix}v__, warp * 32 + lane, slot) }})",
-                    sig.item("word")
-                ));
                 continue;
             }
             let carried = format_ident!("{}", sig.item("carried"));
@@ -1467,10 +1470,6 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                         #next,
                 #open
             });
-            said.push(format!(
-                "({{ let v__: int = {lo} + ((pos as int) - {first}) / {step}int; ({first} <= (pos as int) && ((pos as int) - {first}) % {step}int == 0 && v__ < {end}{also}) ==> v == Self::{}({prefix}v__, warp * 32 + lane, slot) }})",
-                sig.item("word")
-            ));
         }
         if !said.is_empty() {
             let body = em.parse(&said.join(" && "));

@@ -2686,6 +2686,100 @@ __global__ void k(float a, float *x, unsigned int *raw, float *y) {
         )));
     }
 
+    // ---- an instruction of a loop that accumulates into no register -----------------------
+
+    /// The scores of a round, the weights made of them, and the weights accumulated.
+    fn two_in_a_round(first: &str, after: &str) -> String {
+        tile(
+            ", n: u32",
+            &format!(
+                "let mut d = acc;
+                 for i in 0..n {{
+                     let b2 = [kt[i * 64 + g * 8 + t], kt[i * 64 + g * 8 + t + 4]];
+                     {first}
+                     let p = [float_as_uint(s0[0]), float_as_uint(s0[1]), float_as_uint(s0[2]), float_as_uint(s0[3])];
+                     d = mma_bf16(d, p, b);
+                     {after}
+                 }}
+                 s[g * 8 + 2 * t] = d[0];"
+            ),
+        )
+    }
+
+    #[test]
+    fn a_product_made_of_a_product_of_its_round_is_stated_for_every_round() {
+        let a = analysed(&two_in_a_round("let s0 = mma_bf16([0.0; 4], a, b2);", ""));
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let (first, second) = (&plan.mmas[0], &plan.mmas[1]);
+        // the first accumulates into no register: its ten words are values of the round
+        let lp = first.in_loop.as_ref().expect("stated for every round");
+        assert!(first.acc.is_none());
+        assert_eq!(lp.lo.as_int(), Some(0));
+        assert_eq!(text(&a, &lp.end), "(n as int)");
+        let words = first.words.as_ref().expect("what the lanes supply is stated");
+        assert!(text(&a, &words[4]).contains("(64int * (i_0 as int))"), "{}", text(&a, &words[4]));
+        // the second is the accumulator of the loop, and what the lanes supply as its A is
+        // made of what the first computed in the same round
+        let acc = second.acc.as_ref().expect("the register is an accumulator");
+        assert!(second.in_loop.is_none());
+        assert_eq!(acc.reg, "d");
+        let words = second.words.as_ref().expect("what the lanes supply is stated");
+        assert!(text(&a, &words[0]).contains("Self::mma_0_d("), "{}", text(&a, &words[0]));
+        assert!(text(&a, &words[0]).contains("(i_0 as int), "), "{}", text(&a, &words[0]));
+        // the functions of the first take the round, and the lemma of the body is about one
+        let (expanded, errors) =
+            expansion(&two_in_a_round("let s0 = mma_bf16([0.0; 4], a, b2);", ""));
+        assert!(errors.is_empty(), "{:?}", errors);
+        let expanded = squeezed(&expanded);
+        assert!(
+            expanded.contains("fnmma_0_word(q:spec_fn(int)->u32,kt:spec_fn(int)->u32,v__:int,tid__:nat,slot__:nat)"),
+            "{}",
+            expanded
+        );
+        assert!(
+            expanded.contains("fnmma_0_kept(&self,l:Launch,v:int,pos:nat,warp:nat,r:int,j:int)")
+        );
+        assert!(expanded.contains("self.mma_0_kept(mma_l__"), "{}", expanded);
+        // nothing of it goes to the next round: only the accumulator has that lemma
+        assert!(!expanded.contains("mma_0_carried") && expanded.contains("fnmma_1_carried("));
+    }
+
+    #[test]
+    fn when_a_product_of_a_loop_is_stated_for_every_round() {
+        // (which instructions say what the lanes supply; for each: as an accumulator, and as
+        // an instruction of the round)
+        let found = |first: &str, after: &str| {
+            let a = analysed(&two_in_a_round(first, after));
+            let plan = a.inferred.values.as_ref().ok()?;
+            Some(
+                plan.mmas
+                    .iter()
+                    .map(|m| (m.words.is_some(), m.acc.is_some(), m.in_loop.is_some()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let yes = Some(vec![(true, false, true), (true, true, false)]);
+        assert_eq!(found("let s0 = mma_bf16([0.0; 4], a, b2);", ""), yes);
+        // its C may be a register from before the loop that the loop does not change
+        assert_eq!(found("let s0 = mma_bf16(acc, a, b2);", ""), yes);
+        // not: its C is the register that the loop accumulates into (its functions would be
+        // part of the recursion of that register); the second then has no A that is known
+        assert_eq!(found("let s0 = mma_bf16(d, a, b2);", ""), None);
+        // not: it is in a loop inside the loop
+        assert_eq!(
+            found("let mut s0 = [0.0; 4]; for j in 0..2 { s0 = mma_bf16([0.0; 4], a, b2); }", ""),
+            None
+        );
+        // not in a loop that carries locals: the register is changed after its instruction
+        assert_eq!(found("let s0 = mma_bf16([0.0; 4], a, b2);", "d[0] = d[0] * 0.5;"), None);
+        // and what such an instruction returns is not known after the loop
+        let a = analysed(&tile(
+            "",
+            "let mut d = acc; for i in 0..4 { d = mma_bf16(acc, a, b); } s[g * 8 + 2 * t] = d[0];",
+        ));
+        assert!(a.inferred.values.is_err());
+    }
+
     // ---- what a loop carries (RFC 0015, stage 3) ------------------------------------------
 
     #[test]

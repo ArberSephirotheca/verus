@@ -1826,6 +1826,10 @@ struct Walker<'k> {
     lowerings: Option<Rc<Vec<Lowered>>>,
     /// Walk for values: the loop that carries locals, while the walk is in it.
     carrying: Option<Carrying>,
+    /// Walk for values: the loop of which a multiply-accumulate that accumulates into no
+    /// register may be stated for every iteration (`mma::InLoop`), with the conditions on
+    /// the path at its head, while the walk is in it.
+    looping: Option<(mma::InLoop, Vec<Sym>)>,
     /// From `counted` to the caller that writes the loop: the locals that the loop carries.
     carried_out: Option<mma::Carried>,
     /// How many shuffles the walk has met: a shuffle is known by its number.
@@ -2333,12 +2337,12 @@ impl<'k> Walker<'k> {
                 && o.value.is_some()
         };
         let of_a_product = plan.mmas.iter().find_map(|m| {
-            let acc = m.acc.as_ref()?;
-            if m.words.is_none() || !self.active.contains(&acc.binder) {
+            let (binder, _, _) = m.looped()?;
+            if m.words.is_none() || !self.active.contains(&binder) {
                 return None;
             }
             let j = m.origins.iter().position(here)?;
-            Some((format!("mma_{}_from_{}", m.id, j), acc.binder, &m.origins[j], Some((m.id, j))))
+            Some((format!("mma_{}_from_{}", m.id, j), binder, &m.origins[j], Some((m.id, j))))
         });
         let of_a_load = || {
             let j = plan
@@ -4498,6 +4502,38 @@ impl<'k> Walker<'k> {
         }
     }
 
+    /// Is the loop that the walk for values has entered one of which the words of a
+    /// multiply-accumulate can be stated for every iteration? A `for v in lo..hi` (`plain`)
+    /// outside every other loop, at one place of the schedule of its warp under conditions
+    /// the warp agrees on, with bounds that are the same for the block.
+    fn iterations_stated(&self, plain: bool, lo: &Sym, hi: &Sym) -> bool {
+        self.value_mode
+            && self.capture
+            && plain
+            && self.active.len() == 1
+            && self.in_while == 0
+            && self.maybe.is_empty()
+            && self.path.iter().all(|g| named(g) && uniform(g, Level::Warp) && g.vars().is_empty())
+            && [lo, hi].iter().all(|s| uniform(s, Level::Block) && self.word(s, None))
+    }
+
+    /// Is the word of a multiply-accumulate in a loop a value of one iteration: made of
+    /// nothing that a register or a local of the loop holds at the head of an iteration?
+    /// The functions of an accumulator and of a carried local are defined by recursion on
+    /// the iteration, and those of an instruction of the iteration are kept out of it.
+    /// (Nothing is lost by that here: no accumulator takes what such an instruction would
+    /// compute, since `accumulators` finds what an accumulator takes with every register
+    /// of the loop unknown.) What an earlier instruction computed that is no accumulator
+    /// may be named.
+    fn of_one_iteration(&self, w: &Sym) -> bool {
+        !w.mentions(&|x| match x {
+            Sym::Spec(template, _) if mma::derived(template) => !mma::result_of(template)
+                .and_then(|j| self.proto.mmas.get(j))
+                .is_some_and(|m| m.words.is_some() && m.acc.is_none()),
+            _ => false,
+        })
+    }
+
     /// The accumulators of a loop (RFC 0012), asked in the walk for values where the
     /// body of the loop is about to be walked: the loop variable `b` is in scope and the
     /// counters are those of the head of an iteration. `regs` are the registers of four
@@ -4518,14 +4554,7 @@ impl<'k> Walker<'k> {
         lo: &Sym,
         hi: &Sym,
     ) -> Vec<Accum> {
-        let stated = self.value_mode
-            && self.capture
-            && plain
-            && self.active.len() == 1
-            && self.in_while == 0
-            && self.maybe.is_empty()
-            && self.path.iter().all(|g| named(g) && uniform(g, Level::Warp) && g.vars().is_empty())
-            && [lo, hi].iter().all(|s| uniform(s, Level::Block) && self.word(s, None));
+        let stated = self.iterations_stated(plain, lo, hi);
         if !stated || regs.is_empty() {
             return Vec::new();
         }
@@ -4611,16 +4640,9 @@ impl<'k> Walker<'k> {
         hi: &Sym,
         accs: &[Accum],
     ) -> Option<(Vec<Accum>, mma::Carried, Vec<(Sym, Sym)>, bool)> {
-        let stated = self.value_mode
-            && self.capture
-            && plain
-            && self.active.len() == 1
-            && self.in_while == 0
-            && self.maybe.is_empty()
+        let stated = self.iterations_stated(plain, lo, hi)
             && self.proto.carried.is_none()
-            && self.carrying.is_none()
-            && self.path.iter().all(|g| named(g) && uniform(g, Level::Warp) && g.vars().is_empty())
-            && [lo, hi].iter().all(|s| uniform(s, Level::Block) && self.word(s, None));
+            && self.carrying.is_none();
         if !stated {
             return None;
         }
@@ -4667,7 +4689,10 @@ impl<'k> Walker<'k> {
             .collect();
         // What each instruction takes as A and B: from a walk in which no local of the loop
         // is known, so that they are values of the iteration alone.
+        // (and no instruction is stated for an iteration on its own: in a loop that carries
+        // locals the functions are one recursion, which such an instruction is not part of)
         let mut blind = self.clone();
+        blind.looping = None;
         blind.block(&mut body.clone());
         let ab_of = |id: usize| {
             blind
@@ -5309,7 +5334,9 @@ impl<'k> Walker<'k> {
     /// lemma that the device computed `mma_K_d` from the words of the warp.
     ///
     /// An instruction in a loop is one of these if it is an accumulator that `accumulators`
-    /// found at the head of the loop: its words are then stated for every iteration.
+    /// found at the head of the loop: its words are then stated for every iteration. So are
+    /// those of an instruction of such a loop that accumulates into no register, where they
+    /// are values of the iteration alone (`mma::InLoop`).
     fn mma(&mut self, e: &mut Expr, span: Span) -> Reg {
         let unknown = Reg { float: true, elems: vec![None; 4] };
         let Expr::Call(c) = e else { return unknown };
@@ -5365,6 +5392,29 @@ impl<'k> Walker<'k> {
             && self.maybe.is_empty()
             && pos.vars().is_empty()
             && guards.iter().all(|g| named(g) && uniform(g, Level::Warp) && g.vars().is_empty());
+        // Or an instruction of a loop that accumulates into no register, at one place of
+        // every iteration under the conditions of the head of the loop, whose words are
+        // values of the iteration alone. (Not in a loop that carries locals.)
+        let in_loop = match (&self.looping, &words) {
+            (Some((lp, path)), Some(ws))
+                if self.value_mode
+                    && self.capture
+                    && self.carrying.is_none()
+                    && self.active == [lp.binder]
+                    && self.in_while == 0
+                    && self.maybe.is_empty()
+                    && guards == *path
+                    && pos.vars() == [lp.binder]
+                    && sym::var_coeff(&pos, lp.binder).is_some_and(|c| c > 0)
+                    && !self.accs.iter().any(|a| a.id == id)
+                    && ws
+                        .iter()
+                        .all(|w| self.word(w, Some(lp.binder)) && self.of_one_iteration(w)) =>
+            {
+                Some(lp.clone())
+            }
+            _ => None,
+        };
         // Or an accumulator of the loop it is in: found at the head of the loop, from where
         // the register holds `mma_K_acc`. Here it has to be the instruction that was meant.
         let (words, acc) = match self.accs.iter().find(|a| a.id == id).cloned() {
@@ -5380,6 +5430,7 @@ impl<'k> Walker<'k> {
                     (None, None)
                 }
             }
+            None if in_loop.is_some() => (words, None),
             None => (words.filter(|ws| stated && ws.iter().all(|w| self.word(w, None))), None),
         };
         self.event(Ev::Mma, span);
@@ -5392,6 +5443,15 @@ impl<'k> Walker<'k> {
                     .collect();
                 Reg { float: true, elems }
             }
+            // (in a loop: the result of the iteration)
+            (Some(ws), None) if in_loop.is_some() => {
+                let sig = mma::Sig::in_loop(self.kernel, id, ws);
+                let at = in_loop.as_ref().map(|lp| Sym::Var(lp.binder));
+                let elems = (0..4)
+                    .map(|k| Some(Val { sym: sig.result_at(k, at.as_ref()), ty: Ty::F32 }))
+                    .collect();
+                Reg { float: true, elems }
+            }
             (Some(ws), None) => {
                 let sig = mma::Sig::of(self.kernel, id, ws);
                 let elems = (0..4).map(|k| Some(Val { sym: sig.result(k), ty: Ty::F32 })).collect();
@@ -5400,7 +5460,7 @@ impl<'k> Walker<'k> {
             _ => unknown,
         };
         let origins = if words.is_some() { origins } else { Vec::new() };
-        self.proto.mmas.push(Mma { id, span, pos, guards, words, acc, ab, origins });
+        self.proto.mmas.push(Mma { id, span, pos, guards, words, acc, in_loop, ab, origins });
 
         let th = Ident::new(TH, span);
         let Expr::Call(c) = e else { return result };
@@ -5434,10 +5494,15 @@ impl<'k> Walker<'k> {
             name("s"),
         );
         let (c_arg, a_arg, b_arg) = (&args[0], &args[1], &args[2]);
-        // (an accumulator: the lemma is about one iteration, and is given where the warp is)
-        let (iteration, place) = match &looped {
-            Some(acc) => {
-                let v = self.proto.binders[acc.binder].exec.clone();
+        // (in a loop: the lemma is about one iteration, and is given where the warp is)
+        let of_iteration: Option<usize> = self
+            .plan
+            .as_ref()
+            .and_then(|plan| plan.mmas.get(id))
+            .and_then(|m| m.looped().map(|(binder, _, _)| binder));
+        let (iteration, place) = match of_iteration {
+            Some(binder) => {
+                let v = self.proto.binders[binder].exec.clone();
                 (
                     quote::quote_spanned! {span=> (#v as int), #p, },
                     quote::quote_spanned! {span=> let ghost #p = #th@.wpc; },
@@ -5511,10 +5576,10 @@ impl<'k> Walker<'k> {
             // Where a copy left the cell: the kernel's lemma for this word (`mma_K_from_J`).
             if o.value.is_some() {
                 let from = Ident::new(&format!("mma_{}_from_{}", id, j), span);
-                // (an accumulator: the lemma is about one iteration)
-                let at = match &looped {
-                    Some(acc) => {
-                        let v = self.proto.binders[acc.binder].exec.clone();
+                // (in a loop: the lemma is about one iteration)
+                let at = match of_iteration {
+                    Some(binder) => {
+                        let v = self.proto.binders[binder].exec.clone();
                         quote::quote_spanned! {span=> , (#v as int) }
                     }
                     None => proc_macro2::TokenStream::new(),
@@ -5566,7 +5631,7 @@ impl<'k> Walker<'k> {
                 // the lemma at `tid / 32` and at the position as the kernel's footprint has it:
                 // the step is written out here, one instance of the model's fact for each lane
                 // and register, so that no solver has to find it.
-                let at: Expr = match (&looped, planned_pos.as_ref().and_then(|x| x.as_int())) {
+                let at: Expr = match (of_iteration, planned_pos.as_ref().and_then(|x| x.as_int())) {
                     (Some(_), _) => parse_quote_spanned! {span=> #p },
                     (None, Some(k)) => {
                         let k = proc_macro2::Literal::i128_unsuffixed(k);
@@ -7694,6 +7759,17 @@ impl<'k> Walker<'k> {
         if levels.block {
             self.phase_at_loop_edge(span);
         }
+        // The loop of which an instruction that accumulates into no register may be stated
+        // for every iteration: one in which a register may be an accumulator.
+        let outer_looping = self.looping.take();
+        if let Some((lo, hi)) = &for_accs {
+            if self.iterations_stated(plain, lo, hi) {
+                let (trips, _) = self.trips(lo, hi);
+                let end = add(lo.clone(), trips);
+                self.looping =
+                    Some((mma::InLoop { binder: b, lo: lo.clone(), end }, self.path.clone()));
+            }
+        }
         // The registers the loop accumulates into: at the head of an iteration each holds
         // what the iterations before computed.
         let accs = match &for_accs {
@@ -7764,6 +7840,7 @@ impl<'k> Walker<'k> {
         self.kept_depth -= deep;
         self.env.pop();
         self.active.pop();
+        self.looping = outer_looping;
         if carried.is_some() {
             self.carrying = None;
             self.proto.carried = carried.clone();
@@ -9434,6 +9511,7 @@ pub fn infer(kernel: &Kernel) -> Result<Inferred, Vec<Error>> {
         lower_log: Vec::new(),
         lowerings: None,
         carrying: None,
+        looping: None,
         carried_out: None,
         shfl_seq: 0,
     };
