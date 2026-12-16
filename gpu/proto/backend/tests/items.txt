@@ -1,0 +1,27 @@
+# ID  what has to happen  FILE or FILE+HOST  what the output has to contain, in this order, separated by `|`
+# ---- programs that run: verified, built, and the device gives what Verus proved
+BP1  runs     ../../../tests/kernels/contents/gather.rs  download [77] = 77
+BP2  runs     step_ahead.rs  get [0] = 100|get [0] = 101|get [0] = 102|get [0] = 103|get [0] = 104|get [0] = 105|get [0] = 106|get [0] = 107|get [0] = 100
+BP3  runs     product_between_branches.rs  download [7] = 1098907648
+BP4  runs     ../../../tests/kernels/tensor/head_normalised.rs  after attend 1 32
+BP5  runs     not_a_number.rs  download [5] = 2147483647|download [37] = 2147483647
+BP6  runs     two_host_threads.rs+two_host_threads_host.rs  23 verified, 0 errors|cells 8c55f0c436af7945|download|download
+# ---- programs that do not: a page that does not exist; another program for the device than for Verus; a kernel object without device code; a host buffer made from the inside of another one
+BN1  refused  page_out_of_range.rs  pt[i] < 4
+BN2  refused  two_programs.rs  `cfg`
+BN3  refused  object_by_hand.rs  no device code for the kernel object
+BN4  refused  two_host_threads.rs+host_buffer_by_hand.rs  field `rt` of struct `gpu::HostBuf` is private
+# ---- the check of the PTX
+BX1  accepts  ptx/loop_unrolled.ptx  6 collective
+BX2  accepts  ptx/shuffle_for_a_warp.ptx  1 collective
+BX3  refuses  ptx/shuffle_in_two_arms.ptx  shfl.sync
+BX4  refuses  ptx/product_in_one_arm.ptx  mma.sync
+BX5  refuses  ptx/barrier_for_some.ptx  bar.sync
+BX6  refuses  ptx/shuffle_under_a_predicate.ptx  under a predicate
+BX7  refuses  ptx/shuffle_in_a_loop_of_the_lane.ptx  shfl.sync
+BX8  refuses  ptx/value_set_in_a_branch.ptx  bar.warp.sync
+BX9  refuses  ptx/value_of_the_thread.ptx  bar.sync
+BX10 refuses  ptx/return_for_some.ptx  `ret` under a predicate
+BX11 refuses  ptx/two_conditions.ptx  bar.warp.sync
+BX12 refuses  ptx/atomic.ptx  atom.global.add.u32 %r1, [%rd2], 1`: not known to this check
+BX13 refuses  ptx/loop_without_end.ptx  a loop without an end

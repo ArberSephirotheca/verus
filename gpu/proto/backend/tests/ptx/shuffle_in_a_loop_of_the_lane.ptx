@@ -1,0 +1,11 @@
+// Written by hand: each lane goes round as often as its index says.
+.visible .entry k(.param .u64 k_param_0)
+{
+	mov.u32 %r1, %tid.x;
+$L1:
+	shfl.sync.bfly.b32 %r2, %r1, 1, 31, -1;
+	add.s32 %r1, %r1, -1;
+	setp.gt.s32 %p1, %r1, 0;
+	@%p1 bra $L1;
+	ret;
+}

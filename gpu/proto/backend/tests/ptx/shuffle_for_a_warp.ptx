@@ -1,0 +1,10 @@
+// Written by hand: a shuffle of the first warp only. The guard is the same in every lane of a warp.
+.visible .entry k(.param .u64 k_param_0)
+{
+	mov.u32 %r1, %tid.x;
+	setp.ge.u32 %p1, %r1, 32;
+	@%p1 bra $L1;
+	shfl.sync.bfly.b32 %r2, %r1, 1, 31, -1;
+$L1:
+	ret;
+}

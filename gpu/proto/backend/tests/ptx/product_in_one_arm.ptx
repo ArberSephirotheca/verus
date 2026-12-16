@@ -1,0 +1,41 @@
+// What rustc makes of product_between_branches.rs without the warp barrier of the runtime.
+.visible .entry two_arms(
+	.param .u64 .ptr .align 1 two_arms_param_0,
+	.param .u64 .ptr .align 1 two_arms_param_1,
+	.param .u64 .ptr .align 1 two_arms_param_2,
+	.param .u64 .ptr .align 1 two_arms_param_3
+)
+{
+	.reg .pred 	%p<2>;
+	.reg .b32 	%r<8>;
+	.reg .b64 	%rd<14>;
+
+	ld.param.b64 	%rd6, [two_arms_param_0];
+	ld.param.b64 	%rd7, [two_arms_param_1];
+	cvta.to.global.u64 	%rd1, %rd7;
+	ld.param.b64 	%rd8, [two_arms_param_2];
+	cvta.to.global.u64 	%rd2, %rd8;
+	ld.param.b64 	%rd9, [two_arms_param_3];
+	cvta.to.global.u64 	%rd3, %rd9;
+	cvta.to.global.u64 	%rd4, %rd6;
+	mov.u32 	%r1, %tid.x;
+	setp.gt.u32 	%p1, %r1, 7;
+	@%p1 bra 	$L__BB2_2;
+	cvt.u64.u32 	%rd5, %r1;
+	shl.b64 	%rd10, %rd5, 2;
+	add.s64 	%rd11, %rd1, %rd10;
+	ld.global.b32 	%r2, [%rd11];
+	add.s64 	%rd12, %rd2, %rd10;
+	st.global.b32 	[%rd12], %r2;
+	mov.b32 	%r3, 0f00000000;
+	mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32
+		{%r4, %r5, %r6, %r7},
+		{%r2, %r2, %r2, %r2},
+		{%r2, %r2},
+		{%r3, %r3, %r3, %r3};
+	add.s64 	%rd13, %rd3, %rd10;
+	st.global.b32 	[%rd13], %r4;
+$L__BB2_2:
+	ret;
+
+}

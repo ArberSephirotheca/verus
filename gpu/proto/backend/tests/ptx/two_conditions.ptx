@@ -1,0 +1,16 @@
+// `tid < 32` has one value in each warp, but the branch is on `tid < 32 && tid != 0`.
+.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry k()
+{
+	.reg .pred 	%p<3>;
+	.reg .b32 	%r<2>;
+	mov.u32 	%r1, %tid.x;
+	setp.ne.b32 	%p1, %r1, 0;
+	setp.lt.and.u32 	%p2, %r1, 32, %p1;
+	@%p2 bra 	$L__BB0_2;
+	bar.warp.sync 	0xffffffff;
+$L__BB0_2:
+	ret;
+}

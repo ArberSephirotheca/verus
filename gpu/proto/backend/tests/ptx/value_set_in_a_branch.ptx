@@ -1,0 +1,16 @@
+// Written by hand: the guard is made of constants, set in the arms of a branch on the lane.
+.visible .entry k(.param .u64 k_param_0)
+{
+	mov.u32 %r1, %tid.x;
+	and.b32 %r2, %r1, 1;
+	setp.eq.b32 %p1, %r2, 0;
+	mov.b32 %r3, 0;
+	@%p1 bra $L1;
+	mov.b32 %r3, 1;
+$L1:
+	setp.eq.b32 %p2, %r3, 0;
+	@%p2 bra $L2;
+	bar.warp.sync -1;
+$L2:
+	ret;
+}

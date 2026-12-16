@@ -1,0 +1,10 @@
+// Written by hand: a barrier that the first warp skips.
+.visible .entry k(.param .u64 k_param_0)
+{
+	mov.u32 %r1, %tid.x;
+	setp.lt.u32 %p1, %r1, 32;
+	@%p1 bra $L1;
+	bar.sync 0;
+$L1:
+	ret;
+}

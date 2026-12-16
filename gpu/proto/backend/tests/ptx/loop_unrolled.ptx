@@ -1,0 +1,120 @@
+// A loop with barriers that LLVM unrolled by two (copies/, KC2): every guard is the same in the block.
+.visible .entry tiles(
+	.param .u32 tiles_param_0,
+	.param .u64 .ptr .align 1 tiles_param_1,
+	.param .u64 .ptr .align 1 tiles_param_2,
+	.param .u32 tiles_param_3,
+	.param .u32 tiles_param_4
+)
+{
+	.reg .pred 	%p<8>;
+	.reg .b32 	%r<23>;
+	.reg .b64 	%rd<35>;
+
+	ld.param.b64 	%rd9, [tiles_param_1];
+	ld.param.b32 	%r4, [tiles_param_0];
+	ld.param.b64 	%rd12, [tiles_param_2];
+	cvta.to.global.u64 	%rd1, %rd12;
+	ld.param.b32 	%rd13, [tiles_param_3];
+	mov.b64 	%rd14, anon_$_b00326229b451833eedc1d81ff6a3a9a_$_0;
+	add.s64 	%rd2, %rd14, %rd13;
+	cvta.shared.u64 	%rd15, %rd2;
+	ld.param.b32 	%rd16, [tiles_param_4];
+	mov.b64 	%rd17, anon_$_b00326229b451833eedc1d81ff6a3a9a_$_1;
+	add.s64 	%rd3, %rd17, %rd16;
+	cvta.shared.u64 	%rd4, %rd3;
+	mov.u32 	%r5, %tid.x;
+	cvt.u64.u32 	%rd5, %r5;
+	mul.wide.u32 	%rd18, %r5, 4;
+	add.s64 	%rd25, %rd15, %rd18;
+	add.s64 	%rd11, %rd9, %rd18;
+	cvta.to.shared.u64 %rd10, %rd25;
+cp.async.ca.shared.global [%rd10], [%rd11], 4;
+	cp.async.commit_group;
+	setp.eq.b32 	%p1, %r4, 0;
+	mov.b32 	%r20, 0;
+	cvt.u32.u64 	%r18, %rd5;
+	@%p1 bra 	$L__BB2_11;
+	add.s32 	%r6, %r18, 1;
+	and.b32 	%r7, %r6, 63;
+	cvt.u64.u32 	%rd6, %r7;
+	shl.b64 	%rd19, %rd5, 2;
+	add.s64 	%rd28, %rd4, %rd19;
+	setp.eq.b32 	%p2, %r4, 1;
+	mov.b32 	%r20, 0;
+	shl.b64 	%rd34, %rd6, 2;
+	mov.b32 	%r22, %r20;
+	@%p2 bra 	$L__BB2_8;
+	and.b32 	%r1, %r4, 1;
+	and.b32 	%r22, %r4, -2;
+	add.s64 	%rd7, %rd2, %rd34;
+	add.s64 	%rd8, %rd3, %rd34;
+	add.s32 	%r19, %r18, 128;
+	mov.b32 	%r20, 0;
+	mov.b32 	%r21, %r20;
+	bra.uni 	$L__BB2_3;
+$L__BB2_6:
+	cp.async.commit_group;
+	cp.async.wait_group 1;
+	bar.sync 	0;
+	ld.shared.b32 	%r11, [%rd8];
+	add.s32 	%r20, %r11, %r2;
+	bar.sync 	0;
+	add.s32 	%r19, %r19, 128;
+	setp.eq.b32 	%p5, %r22, %r21;
+	@%p5 bra 	$L__BB2_7;
+$L__BB2_3:
+	add.s32 	%r8, %r21, 1;
+	setp.lt.u32 	%p3, %r8, %r4;
+	@!%p3 bra 	$L__BB2_4;
+	add.s32 	%r9, %r19, -64;
+	mul.wide.u32 	%rd20, %r9, 4;
+	add.s64 	%rd22, %rd9, %rd20;
+	cvta.to.shared.u64 %rd21, %rd28;
+cp.async.ca.shared.global [%rd21], [%rd22], 4;
+$L__BB2_4:
+	cp.async.commit_group;
+	cp.async.wait_group 1;
+	bar.sync 	0;
+	ld.shared.b32 	%r10, [%rd7];
+	add.s32 	%r2, %r10, %r20;
+	bar.sync 	0;
+	add.s32 	%r21, %r21, 2;
+	setp.ge.u32 	%p4, %r21, %r4;
+	@%p4 bra 	$L__BB2_6;
+	mul.wide.u32 	%rd23, %r19, 4;
+	add.s64 	%rd26, %rd9, %rd23;
+	cvta.to.shared.u64 %rd24, %rd25;
+cp.async.ca.shared.global [%rd24], [%rd26], 4;
+	bra.uni 	$L__BB2_6;
+$L__BB2_7:
+	setp.eq.b32 	%p6, %r1, 0;
+	@%p6 bra 	$L__BB2_11;
+$L__BB2_8:
+	add.s32 	%r3, %r22, 1;
+	setp.ge.u32 	%p7, %r3, %r4;
+	@%p7 bra 	$L__BB2_10;
+	shl.b32 	%r12, %r3, 6;
+	add.s32 	%r13, %r12, %r18;
+	mul.wide.u32 	%rd30, %r13, 4;
+	add.s64 	%rd29, %rd9, %rd30;
+	cvta.to.shared.u64 %rd27, %rd28;
+cp.async.ca.shared.global [%rd27], [%rd29], 4;
+$L__BB2_10:
+	cp.async.commit_group;
+	cp.async.wait_group 1;
+	bar.sync 	0;
+	add.s64 	%rd31, %rd2, %rd34;
+	ld.shared.b32 	%r14, [%rd31];
+	add.s32 	%r20, %r14, %r20;
+	bar.sync 	0;
+$L__BB2_11:
+	mov.u32 	%r15, %ctaid.x;
+	shl.b32 	%r16, %r15, 6;
+	add.s32 	%r17, %r16, %r18;
+	mul.wide.u32 	%rd32, %r17, 4;
+	add.s64 	%rd33, %rd1, %rd32;
+	st.global.b32 	[%rd33], %r20;
+	ret;
+
+}

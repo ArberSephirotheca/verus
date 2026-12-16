@@ -1,0 +1,36 @@
+// What rustc makes of one shuffle written as `asm!` between two branches on the lane.
+.visible .entry shuffle_asm(
+	.param .u64 .ptr .align 1 shuffle_asm_param_0,
+	.param .u64 .ptr .align 1 shuffle_asm_param_1
+)
+{
+	.reg .pred 	%p<2>;
+	.reg .b32 	%r<8>;
+	.reg .b64 	%rd<10>;
+
+	ld.param.b64 	%rd3, [shuffle_asm_param_0];
+	cvta.to.global.u64 	%rd4, %rd3;
+	ld.param.b64 	%rd5, [shuffle_asm_param_1];
+	cvta.to.global.u64 	%rd1, %rd5;
+	mov.u32 	%r2, %tid.x;
+	cvt.u64.u32 	%rd2, %r2;
+	mul.wide.u32 	%rd6, %r2, 4;
+	add.s64 	%rd7, %rd4, %rd6;
+	ld.global.b32 	%r1, [%rd7];
+	and.b32 	%r3, %r2, 31;
+	setp.gt.u32 	%p1, %r3, 6;
+	@%p1 bra 	$L__BB4_2;
+	mul.lo.s32 	%r6, %r1, 3;
+	shfl.sync.bfly.b32 %r5, %r6, 1, 31, 0xffffffff;
+	add.s32 	%r7, %r5, 1;
+	bra.uni 	$L__BB4_3;
+$L__BB4_2:
+	shfl.sync.bfly.b32 %r4, %r1, 1, 31, 0xffffffff;
+	xor.b32 	%r7, %r4, 5;
+$L__BB4_3:
+	shl.b64 	%rd8, %rd2, 2;
+	add.s64 	%rd9, %rd1, %rd8;
+	st.global.b32 	[%rd9], %r7;
+	ret;
+
+}

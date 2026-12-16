@@ -1,0 +1,9 @@
+// Written by hand: no branch, and still not every lane.
+.visible .entry k(.param .u64 k_param_0)
+{
+	mov.u32 %r1, %tid.x;
+	and.b32 %r2, %r1, 1;
+	setp.eq.b32 %p1, %r2, 0;
+	@%p1 shfl.sync.bfly.b32 %r3, %r1, 1, 31, -1;
+	ret;
+}
