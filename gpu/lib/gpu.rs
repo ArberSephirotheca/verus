@@ -2029,10 +2029,12 @@ impl Device {
 
 // ---- Values (RFC 0005): what the host knows of the contents of global buffers ---------------
 impl Device {
-    /// Contents of the global buffer `buf`, between launches.
+    /// Contents of the global buffer `buf` once everything that the host has queued so far has
+    /// run (RFC 0017): the launches and the copies of one device run one after the other, in
+    /// the order in which the host calls them, and a call may return before they have run.
     pub uninterp spec fn mem(&self, buf: nat, i: int) -> u32;
 
-    /// Host to device, one cell (a stand-in for a copy of a slice).
+    /// Host to device, one cell (a stand-in for a copy of a slice). `v` is taken at the call.
     #[verifier::external_body]
     pub fn upload(&mut self, b: &Buf, i: u32, v: u32)
         requires
@@ -2051,7 +2053,7 @@ impl Device {
         unimplemented!()
     }
 
-    /// Device to host, one cell.
+    /// Device to host, one cell. Waits until everything queued before it has run.
     #[verifier::external_body]
     pub fn download(&self, b: &Buf, i: u32) -> (v: u32)
         requires
@@ -2060,6 +2062,126 @@ impl Device {
             i < b.len(),
         ensures
             v == self.mem(b.id(), i as int),
+    {
+        unimplemented!()
+    }
+}
+
+// ---- Queued copies (RFC 0017): host memory that a copy in the queue holds --------------------
+// The device reads or writes the host's buffer at a moment that the host does not know, so from
+// the call to the moment the copy has run the buffer is not the host's: `copy_in` and `copy_out`
+// take it away, and `Queued::wait` gives it back. A buffer has one owner (neither type is `Copy`
+// or `Clone`, and neither can be made by hand), so a program that touches a buffer in the queue
+// is not Rust.
+
+/// An array of cells in page-locked host memory.
+#[verifier::external_body]
+pub struct HostBuf {
+    _private: (),
+}
+
+impl View for HostBuf {
+    type V = Seq<u32>;
+
+    uninterp spec fn view(&self) -> Seq<u32>;
+}
+
+impl HostBuf {
+    #[verifier::external_body]
+    pub fn len(&self) -> (n: u32)
+        ensures
+            n == self@.len(),
+    {
+        unimplemented!()
+    }
+
+    #[verifier::external_body]
+    pub fn get(&self, i: u32) -> (v: u32)
+        requires
+            i < self@.len(),  // OBL[host-buffer: an index beyond the end of a host buffer]
+        ensures
+            v == self@[i as int],
+    {
+        unimplemented!()
+    }
+
+    #[verifier::external_body]
+    pub fn set(&mut self, i: u32, v: u32)
+        requires
+            i < old(self)@.len(),  // OBL[host-buffer: an index beyond the end of a host buffer]
+        ensures
+            final(self)@ == old(self)@.update(i as int, v),
+    {
+        unimplemented!()
+    }
+}
+
+/// A host buffer that a copy in the queue holds. Its view is what the buffer holds once the
+/// copy has run.
+#[verifier::external_body]
+pub struct Queued {
+    _private: (),
+}
+
+impl View for Queued {
+    type V = Seq<u32>;
+
+    uninterp spec fn view(&self) -> Seq<u32>;
+}
+
+impl Queued {
+    /// Waits until the copy has run, and no longer (what was queued after it may still be
+    /// running), and gives the buffer back. Does not return if the copy or anything queued
+    /// before it failed.
+    #[verifier::external_body]
+    pub fn wait(self) -> (h: HostBuf)
+        ensures
+            h@ == self@,
+    {
+        unimplemented!()
+    }
+}
+
+impl Device {
+    /// A page-locked host buffer of `len` cells.
+    #[verifier::external_body]
+    pub fn alloc_host(&self, len: u32) -> (h: HostBuf)
+        ensures
+            h@.len() == len,
+    {
+        unimplemented!()
+    }
+
+    /// Queue a copy of the whole of `h` to the cells of `b` from `at` on.
+    #[verifier::external_body]
+    pub fn copy_in(&mut self, h: HostBuf, b: &Buf, at: u32) -> (q: Queued)
+        requires
+            old(self).allocated().contains(b.id()),  // OBL[copy-buffer: a copy names a buffer that this device did not allocate]
+            !b.shared(),  // OBL[copy-buffer: a copy between the host and a shared array]
+            at + h@.len() <= b.len(),  // OBL[copy-bounds: a copy ends beyond the end of the buffer]
+        ensures
+            final(self).allocated() == old(self).allocated(),
+            q@ == h@,
+            forall|buf: nat, j: int| #[trigger]
+                final(self).mem(buf, j) == (if buf == b.id() && at <= j < at + h@.len() {
+                    h@[j - at]
+                } else {
+                    old(self).mem(buf, j)
+                }),
+    {
+        unimplemented!()
+    }
+
+    /// Queue a copy of the cells of `b` from `at` on to the whole of `h`.
+    #[verifier::external_body]
+    pub fn copy_out(&self, b: &Buf, at: u32, h: HostBuf) -> (q: Queued)
+        requires
+            self.allocated().contains(b.id()),  // OBL[copy-buffer: a copy names a buffer that this device did not allocate]
+            !b.shared(),  // OBL[copy-buffer: a copy between the host and a shared array]
+            at + h@.len() <= b.len(),  // OBL[copy-bounds: a copy ends beyond the end of the buffer]
+        ensures
+            q@.len() == h@.len(),
+            forall|k: int| 0 <= k < h@.len() ==> #[trigger] q@[k] == self.mem(b.id(), at + k),
     {
         unimplemented!()
     }

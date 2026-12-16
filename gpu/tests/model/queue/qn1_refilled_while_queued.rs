@@ -1,5 +1,5 @@
-// QN1  the bug that two_steps.cu shows on a device: the host writes the page of step 2 into the
-//      buffer whose copy for step 1 is still queued.
+// QN1  the host writes the page of step 2 into the buffer whose copy for step 1 is still queued.
+//      In CUDA this runs, and step 1 then reads the page of step 2.
 //      -> rejected: the buffer is not the host's.
 use crate::gpu::*;
 use vstd::prelude::*;

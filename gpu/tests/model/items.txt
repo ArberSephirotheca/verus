@@ -304,5 +304,24 @@ TL4      verifies tile_loop/tl4_expansion_target_register_changed_between_produc
 TLN5     rejected tile_loop/tln5_operand_of_a_shuffle_stated_stale.rs
 TLN6     rejected tile_loop/tln6_host_claims_no_factor.rs
 TLN7     rejected tile_loop/tln7_author_takes_one_maximum_for_a_row.rs
+# ---- one queue per device, and host memory that a queued copy holds (RFC 0017): the rule that makes `Device::mem` the contents once everything queued has run, proved on an explicit model of a device with one queue
+QJ1      verifies queue/qj1_the_queue_is_eager.rs
+# ---- accepted: the next step prepared in a second buffer while the first may be queued; a loop that stays one step ahead of the device; a kernel object that refers to a variable of the host
+QP1      verifies queue/qp1_next_step_prepared.rs
+QP2      verifies queue/qp2_a_step_ahead.rs
+QP3      verifies queue/qp3_arguments_at_the_call.rs
+# ---- rejected: the buffer refilled while its copy is queued; a result read before it is there; one copy waited for twice; a borrow kept across the copy; the result of a later step claimed; a queued page table out of range; copies that do not fit; buffers made by hand, and cloned; a kernel that reads host memory
+QN1      rejected queue/qn1_refilled_while_queued.rs
+QN2      rejected queue/qn2_result_read_early.rs
+QN3      rejected queue/qn3_waited_twice.rs
+QN4      rejected queue/qn4_a_borrow_kept.rs
+QN5      rejected queue/qn5_result_of_the_wrong_step.rs
+QN6      rejected queue/qn6_page_out_of_range.rs
+QN7      rejected queue/qn7_bounds_and_buffers.rs
+QN8      rejected queue/qn8_made_by_hand.rs
+QN9      rejected queue/qn9_cloned.rs
+QN10     rejected queue/qn10_kernel_reads_host_memory.rs
+# ---- probes: the new contracts are not contradictory and do not prove too much
+QV1      rejected queue/qv1_vacuity_of_the_new_contracts.rs
 # ---- the template for a new kernel written against the model: commented step by step, and checked like every item so that it stays true
 TPL      verifies template/kernel_template.rs

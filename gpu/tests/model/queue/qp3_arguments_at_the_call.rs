@@ -2,7 +2,7 @@
 //      the variable after the launch, when the kernel may not have begun.
 //      -> verifies: the launch takes its arguments at the call, and the kernel stores 3. This is
 //      a demand on a backend and not a fact about a device: the argument buffer of the launch
-//      has to hold the value, not the address of the variable (RFC 0017, what is assumed).
+//      has to hold the value, not the address of the variable (gpu/ASSUMPTIONS.md, a backend).
 use crate::gpu::*;
 use vstd::prelude::*;
 

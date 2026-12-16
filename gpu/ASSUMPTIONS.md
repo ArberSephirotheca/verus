@@ -59,6 +59,15 @@ are about a launch that has finished (partial correctness).
 - 16-bit floats. The two conversions between `f32` and BF16 are each a function of its
   operand, and the result of the conversion to BF16 has 16 bits (`lemma_bf16_is_16_bits`,
   the one assumed lemma). No law relates the two conversions, and no pattern is computed.
+- One queue per device. The launches and the copies of a `Device` run one after the other, in
+  the order in which the host calls them, and each finds what the one before left. A call may
+  return before they have run: `Device::mem` is what the memory holds once everything queued
+  so far has run. CUDA says this of the operations of a stream, with two exceptions that a
+  backend must not use: programmatic dependent launches, which let two kernels overlap, and
+  the batched asynchronous copies. That the host cannot tell such a device from one that runs
+  each operation inside the call is proved on a model of the queue
+  (`tests/model/queue/qj1_the_queue_is_eager.rs`), given that the host does not touch a
+  buffer that a queued copy holds. Rust checks that: the copy takes the `HostBuf` away.
 
 ## The participation pass and the kernel profile
 
@@ -129,6 +138,16 @@ There is none in this tree. One must keep every primitive where the source put i
 float operation into the instruction it is named after without reassociation or
 contraction, and not treat a load from a cell that was never stored to as undefined.
 
+One that queues launches and copies must also:
+
+- look for an error in `Queued::wait` and in `Device::download`, where an error of anything
+  queued before may first come to light, and not return if there is one: what they promise
+  rests on everything before them;
+- take the arguments of a launch at the call. A kernel object written by hand can refer to a
+  variable of the host, which the host may change after the call
+  (`tests/model/queue/qp3_arguments_at_the_call.rs`); what cannot be copied has to be refused;
+- keep the memory of a `Queued` until its copy has run, also when the host drops or forgets it.
+
 ## Also trusted, and not trusted
 
 Verus, rustc and Z3, and the changes this branch makes to upstream files
@@ -168,7 +187,7 @@ the clauses of the launch contract. A clause that the author wrote (`requires`,
 the two statements. A host is verified against the restated one (`gpu/x expand` shows it), so
 what Verus proves of a host holds of the expansion whatever the author meant.
 
-Comments cite the decisions behind the model and the kernel syntax as RFC 0001 to 0016. An RFC
+Comments cite the decisions behind the model and the kernel syntax as RFC 0001 to 0017. An RFC
 is in `rfcs/` while it is a decision that is not yet code. When all of it is built it is
 deleted: the code, the cases and this file say what holds, and the text is in the history
 of this branch (`git log --diff-filter=D --name-only -- gpu/rfcs`).
