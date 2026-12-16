@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Full participation, on the PTX that a compiler made.
 
-usage: ptx.py FILE.ptx
+usage: ptx.py FILE.ptx      (gpu/tools/device.py runs it on every program)
 
 Verus proves for the source that every lane of a warp reaches the same warp operation, and every
 thread of a block the same barrier. A compiler may undo that: it may copy the operation into the

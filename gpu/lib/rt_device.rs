@@ -1,4 +1,4 @@
-// TRUSTED. The device half of the runtime (RFC 0018): what each operation of the model is on a
+// TRUSTED. The device half of the runtime: what each operation of the model is on a
 // GPU. `gpu.rs` states the contract of an operation and calls the function of the same name here.
 // Compiled for nvptx64 only. `rt_host.rs` is the other half.
 //
@@ -179,7 +179,7 @@ pub fn cp_async_wait(n: u32) {
     }
 }
 
-// ---- the entry of a kernel: `build.py` writes one for each `kernel fn`
+// ---- the entry of a kernel: `tools/device.py` writes one for each `kernel fn`
 impl super::Buf {
     #[inline(always)]
     pub unsafe fn global_at(ptr: *mut u32) -> Self {

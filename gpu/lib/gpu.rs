@@ -28,6 +28,17 @@ use vstd::prelude::*;
 
 verus! {
 
+/// What the functions below do: on the device, and on the host.
+#[cfg(target_arch = "nvptx64")]
+#[path = "rt_device.rs"]
+#[verifier::external]
+pub(crate) mod rt;
+
+#[cfg(not(target_arch = "nvptx64"))]
+#[path = "rt_host.rs"]
+#[verifier::external]
+pub(crate) mod rt;
+
 // =====================================================================================
 // 1. Launch model
 // =====================================================================================
@@ -938,7 +949,7 @@ impl<K: Protocol> Thread<K> {
                 ),
         opens_invariants none
     {
-        unimplemented!()
+        rt::cp_async_commit()
     }
 
     /// `cp.async.wait_group n`: wait until the copies of every committed group of this
@@ -983,7 +994,7 @@ impl<K: Protocol> Thread<K> {
                 final(self).flights().contains_key(d) ==> #[trigger] final(self).flights()[d] == old(self).flights()[d],
         opens_invariants none
     {
-        unimplemented!()
+        rt::cp_async_wait(n)
     }
 
     /// The value this thread leaves in (buf, i) if it leaves the block phase now: its last
@@ -1031,7 +1042,6 @@ impl<K: Protocol> Thread<K> {
             step(self@.kernel, self@.launch, self@.cphase, bp@, buf@, i@),
         opens_invariants none
     {
-        unimplemented!()
     }
 
     // ---- launch queries -------------------------------------------------------------
@@ -1042,7 +1052,7 @@ impl<K: Protocol> Thread<K> {
             r == self@.tid,
         opens_invariants none
     {
-        unimplemented!()
+        rt::thread_idx()
     }
 
     /// blockDim.x
@@ -1052,7 +1062,7 @@ impl<K: Protocol> Thread<K> {
             r == self@.launch.bdim,
         opens_invariants none
     {
-        unimplemented!()
+        rt::block_dim()
     }
 
     /// blockIdx.x
@@ -1062,7 +1072,7 @@ impl<K: Protocol> Thread<K> {
             r == self@.launch.bidx,
         opens_invariants none
     {
-        unimplemented!()
+        rt::block_idx()
     }
 
     /// gridDim.x
@@ -1072,7 +1082,7 @@ impl<K: Protocol> Thread<K> {
             r == self@.launch.gdim,
         opens_invariants none
     {
-        unimplemented!()
+        rt::grid_dim()
     }
 
     /// `%cluster_ctarank` (`cluster.block_rank()`): rank of the block in its cluster
@@ -1083,7 +1093,7 @@ impl<K: Protocol> Thread<K> {
             r < self@.launch.cdim,
         opens_invariants none
     {
-        unimplemented!()
+        rt::cluster()
     }
 
     /// `%cluster_nctarank` (`cluster.dim_blocks().x`): number of blocks in a cluster
@@ -1093,7 +1103,7 @@ impl<K: Protocol> Thread<K> {
             r == self@.launch.cdim,
         opens_invariants none
     {
-        unimplemented!()
+        rt::cluster()
     }
 
     // ---- barriers -------------------------------------------------------------------
@@ -1114,7 +1124,7 @@ impl<K: Protocol> Thread<K> {
             final(self).flights() == old(self).flights(),  // asynchronous copies (RFC 0009)
         opens_invariants none
     {
-        unimplemented!()
+        rt::cluster()
     }
 
     /// __syncthreads(): block barrier. Advances the block phase.
@@ -1131,7 +1141,7 @@ impl<K: Protocol> Thread<K> {
             final(self).flights() == old(self).flights(),  // asynchronous copies (RFC 0009)
         opens_invariants none
     {
-        unimplemented!()
+        rt::sync_threads()
     }
 
     /// __syncwarp(): warp barrier (full mask). Advances the warp phase.
@@ -1146,7 +1156,7 @@ impl<K: Protocol> Thread<K> {
             final(self).flights() == old(self).flights(),  // asynchronous copies (RFC 0009)
         opens_invariants none
     {
-        unimplemented!()
+        rt::sync_warp()
     }
 
     // ---- declared-uniform control ------------------------------------------------------
@@ -1224,7 +1234,7 @@ impl<K: Protocol> Thread<K> {
             ) && old(self)@.operand_ok(src as nat, r),
         opens_invariants none
     {
-        unimplemented!()
+        rt::shfl(v, src)
     }
 
     /// __shfl_xor_sync(0xffffffff, v, mask): the operand of lane `lane ^ mask`.
@@ -1248,7 +1258,7 @@ impl<K: Protocol> Thread<K> {
             ) && old(self)@.operand_ok(xor_lane(old(self)@.lane(), mask), r),
         opens_invariants none
     {
-        unimplemented!()
+        rt::shfl_xor(v, mask)
     }
 
     /// warp_reduce_sum(v): the wrapping sum of the operands of all lanes of the warp.
@@ -1277,7 +1287,7 @@ impl<K: Protocol> Thread<K> {
                 ),
         opens_invariants none
     {
-        unimplemented!()
+        rt::reduce_sum(v)
     }
 
     // ---- tensor cores: safety, and the value as far as PTX specifies it (RFC 0008) ---------
@@ -1344,7 +1354,7 @@ impl<K: Protocol> Thread<K> {
                 ),
         opens_invariants none
     {
-        unimplemented!()
+        rt::mma_bf16(c, a, b)
     }
 }
 
@@ -1489,7 +1499,7 @@ pub fn f_add(a: f32, b: f32) -> (r: f32)
         r == fadd(a, b),
     opens_invariants none
 {
-    a + b
+    rt::f_add(a, b)
 }
 
 #[verifier::external_body]
@@ -1498,7 +1508,7 @@ pub fn f_sub(a: f32, b: f32) -> (r: f32)
         r == fsub(a, b),
     opens_invariants none
 {
-    a - b
+    rt::f_sub(a, b)
 }
 
 #[verifier::external_body]
@@ -1507,7 +1517,7 @@ pub fn f_mul(a: f32, b: f32) -> (r: f32)
         r == fmul(a, b),
     opens_invariants none
 {
-    a * b
+    rt::f_mul(a, b)
 }
 
 #[verifier::external_body]
@@ -1516,7 +1526,7 @@ pub fn f_div(a: f32, b: f32) -> (r: f32)
         r == fdiv(a, b),
     opens_invariants none
 {
-    a / b
+    rt::f_div(a, b)
 }
 
 #[verifier::external_body]
@@ -1525,7 +1535,7 @@ pub fn f_max(a: f32, b: f32) -> (r: f32)
         r == fmax(a, b),
     opens_invariants none
 {
-    unimplemented!()
+    rt::f_max(a, b)
 }
 
 #[verifier::external_body]
@@ -1534,7 +1544,7 @@ pub fn f_exp2(a: f32) -> (r: f32)
         r == fexp2(a),
     opens_invariants none
 {
-    unimplemented!()
+    rt::f_exp2(a)
 }
 
 #[verifier::external_body]
@@ -1543,7 +1553,7 @@ pub fn f_log2(a: f32) -> (r: f32)
         r == flog2(a),
     opens_invariants none
 {
-    unimplemented!()
+    rt::f_log2(a)
 }
 
 #[verifier::external_body]
@@ -1586,7 +1596,7 @@ pub fn f_to_bf16(x: f32) -> (r: u32)
         r <= 0xffff,
     opens_invariants none
 {
-    unimplemented!()
+    rt::f_to_bf16(x)
 }
 
 #[verifier::external_body]
@@ -1597,7 +1607,7 @@ pub fn bf16_to_f(h: u32) -> (r: f32)
         r == f32_of_bf16(h),
     opens_invariants none
 {
-    unimplemented!()
+    rt::bf16_to_f(h)
 }
 
 /// Two 16-bit elements in one register, the first in the lower half.
@@ -1680,6 +1690,7 @@ pub open spec fn reduce_result(run: Run, warp: nat, pos: nat) -> u32 {
 pub struct Buf {
     ptr: *mut u32,
     len: usize,
+    shared: bool,
 }
 
 // The kernel object, hence its buffers, is shared by all threads of the launch.
@@ -1753,7 +1764,7 @@ impl Buf {
             th@.undisturbed(self.id(), i as int) ==> r == th.leaves(self.id(), i as int),
         opens_invariants none
     {
-        unimplemented!()
+        rt::read(self.ptr, i)
     }
 
     /// Distributed shared memory: load cell `i` of the instance of this `__shared__` array
@@ -1791,7 +1802,7 @@ impl Buf {
             ),  // OBL[conformance: remote load outside the declared footprint of the current phase]
         opens_invariants none
     {
-        unimplemented!()
+        rt::cluster()
     }
 
     /// Write cell `i`. Conformance: the cell is in the thread's write footprint for its
@@ -1811,7 +1822,7 @@ impl Buf {
             final(th).flights() == old(th).flights(),  // asynchronous copies (RFC 0009)
         opens_invariants none
     {
-        unimplemented!()
+        rt::write(self.ptr, i, v)
     }
 
     /// Asynchronous copies (RFC 0009). `cp.async.ca.shared.global [self + i], [src + j], 4`:
@@ -1876,7 +1887,8 @@ impl Buf {
             old(th)@.undisturbed(src.id(), j as int) ==> v@ == old(th).leaves(src.id(), j as int),
         opens_invariants none
     {
-        unimplemented!()
+        rt::cp_async(self.ptr, i, src.ptr, j, true);
+        Ghost::assume_new()
     }
 
     /// Zero fill (RFC 0014). `cp.async.ca.shared.global [self + i], [src + j], 4, n` with
@@ -1913,7 +1925,8 @@ impl Buf {
             old(th).carries(src.id(), j as int, take, v@),
         opens_invariants none
     {
-        unimplemented!()
+        rt::cp_async(self.ptr, i, src.ptr, j, take);
+        Ghost::assume_new()
     }
 
     /// Copies of 16 bytes (RFC 0014). `cp.async.cg.shared.global [self + i], [src + j], 16, n`
@@ -1966,7 +1979,8 @@ impl Buf {
             old(th).carries(src.id(), j + 3, take, v@[3]),
         opens_invariants none
     {
-        unimplemented!()
+        rt::cp_async16(self.ptr, i, src.ptr, j, take);
+        Ghost::assume_new()
     }
 }
 
@@ -1979,7 +1993,7 @@ impl Buf {
 /// The device as the host sees it. A launch borrows it exclusively.
 #[verifier::external_body]
 pub struct Device {
-    _private: (),
+    rt: rt::State,
 }
 
 impl Device {
@@ -1991,7 +2005,7 @@ impl Device {
         ensures
             d.allocated() == Set::<nat>::empty(),
     {
-        unimplemented!()
+        Device { rt: rt::device_new() }
     }
 
     /// Allocate a global buffer. Buffer identities are unique: the new one differs from every
@@ -2007,7 +2021,7 @@ impl Device {
             forall|buf: nat, i: int|
                 old(self).allocated().contains(buf) ==> #[trigger] final(self).mem(buf, i) == old(self).mem(buf, i),
     {
-        unimplemented!()
+        rt::alloc(&mut self.rt, len)
     }
 
     /// Declare a `__shared__` array of `len` cells: every block of a launch gets its own
@@ -2023,7 +2037,7 @@ impl Device {
             forall|buf: nat, i: int|
                 old(self).allocated().contains(buf) ==> #[trigger] final(self).mem(buf, i) == old(self).mem(buf, i),
     {
-        unimplemented!()
+        rt::alloc_shared(&mut self.rt, len)
     }
 }
 
@@ -2050,7 +2064,7 @@ impl Device {
                     old(self).mem(buf, j)
                 }),
     {
-        unimplemented!()
+        rt::upload(&mut self.rt, b, i, v)
     }
 
     /// Device to host, one cell. Waits until everything queued before it has run.
@@ -2063,7 +2077,7 @@ impl Device {
         ensures
             v == self.mem(b.id(), i as int),
     {
-        unimplemented!()
+        rt::download(&self.rt, b, i)
     }
 }
 
@@ -2077,7 +2091,7 @@ impl Device {
 /// An array of cells in page-locked host memory.
 #[verifier::external_body]
 pub struct HostBuf {
-    _private: (),
+    rt: rt::Host,
 }
 
 impl View for HostBuf {
@@ -2092,7 +2106,7 @@ impl HostBuf {
         ensures
             n == self@.len(),
     {
-        unimplemented!()
+        rt::host_len(&self.rt)
     }
 
     #[verifier::external_body]
@@ -2102,7 +2116,7 @@ impl HostBuf {
         ensures
             v == self@[i as int],
     {
-        unimplemented!()
+        rt::host_get(&self.rt, i)
     }
 
     #[verifier::external_body]
@@ -2112,7 +2126,7 @@ impl HostBuf {
         ensures
             final(self)@ == old(self)@.update(i as int, v),
     {
-        unimplemented!()
+        rt::host_set(&mut self.rt, i, v)
     }
 }
 
@@ -2120,7 +2134,7 @@ impl HostBuf {
 /// copy has run.
 #[verifier::external_body]
 pub struct Queued {
-    _private: (),
+    rt: rt::Ticket,
 }
 
 impl View for Queued {
@@ -2138,7 +2152,7 @@ impl Queued {
         ensures
             h@ == self@,
     {
-        unimplemented!()
+        HostBuf { rt: rt::queued_wait(self.rt) }
     }
 }
 
@@ -2149,7 +2163,7 @@ impl Device {
         ensures
             h@.len() == len,
     {
-        unimplemented!()
+        HostBuf { rt: rt::alloc_host(&self.rt, len) }
     }
 
     /// Queue a copy of the whole of `h` to the cells of `b` from `at` on.
@@ -2169,7 +2183,7 @@ impl Device {
                     old(self).mem(buf, j)
                 }),
     {
-        unimplemented!()
+        Queued { rt: rt::copy_in(&mut self.rt, h.rt, b, at) }
     }
 
     /// Queue a copy of the cells of `b` from `at` on to the whole of `h`.
@@ -2183,7 +2197,7 @@ impl Device {
             q@.len() == h@.len(),
             forall|k: int| 0 <= k < h@.len() ==> #[trigger] q@[k] == self.mem(b.id(), at + k),
     {
-        unimplemented!()
+        Queued { rt: rt::copy_out(&self.rt, b, at, h.rt) }
     }
 }
 
@@ -2238,7 +2252,8 @@ pub fn launch_v<K: Kernel + Sync>(dev: &mut Device, k: &K, bdim: u32) -> (run: G
                     ==> #[trigger] final(dev).mem(buf, i) == old(dev).mem(buf, i)
         }),
 {
-    unimplemented!()
+    rt::launch(&mut dev.rt, k, 1, bdim);
+    Ghost::assume_new()
 }
 
 // ---- Values on a grid (RFC 0006): a launch of several blocks, with what it does to memory -------------
@@ -2301,7 +2316,8 @@ pub fn launch_grid_v<K: Kernel + GridProtocol + Sync>(dev: &mut Device, k: &K, g
                 b < gdim ==> never_writes(*k, #[trigger] block_of(run@, gdim as nat, b, bdim as nat), buf, i))
                 ==> #[trigger] final(dev).mem(buf, i) == old(dev).mem(buf, i),
 {
-    unimplemented!()
+    rt::launch(&mut dev.rt, k, gdim, bdim);
+    Ghost::assume_new()
 }
 
 /// Every buffer that the footprints of `k` mention, for a launch of `gdim` blocks of `bdim`
@@ -2355,7 +2371,7 @@ pub fn launch<K: Kernel + Sync>(dev: &mut Device, k: &K, bdim: u32)
     ensures
         final(dev).allocated() == old(dev).allocated(),
 {
-    unimplemented!()
+    rt::launch(&mut dev.rt, k, 1, bdim)
 }
 
 /// `k<<<gdim, bdim>>>(..)`: launch a grid of `gdim` blocks of `bdim` threads, without cluster
@@ -2371,7 +2387,7 @@ pub fn launch_grid<K: Kernel + GridProtocol + Sync>(dev: &mut Device, k: &K, gdi
     ensures
         final(dev).allocated() == old(dev).allocated(),
 {
-    unimplemented!()
+    rt::launch(&mut dev.rt, k, gdim, bdim)
 }
 
 /// `k<<<gdim, bdim>>>(..)` of a kernel with `__cluster_dims__(cdim, 1, 1)`: launch a grid of
@@ -2393,7 +2409,7 @@ pub fn launch_cluster<K: Kernel + ClusterProtocol + Sync>(dev: &mut Device, k: &
     ensures
         final(dev).allocated() == old(dev).allocated(),
 {
-    unimplemented!()
+    rt::cluster()
 }
 
 } // verus!

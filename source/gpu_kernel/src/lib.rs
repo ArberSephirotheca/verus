@@ -17,6 +17,7 @@ pub mod fmt;
 pub mod infer;
 pub mod kernel;
 pub mod mma;
+pub mod one_program;
 pub mod sym;
 pub mod values;
 

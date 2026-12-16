@@ -18,11 +18,11 @@ import subprocess
 import sys
 import tempfile
 
-import build
-from suite import TESTS
+import device
+from device_tests import CASES
 
 CUDA = os.environ.get("CUDA_HOME", "/usr/local/cuda")
-ARCH = os.environ.get("GPU_ARCH", "sm_110")  # what both are compiled to; the PTX is for build.CPU
+ARCH = os.environ.get("GPU_ARCH", "sm_110")  # what both are compiled to; the PTX is for device.CPU
 PRELUDE = """
 #include <cuda_bf16.h>
 #define __assume(x)
@@ -36,7 +36,7 @@ __device__ unsigned warp_reduce_sum(unsigned v) {
 
 
 def tool(name, *args, cwd):
-    rc, log = build.run([os.path.join(CUDA, "bin", name), *args], cwd=cwd)
+    rc, log = device.run([os.path.join(CUDA, "bin", name), *args], cwd=cwd)
     if rc:
         raise SystemExit("%s: %s" % (name, log.strip()[:400]))
     return log
@@ -46,7 +46,7 @@ def nvcc(work, text, *flags):
     with open(os.path.join(work, "twin.cu"), "w") as f:
         text = re.sub(r"^__global__", 'extern "C" __global__', text, flags=re.M)
         f.write(PRELUDE + text + "\n")
-    tool("nvcc", "-arch=" + build.CPU, "-ptx", "-o", "twin.ptx", *flags, "twin.cu", cwd=work)
+    tool("nvcc", "-arch=" + device.CPU, "-ptx", "-o", "twin.ptx", *flags, "twin.cu", cwd=work)
     with open(os.path.join(work, "twin.ptx")) as f:
         return f.read()
 
@@ -70,22 +70,22 @@ def machine_code(work, text):
 
 
 def ran(path, work, code):
-    program, _ = build.build(path, work, verify=False, other=code)
+    program, _ = device.build(path, work, verify=False, other=code)
     done = subprocess.run([program], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120,
                           env=dict(os.environ, GPU_TRACE="1"))
     return done.stdout if done.returncode == 0 else "FAILED\n" + done.stdout
 
 
 def one(path):
-    rc, twin = build.run([os.path.join(build.BIN, "gpu-kernel"), "emit-cuda", path])
+    rc, twin = device.run([device.GPU_KERNEL, "emit-cuda", path])
     if rc:
         return None
-    work = tempfile.mkdtemp(prefix="backend-")
+    work = tempfile.mkdtemp(prefix="gpu-run-")
     try:
         kernel = os.path.join(work, "kernel.rs")
         shutil.copy(path, kernel)
-        rust = build.device(work, kernel, build.glue(build.kernels(kernel))[0])
-        build.ptx.check(rust)
+        rust = device.device(work, kernel, device.glue(device.kernels(kernel))[0])
+        device.ptx.check(rust)
         as_usual, exact = nvcc(work, twin), nvcc(work, twin, "-fmad=false")
         codes = [machine_code(work, p) for p in (rust, as_usual, exact)]
         counts = [c for _, c in codes]
@@ -107,16 +107,16 @@ def main(argv):
     out = argv[argv.index("--json") + 1] if "--json" in argv else None
     only = [a for a in argv if a != "--json" and a != out]
     found = {}
-    with open(os.path.join(TESTS, "items.txt")) as f:
+    with open(os.path.join(CASES, "items.txt")) as f:
         rows = [l.split()[:3] for l in f if l.strip() and not l.startswith("#")]
     print("case    kernel                   rustc  nvcc  nvcc -fmad=false   buffers")
     for name, verdict, path in rows:
         if verdict != "verifies" or (only and name not in only):
             continue
         try:
-            result = one(os.path.join(TESTS, path))
-        except (SystemExit, build.ptx.Refused) as e:
-            result = {"-": [None, None, None, "ERROR " + re.sub(r"\s+", " ", str(e))[:250]]}
+            result = one(os.path.join(CASES, path))
+        except (SystemExit, device.ptx.Refused) as e:
+            result = {"-": [None, None, None, "FAILED " + re.sub(r"\s+", " ", str(e))[:250]]}
         if result:
             found[name] = result
             for k, (a, b, c, same) in result.items():
@@ -124,7 +124,9 @@ def main(argv):
     if out:
         with open(out, "w") as f:
             json.dump(found, f, indent=1)
-    return 0
+    bad = [n for n, r in found.items() if any(str(v[3]).split()[0] in ("FAILED", "DIFFERENT") for v in r.values())]
+    print("---- %d cases, %d wrong%s" % (len(found), len(bad), ": " + " ".join(bad) if bad else ""))
+    return bad != []
 
 
 if __name__ == "__main__":

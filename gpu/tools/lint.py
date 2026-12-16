@@ -10,6 +10,7 @@ Every message says what to do. Exit status 0 iff no check complains.
   items         every test file is an item: `gpu/tests/model`, `gpu/tests/kernels` and `gpu/ops`
                 have no .rs file that is not in `items.txt` (or loaded by an item with
                 `mod NAME;` or `#[path = "NAME.rs"]`), no item without its file, no ID twice.
+                `gpu/tests/device` likewise, with its .ptx files.
   obligations   every obligation that `gpu/lib/gpu.rs` names (`// OBL[name: ...]`) is the one a
                 rejected item is marked to be rejected at (`//~ ERROR[name]`). By name: of
                 several clauses with one name, one is enough.
@@ -51,6 +52,7 @@ GPU = os.path.join(REPO, "gpu")
 SUITES = ("gpu/tests/model", "gpu/tests/kernels")
 OPS = "gpu/ops"  # implementations: items with one more column, the specification
 ITEM_DIRS = SUITES + (OPS,)
+DEVICE = "gpu/tests/device"
 SPECS = "gpu/spec"
 HOST = "gpu/lib/host.rs"
 LOCK = "gpu/trusted.lock"
@@ -118,6 +120,29 @@ def check_items():
                 if rel not in registered and rel not in helpers:
                     msgs.append("%s/%s is not an item: add `ID verifies|rejected %s` to %s/items.txt "
                                 "(a file that no check runs goes stale), or delete it" % (suite, rel, rel, suite))
+    return msgs + check_device_items()
+
+
+def check_device_items():
+    """The same for gpu/tests/device, whose lines are `ID WANT FILE[+HOST] EXPECTED` (device_tests.py)."""
+    msgs, seen, files = [], set(), set()
+    for line in read(DEVICE + "/items.txt").split("\n"):
+        if not line.strip() or line.startswith("#"):
+            continue
+        ident, want, names, expected = (line.split(None, 3) + [""] * 3)[:4]
+        if ident in seen or want not in ("runs", "refused", "accepts", "refuses") or not expected:
+            msgs.append("%s/items.txt: `%s`: write `ID runs|refused|accepts|refuses FILE[+HOST] EXPECTED`, "
+                        "with an ID that no other line has" % (DEVICE, line))
+        seen.add(ident)
+        files.update(os.path.normpath(n) for n in names.split("+"))
+    for n in sorted(files):
+        if not os.path.exists(os.path.join(REPO, DEVICE, n)):
+            msgs.append("%s/items.txt names %s, which does not exist" % (DEVICE, n))
+    for folder in ("", "ptx"):
+        for f in sorted(os.listdir(os.path.join(REPO, DEVICE, folder))):
+            if f.endswith((".rs", ".ptx")) and os.path.join(folder, f) not in files:
+                msgs.append("%s is not an item: add a line for it to %s/items.txt, or delete it"
+                            % (os.path.join(DEVICE, folder, f), DEVICE))
     return msgs
 
 

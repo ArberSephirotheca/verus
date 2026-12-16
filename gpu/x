@@ -52,6 +52,14 @@ STEPS = {
              "python3 gpu/tools/run_items.py gpu/ops/items.txt" + FAILED_ITEMS),
     "probes": ("what a device was seen to do (the records of gpu/probes), against the model",
                "python3 gpu/tools/probes.py check"),
+    "device": ("programs built and run on this machine's device: what was proved is what is loaded, and the "
+               "check of the PTX that rustc makes (without a device: only that check)",
+               "python3 gpu/tools/device_tests.py | grep -vE '^[A-Za-z0-9]+ +(OK|as proved|ran|compiled) '"),
+    "nvcc": ("the cases that can be printed as CUDA, built by rustc and by nvcc: the same buffers, and how "
+             "long the code is (needs a device and nvcc)",
+             "python3 gpu/tools/bench.py"),
+    "speed": ("three kernels at size, built by rustc and by nvcc: how long they run (needs a device and nvcc)",
+              "python3 gpu/tools/speed.py"),
     "reference": ("the reference itself, run again on every twin (needs faial-subgroup built)",
                   "python3 gpu/tools/oracle.py --self-test && python3 gpu/tools/conform.py verify-record | tail -3 && "
                   "python3 gpu/tools/conform.py benchmark --check"),
@@ -69,18 +77,20 @@ STEPS = {
                 "| grep -E '^[0-9]+ kernels, |^NOT SEEN|^test result: |FAILED|panicked|^error')"),
 }
 FAST = ["lint", "unit", "events", "kernels", "conform", "tamper", "example", "gate", "probes"]
-FULL = FAST + ["reference", "model", "pass", "erasure"]
-# (the step `quant` is in no tier: `gpu/x step quant` runs it)
+FULL = FAST + ["reference", "model", "pass", "erasure", "device"]
+# (the steps `quant`, `nvcc` and `speed` are in no tier: `gpu/x step quant` runs the first)
 
 # ---- which steps a changed file calls for (first matching rule; `lint` always) -------------
 
 RULES = [
     (r"\.md$", []),
-    (r"^source/(gpu_kernel|builtin_macros)/", ["unit", "events", "kernels", "conform", "tamper", "example", "gate", "erasure"]),
+    (r"^source/(gpu_kernel|builtin_macros)/", ["unit", "events", "kernels", "conform", "tamper", "example", "gate", "erasure", "device"]),
     (r"^source/|^dependencies/|^tools/", FULL),
     (r"^gpu/lib/host\.rs$|^gpu/spec/|^gpu/ops/", ["gate"]),
+    (r"^gpu/lib/rt_|^gpu/tools/(device|device_tests|ptx)\.py$|^gpu/tests/device/", ["device"]),
+    (r"^gpu/tools/(bench|speed)\.py$", []),  # the steps `nvcc` and `speed` alone, which are in no tier
     (r"^gpu/lib/|^gpu/tools/(harness|check|run_items)\.py$|^gpu/trusted\.lock$",
-     ["kernels", "conform", "tamper", "example", "gate", "probes", "model"]),
+     ["kernels", "conform", "tamper", "example", "gate", "probes", "model", "device"]),
     (r"^gpu/tests/kernels/", ["kernels", "conform", "erasure"]),
     (r"^gpu/tests/model/tensor_values/tj1_layout\.rs$", ["probes", "model"]),
     (r"^gpu/tests/model/", ["model"]),
@@ -113,8 +123,10 @@ def plan_self_test():
     assert plan(["gpu/tests/model/values/v1.rs"]) == ["lint", "model"]
     assert plan(["gpu/tests/kernels/values/rotate.rs"]) == ["lint", "kernels", "conform", "erasure"]
     assert plan(["source/gpu_kernel/src/infer.rs"]) == [
-        "lint", "unit", "events", "kernels", "conform", "tamper", "example", "gate", "erasure"]
-    assert plan(["gpu/lib/gpu.rs"]) == ["lint", "kernels", "conform", "tamper", "example", "gate", "probes", "model"]
+        "lint", "unit", "events", "kernels", "conform", "tamper", "example", "gate", "erasure", "device"]
+    assert plan(["gpu/lib/gpu.rs"]) == [
+        "lint", "kernels", "conform", "tamper", "example", "gate", "probes", "model", "device"]
+    assert plan(["gpu/lib/rt_host.rs", "gpu/tests/device/items.txt", "gpu/tools/bench.py"]) == ["lint", "device"]
     assert plan(["gpu/lib/host.rs"]) == ["lint", "gate"]
     assert plan(["gpu/spec/scale.rs", "gpu/ops/items.txt"]) == ["lint", "gate"]
     assert plan(["gpu/probes/observed/bf16.txt"]) == ["lint", "probes"]
@@ -231,6 +243,7 @@ COMMANDS = [
     ("step", "NAME ...", "run steps by name"),
     ("check", "ID|FILE ... [verifies|rejected]", "check items by ID or file, with the reasons (an unregistered FILE needs the expectation)"),
     ("gate", "NAME FILE.rs [verus flags]", "whether the implementation FILE meets the specification gpu/spec/NAME.rs"),
+    ("run", "FILE.rs [HOST.rs] [--trace]", "verify a program, build it, and run its `pub fn host()` on this machine's device"),
     ("explain", "ID|FILE ...", "all that Verus says about items, and about the expansion of a case in the kernel syntax"),
     ("model", "[-j N] [--only ID ...]", "the suite of kernels written against the model"),
     ("kernels", "[-j N] [--only ID ...]", "the suite of kernels in the kernel syntax"),
@@ -309,6 +322,12 @@ def main(argv):
         if len(args) < 2:
             raise SystemExit("usage: gpu/x gate NAME FILE.rs [verus flags]     (NAME: a file of gpu/spec, without .rs)")
         return gate(args[0], args[1], args[2:])
+    if cmd == "run":
+        sys.path.insert(0, TOOLS)
+        import lint
+        for m in lint.check_trusted():
+            print("lint[trusted]: " + m)
+        return subprocess.call([PY, os.path.join(TOOLS, "device.py")] + args)
     if cmd == "explain":
         code = 0
         for what in args:

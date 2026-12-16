@@ -1,4 +1,4 @@
-// TRUSTED. The host half of the runtime (RFC 0018): a `Device` is one stream of the CUDA driver,
+// TRUSTED. The host half of the runtime: a `Device` is one stream of the CUDA driver,
 // and the launches and copies of the model are queued on it in the order of the calls.
 // `rt_device.rs` is the other half.
 //
@@ -52,7 +52,7 @@ fn check(what: &str, e: c_int) {
     }
 }
 
-// ---- the device code of the program: `build.py` installs it before the host runs
+// ---- the device code of the program: `tools/device.py` installs it before the host runs
 pub struct Entry {
     pub kernel: fn() -> &'static str, // the type of the kernel object
     pub symbol: &'static str,         // its entry in the PTX

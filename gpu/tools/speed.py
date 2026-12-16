@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""How fast the code of rustc is, next to nvcc's: `speed/kernels.rs` against `speed/kernels.cu`.
+"""How fast the code of rustc is, next to nvcc's: kernels.rs against kernels.cu of
+gpu/tests/device/speed.
 
 usage: speed.py
 
@@ -12,25 +13,25 @@ import sys
 import tempfile
 
 import bench
-import build
+import device
 
-HERE = os.path.join(build.HERE, "speed")
+HERE = os.path.join(device.ROOT, "gpu", "tests", "device", "speed")
 
 
 def main():
-    work = tempfile.mkdtemp(prefix="backend-")
+    work = tempfile.mkdtemp(prefix="gpu-run-")
     try:
         kernel = os.path.join(work, "kernel.rs")
         shutil.copy(os.path.join(HERE, "kernels.rs"), kernel)
-        rust = build.device(work, kernel, build.glue(build.kernels(kernel))[0])
-        print("collective operations, each reached by all: %s" % build.ptx.check(rust))
-        bench.tool("nvcc", "-O2", "-o", "speed", os.path.join(HERE, "speed.cpp"), "-lcuda", "-L" + build.libcuda(work),
+        rust = device.device(work, kernel, device.glue(device.kernels(kernel))[0])
+        print("collective operations, each reached by all: %s" % device.ptx.check(rust))
+        bench.tool("nvcc", "-O2", "-o", "speed", os.path.join(HERE, "speed.cpp"), "-lcuda", "-L" + device.libcuda(work),
                    cwd=work)
         with open(os.path.join(work, "rust.image"), "wb") as f:
             code, rust_count = bench.machine_code(work, rust)
             f.write(code)
         for flags in ([], ["-fmad=false"]):
-            bench.tool("nvcc", "-arch=" + build.CPU, "-ptx", "-o", "cuda.ptx", *flags, os.path.join(HERE, "kernels.cu"),
+            bench.tool("nvcc", "-arch=" + device.CPU, "-ptx", "-o", "cuda.ptx", *flags, os.path.join(HERE, "kernels.cu"),
                        cwd=work)
             with open(os.path.join(work, "cuda.ptx")) as f:
                 code, count = bench.machine_code(work, f.read())
@@ -38,7 +39,7 @@ def main():
                 f.write(code)
             print("rustc, then nvcc %s   instructions: %s" % (" ".join(flags), ", ".join(
                 "%s %d %d" % (k, rust_count[k], count[k]) for k in count)))
-            print(build.run([os.path.join(work, "speed"), "rust.image", "cuda.image"], cwd=work)[1], end="")
+            print(device.run([os.path.join(work, "speed"), "rust.image", "cuda.image"], cwd=work)[1], end="")
     finally:
         shutil.rmtree(work)
 

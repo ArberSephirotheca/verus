@@ -1,5 +1,5 @@
 // The kernel object of `gpu/tests/model/queue/qp3_arguments_at_the_call.rs`, written by hand: it refers to
-// a variable of the host. -> `build.py` has made no device code for it, and the launch says so.
+// a variable of the host. -> `gpu/tools/device.py` has made no device code for it, and the launch says so.
 use crate::gpu::*;
 use vstd::prelude::*;
 

@@ -310,7 +310,7 @@ QJ1      verifies queue/qj1_the_queue_is_eager.rs
 QP1      verifies queue/qp1_next_step_prepared.rs
 QP2      verifies queue/qp2_a_step_ahead.rs
 QP3      verifies queue/qp3_arguments_at_the_call.rs
-# ---- rejected: the buffer refilled while its copy is queued; a result read before it is there; one copy waited for twice; a borrow kept across the copy; the result of a later step claimed; a queued page table out of range; copies that do not fit; buffers made by hand, and cloned; a kernel that reads host memory
+# ---- rejected: the buffer refilled while its copy is queued; a result read before it is there; one copy waited for twice; a borrow kept across the copy; the result of a later step claimed; a queued page table out of range; copies that do not fit; buffers made by hand, and cloned; a kernel that reads host memory; a host and a kernel that call the runtime itself
 QN1      rejected queue/qn1_refilled_while_queued.rs
 QN2      rejected queue/qn2_result_read_early.rs
 QN3      rejected queue/qn3_waited_twice.rs
@@ -321,6 +321,8 @@ QN7      rejected queue/qn7_bounds_and_buffers.rs
 QN8      rejected queue/qn8_made_by_hand.rs
 QN9      rejected queue/qn9_cloned.rs
 QN10     rejected queue/qn10_kernel_reads_host_memory.rs
+QN11     rejected queue/qn11_around_the_contracts.rs
+QN12     rejected queue/qn12_a_barrier_without_its_role.rs
 # ---- probes: the new contracts are not contradictory and do not prove too much
 QV1      rejected queue/qv1_vacuity_of_the_new_contracts.rs
 # ---- the template for a new kernel written against the model: commented step by step, and checked like every item so that it stays true

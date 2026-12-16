@@ -7,8 +7,13 @@
 # They are the maintainer's to change in the same way.
 # Also trusted and not listed here: upstream Verus, rustc, Z3, and the changes this branch
 # makes to upstream files (gpu/ci/upstream-files.txt).
-00ff7f4ab93f59badc2b553fadb7b0e2e05f5ca83358f8ab293fc21c5ea3c0bb  gpu/lib/gpu.rs  RFC 0017 (one queue per device, host memory that a queued copy holds), 2026-12-15
+43eb102e7d7e25ab772cfd1667cb29f90e3d801cb7fb29c83ff30de61a872de1  gpu/lib/gpu.rs  RFC 0018 (running on a device), 2026-12-15
 fdc7815acd0e0c3f1ea67c49a265b515b741096061f94c7bfee8979cf4ec7765  gpu/tools/harness.py  RFC 0016 (the root of the gate), 2026-12-14
+d37aa44be493f005b27241a45fd22a7af4bfa6b6274c8c53592de52f547174bd  gpu/lib/rt_device.rs  RFC 0018 (running on a device), 2026-12-15
+8a970a779dc17d3233ef80496cc6753f3aa6433220b847e1c1da2ad80537ec8e  gpu/lib/rt_host.rs  RFC 0018 (running on a device), 2026-12-15
+684d6d2fef462e44e59fb49ae1216f82e5dcd2a5ad1d820927d261b47db8a021  gpu/tools/device.py  RFC 0018 (running on a device), 2026-12-15
+7757b94d111db2aebd8ffc2a17b5780b3280ffa20cac17ae0741b7678320d087  gpu/tools/ptx.py  RFC 0018 (running on a device), 2026-12-15
+3f5c18745e30a958b3c5325477792ff93dc3c40c8a4cc1da34dde55db88f26cc  source/gpu_kernel/src/one_program.rs  RFC 0018 (running on a device), 2026-12-15
 1c91f9ac434c32dc5ae455efec24a6f2c066ae739dd8a66fd7d4e167816e2d22  source/vir/src/warp_participation.rs  rebase onto upstream 6b7d8968, 2026-12-05: a call has a list of destinations
 9601ebbdf137d075a87c4d19c066a5f23d23a46f21f99d18aad4a7a515f753bd  source/gpu_kernel/src/erase.rs  the erasure check as built 2026-12-13, accepted into the lock 2026-12-14
 f4e9e35391f849d9fb1fd40402848e8ae9d053d556e400b0dbc8ac314904eb47  gpu/lib/host.rs  RFC 0016, 2026-12-14: definitions for host code, verified and not trusted

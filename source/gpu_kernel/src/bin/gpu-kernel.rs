@@ -23,6 +23,11 @@
 //!                                      device that were compared, or the difference as an
 //!                                      error. (`expand` runs the same check on what it
 //!                                      prints; this is for a text from elsewhere.)
+//!   gpu-kernel one-program FILE.rs [HOST.rs]
+//!                                      whether FILE, which is compiled for the device and for
+//!                                      the host, and HOST, which is compiled for the host, can
+//!                                      be another program for one compiler than for the other
+//!                                      (`one_program.rs`)
 //!
 //! Exit status: 0, or 1 if a kernel was rejected, or 2 for a usage or parse error.
 
@@ -117,6 +122,27 @@ fn same(path: &str, expanded: &str) -> ExitCode {
     if failed { ExitCode::from(1) } else { ExitCode::SUCCESS }
 }
 
+fn one_program(paths: &[String]) -> ExitCode {
+    let mut failed = false;
+    for (n, path) in paths.iter().enumerate() {
+        let tokens = std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|src| src.parse::<proc_macro2::TokenStream>().map_err(|e| e.to_string()));
+        match tokens {
+            Ok(tokens) => {
+                let errors = verus_gpu_kernel::one_program::check(tokens, n == 0);
+                failed |= !errors.is_empty();
+                report(path, &errors);
+            }
+            Err(e) => {
+                eprintln!("{}: {}", path, e);
+                return ExitCode::from(2);
+            }
+        }
+    }
+    if failed { ExitCode::from(1) } else { ExitCode::SUCCESS }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "capabilities" {
@@ -131,10 +157,13 @@ fn main() -> ExitCode {
     if args.len() == 4 && args[1] == "same" {
         return same(&args[2], &args[3]);
     }
+    if (args.len() == 3 || args.len() == 4) && args[1] == "one-program" {
+        return one_program(&args[2..]);
+    }
     let commands = ["expand", "emit-protocol", "emit-cuda", "followed"];
     if args.len() != 3 || !commands.contains(&args[1].as_str()) {
         eprintln!(
-            "usage: gpu-kernel expand FILE.rs\n       gpu-kernel emit-protocol FILE.rs\n       gpu-kernel emit-cuda FILE.rs\n       gpu-kernel followed FILE.rs\n       gpu-kernel same FILE.rs EXPANDED.rs\n       gpu-kernel capabilities"
+            "usage: gpu-kernel expand FILE.rs\n       gpu-kernel emit-protocol FILE.rs\n       gpu-kernel emit-cuda FILE.rs\n       gpu-kernel followed FILE.rs\n       gpu-kernel same FILE.rs EXPANDED.rs\n       gpu-kernel one-program FILE.rs [HOST.rs]\n       gpu-kernel capabilities"
         );
         return ExitCode::from(2);
     }

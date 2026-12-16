@@ -48,7 +48,7 @@ are about a launch that has finished (partial correctness).
   and declared as read: nothing is assumed about what the device does with the address.
 - Copies of 16 bytes. One instruction is four copies of one cell each, issued together. A
   buffer starts at a multiple of 16 bytes, so an index that is a multiple of four cells is
-  an address that PTX allows for the instruction. A backend must place a `__shared__` array
+  an address that PTX allows for the instruction. The runtime places every `__shared__` array
   so.
 - Floats and tensor cores. Each instruction is a function of the bits of its operands, the
   same in every warp, block and launch of one device; where PTX leaves a result unspecified
@@ -62,8 +62,8 @@ are about a launch that has finished (partial correctness).
 - One queue per device. The launches and the copies of a `Device` run one after the other, in
   the order in which the host calls them, and each finds what the one before left. A call may
   return before they have run: `Device::mem` is what the memory holds once everything queued
-  so far has run. CUDA says this of the operations of a stream, with two exceptions that a
-  backend must not use: programmatic dependent launches, which let two kernels overlap, and
+  so far has run. CUDA says this of the operations of a stream, with two exceptions that the
+  runtime does not use: programmatic dependent launches, which let two kernels overlap, and
   the batched asynchronous copies. That the host cannot tell such a device from one that runs
   each operation inside the call is proved on a model of the queue
   (`tests/model/queue/qj1_the_queue_is_eager.rs`), given that the host does not touch a
@@ -132,21 +132,45 @@ Not probed: that the result of the conversion to BF16 has 16 bits (it is the siz
 register PTX gives the instruction), and everything about when a copy or a store becomes
 visible (a device that shows a value late in one run says nothing about the next).
 
-## A backend
+## Running on a device
 
-There is none in this tree. One must keep every primitive where the source put it, turn a
-float operation into the instruction it is named after without reassociation or
-contraction, and not treat a load from a cell that was never stored to as undefined.
+`gpu/x run FILE.rs` verifies a program, builds it and runs it. rustc compiles the bodies of the
+kernels to PTX; Verus verifies the program and compiles the host in the same run; the driver
+loads the PTX. The bodies are the ones Verus checked: the same file, through the same macro.
+What has to hold beyond the contracts:
 
-One that queues launches and copies must also:
+1. rustc, LLVM and the driver that compiles the PTX keep the meaning of the body. The support
+   for the target `nvptx64-nvidia-cuda` in rustc rests on unstable features, so this is said of
+   the compiler that `rust-toolchain.toml` names.
+2. The driver's compiler keeps a collective operation where the PTX has it. That the PTX has it
+   where every thread that takes part reaches it is checked (`tools/ptx.py`), because the
+   compilers before it do not always keep it: LLVM 23 moved a tensor-core product under a
+   branch on the lane (`tests/device/product_between_branches.rs`), and rustc does not tell LLVM
+   that an `asm!` may not be moved or copied.
+3. The runtime does what the contracts say (`lib/rt_device.rs` on the device, `lib/rt_host.rs`
+   on the host), and `tools/ptx.py` is right when it accepts. Where it cannot tell it refuses.
+4. `tools/device.py` gives both compilers one program and packs the arguments of a launch in the
+   order in which the kernel reads them. That a file cannot show the two compilers different
+   programs is checked on its tokens (`source/gpu_kernel/src/one_program.rs`).
 
-- look for an error in `Queued::wait` and in `Device::download`, where an error of anything
-  queued before may first come to light, and not return if there is one: what they promise
-  rests on everything before them;
-- take the arguments of a launch at the call. A kernel object written by hand can refer to a
-  variable of the host, which the host may change after the call
-  (`tests/model/queue/qp3_arguments_at_the_call.rs`); what cannot be copied has to be refused;
-- keep the memory of a `Queued` until its copy has run, also when the host drops or forgets it.
+These files are pinned in `trusted.lock`. What the contracts asked of them, and where it is:
+
+- a float operation is the one instruction that it is named after. LLVM would evaluate some
+  itself, and its `inf - inf` is another NaN than the device's, so it does not get to see them
+  (`tests/device/not_a_number.rs`). On the host a float operation of the model ends the program;
+- an error of anything queued comes to light in `Queued::wait` and `Device::download`, which end
+  the program: what they promise rests on everything before them;
+- the arguments of a launch are copied at the call. A kernel object written by hand can refer to
+  a variable of the host, which the host may change after the call
+  (`tests/model/queue/qp3_arguments_at_the_call.rs`); it has no device code, and the launch
+  refuses it;
+- the memory of a `Queued` that the host drops or forgets is never freed;
+- a `Device` and the buffers of the host may be shared between threads of the host, as Rust
+  concludes from the model's types.
+
+Clusters have no device code yet, and a kernel with one is refused by name. `gpu/x step device`
+runs every accepted case of `tests/kernels` that has a host and compares the numbers that Verus
+proved with those that the device gave. It is evidence for the list above, on one device.
 
 ## Also trusted, and not trusted
 
