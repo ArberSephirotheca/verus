@@ -1,0 +1,10 @@
+# What `gpu/x unnoticed` is to find (gpu/tools/unnoticed.py): ID, `spec NAME` (gpu/spec/NAME.rs) or `file FILE`, and the findings, separated by ` | `, or `-`.
+# ---- every specification of gpu/spec: what it leaves open, and is meant to. `twice` leaves open what its buffer for intermediate results holds, and also the rest of `y`
+US1 spec scale        -
+US2 spec tile_scores  -
+US3 spec twice        t: every cell open | y: from n on open
+# ---- contracts written to be too weak, or to contradict themselves
+UC1 file weak_contracts.rs  NothingIsKept: x: every cell open | NothingIsKept: x: gone | NothingIsKept: y: from n on open | NothingIsKept: y: gone | NothingIsKept: other buffers | OnlyABound: y: every cell unclear | TheFirstCell: y: from cell 1 on open | TheFirstCell: the result: its value open | Rows: y: from n * m on open | NoResult: contradiction | NoCall: contradiction
+# ---- programs: one that claims a single word of what its kernel stores, and the loop of an engine that claims all of them
+UP1 file first_word.rs  17: the middle thread, the last thread
+UP2 file ../device/step_ahead.rs  -

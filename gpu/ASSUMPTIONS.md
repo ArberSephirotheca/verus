@@ -94,7 +94,9 @@ what each line buys) and on the profile above. A specification and the definitio
 written with (`lib/host.rs`) are verified, not trusted: nothing in them is assumed. They
 are pinned in `trusted.lock` all the same, because they are what is asked.
 
-- Whether a specification asks for the right thing is its reader's judgement. The lock
+- Whether a specification asks for the right thing is its reader's judgement. Which cells
+  it leaves open is not: `gpu/x unnoticed NAME` shows them, and
+  `gpu/tests/unnoticed/items.txt` lists them for each specification. The lock
   makes a change to a specification visible. A change of the file together with its line
   in the lock is stopped by review and by nothing else, as for the trusted files; the
   verdict of the gate prints the hash of the specification it measured against.

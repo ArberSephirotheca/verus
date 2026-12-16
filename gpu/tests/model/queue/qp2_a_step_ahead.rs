@@ -24,6 +24,11 @@ pub open spec fn page(s: int) -> int {
     s % 8
 }
 
+/// The 32 words of that page, as `dev` holds them.
+pub open spec fn words(dev: Device, cache: &Buf, s: int) -> Seq<u32> {
+    Seq::new(32, |k: int| dev.mem(cache.id(), page(s) * 32 + k))
+}
+
 /// Queue one step: the page table from `input`, the launch, the result to `output`.
 fn queue_step(dev: &mut Device, pt: &Buf, cache: &Buf, o: &Buf, s: u32, input: HostBuf, output: HostBuf) -> (r: (Queued, Queued))
     requires
@@ -45,15 +50,17 @@ fn queue_step(dev: &mut Device, pt: &Buf, cache: &Buf, o: &Buf, s: u32, input: H
         final(dev).allocated() == old(dev).allocated(),
         forall|i: int| #[trigger] final(dev).mem(cache.id(), i) == old(dev).mem(cache.id(), i),
         r.0@.len() == 1,
-        r.1@.len() == 32,
-        r.1@[0] == old(dev).mem(cache.id(), page(s as int) * 32),
+        r.1@ == words(*old(dev), cache, s as int),
 {
     let mut input = input;
     input.set(0, s % 8);
     let queued_in = dev.copy_in(input, pt, 0);
     read_page::launch(dev, 1, 32, pt, cache, o);
-    assert(read_page::o_cell(0, 0));
+    assert forall|k: int| 0 <= k < 32 implies #[trigger] dev.mem(o.id(), k) == words(*old(dev), cache, s as int)[k] by {
+        assert(read_page::o_cell(0, k as nat));
+    }
     let queued_out = dev.copy_out(o, 0, output);
+    assert(queued_out@ =~= words(*old(dev), cache, s as int));
     (queued_in, queued_out)
 }
 
@@ -98,20 +105,21 @@ pub fn engine(dev: &mut Device, pt: &Buf, cache: &Buf, o: &Buf, steps: u32)
             free_in@.len() == 1,
             free_out@.len() == 32,
             ahead_in@.len() == 1,
-            ahead_out@.len() == 32,
-            ahead_out@[0] == before.mem(cache.id(), page(s - 1) * 32),
+            ahead_out@ == words(before, cache, s - 1),
     {
+        assert(words(*dev, cache, s as int) =~= words(before, cache, s as int));
         let (queued_in, queued_out) = queue_step(dev, pt, cache, o, s, free_in, free_out);
         // only now the step before: the device had this one to go on with
         free_out = ahead_out.wait();
-        let word = free_out.get(0);
-        assert(word == before.mem(cache.id(), page(s - 1) * 32));
+        assert(free_out@ == words(before, cache, s - 1));
+        let _first = free_out.get(0);
         free_in = ahead_in.wait();
         ahead_in = queued_in;
         ahead_out = queued_out;
     }
-    let word = ahead_out.wait().get(0);
-    assert(word == before.mem(cache.id(), page(steps - 1) * 32));
+    let last = ahead_out.wait();
+    assert(last@ == words(before, cache, steps - 1));
+    let _first = last.get(0);
 }
 
 } // verus!

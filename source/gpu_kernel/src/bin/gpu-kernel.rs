@@ -28,11 +28,14 @@
 //!                                      the host, and HOST, which is compiled for the host, can
 //!                                      be another program for one compiler than for the other
 //!                                      (`one_program.rs`)
+//!   gpu-kernel stores FILE.rs          print where the kernels store to a buffer they are given,
+//!                                      as JSON (for `gpu/tools/unnoticed.py`)
+//!   gpu-kernel contract FILE.rs        print the contracts of the traits of FILE, as JSON (for the same)
 //!
 //! Exit status: 0, or 1 if a kernel was rejected, or 2 for a usage or parse error.
 
 use std::process::ExitCode;
-use verus_gpu_kernel::{Error, Items, analyse_items, export, preprocess};
+use verus_gpu_kernel::{Error, Items, analyse_items, claims, export, preprocess};
 use verus_syn::Item;
 
 fn text(items: &[Item]) -> String {
@@ -160,10 +163,10 @@ fn main() -> ExitCode {
     if (args.len() == 3 || args.len() == 4) && args[1] == "one-program" {
         return one_program(&args[2..]);
     }
-    let commands = ["expand", "emit-protocol", "emit-cuda", "followed"];
+    let commands = ["expand", "emit-protocol", "emit-cuda", "followed", "stores", "contract"];
     if args.len() != 3 || !commands.contains(&args[1].as_str()) {
         eprintln!(
-            "usage: gpu-kernel expand FILE.rs\n       gpu-kernel emit-protocol FILE.rs\n       gpu-kernel emit-cuda FILE.rs\n       gpu-kernel followed FILE.rs\n       gpu-kernel same FILE.rs EXPANDED.rs\n       gpu-kernel one-program FILE.rs [HOST.rs]\n       gpu-kernel capabilities"
+            "usage: gpu-kernel expand FILE.rs\n       gpu-kernel emit-protocol FILE.rs\n       gpu-kernel emit-cuda FILE.rs\n       gpu-kernel followed FILE.rs\n       gpu-kernel same FILE.rs EXPANDED.rs\n       gpu-kernel one-program FILE.rs [HOST.rs]\n       gpu-kernel stores FILE.rs\n       gpu-kernel contract FILE.rs\n       gpu-kernel capabilities"
         );
         return ExitCode::from(2);
     }
@@ -226,6 +229,38 @@ fn main() -> ExitCode {
                     }
                 }
             }
+        }
+        "stores" => {
+            let mut found = Vec::new();
+            for part in parts {
+                if let Part::Verus(items) = part {
+                    for k in verus_gpu_kernel::parse_items(&items) {
+                        match k {
+                            Ok(k) => found.extend(claims::stores(&k)),
+                            Err(errors) => {
+                                failed = true;
+                                report(path, &errors);
+                            }
+                        }
+                    }
+                }
+            }
+            print!("{}", claims::stores_json(&found));
+        }
+        "contract" => {
+            let mut found = Vec::new();
+            for part in parts {
+                if let Part::Verus(items) = part {
+                    match claims::methods(&items) {
+                        Ok(m) => found.extend(m),
+                        Err(e) => {
+                            failed = true;
+                            eprintln!("{}: {}", path, e);
+                        }
+                    }
+                }
+            }
+            print!("{}", claims::methods_json(&found));
         }
         "followed" => {
             for part in parts {

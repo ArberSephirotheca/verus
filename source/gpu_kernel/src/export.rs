@@ -9,7 +9,7 @@ use crate::kernel::{Kernel, ParamKind};
 use crate::sym::{self, Sym};
 use std::fmt::Write;
 
-fn string(s: &str) -> String {
+pub(crate) fn string(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {

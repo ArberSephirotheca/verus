@@ -8,6 +8,7 @@
 //! (`infer.rs`). Nothing this crate produces is trusted: Verus and the model check it.
 
 pub mod check;
+pub mod claims;
 pub mod cuda;
 pub mod emit;
 pub mod ensures;

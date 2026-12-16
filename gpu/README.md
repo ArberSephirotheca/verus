@@ -28,6 +28,7 @@ gpu/x build                                    # Verus with the kernel syntax, a
 gpu/x fast                                     # every check of the fast tier
 gpu/x check KG1                                # one case, with the reasons
 gpu/x gate scale gpu/ops/scale_grid.rs         # whether an implementation meets a specification
+gpu/x unnoticed gpu/tests/unnoticed/first_word.rs          # wrong versions of a program that its proof accepts
 gpu/x run gpu/tests/kernels/contents/gather.rs --trace     # verify a program, build it, run it on the device
 gpu/x expand gpu/tests/kernels/barrier/cav21.rs | less
 ```

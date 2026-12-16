@@ -10,7 +10,8 @@ Every message says what to do. Exit status 0 iff no check complains.
   items         every test file is an item: `gpu/tests/model`, `gpu/tests/kernels` and `gpu/ops`
                 have no .rs file that is not in `items.txt` (or loaded by an item with
                 `mod NAME;` or `#[path = "NAME.rs"]`), no item without its file, no ID twice.
-                `gpu/tests/device` likewise, with its .ptx files.
+                `gpu/tests/device` likewise, with its .ptx files, and `gpu/tests/unnoticed`,
+                which also has a line for every specification of `gpu/spec`.
   obligations   every obligation that `gpu/lib/gpu.rs` names (`// OBL[name: ...]`) is the one a
                 rejected item is marked to be rejected at (`//~ ERROR[name]`). By name: of
                 several clauses with one name, one is enough.
@@ -53,6 +54,7 @@ SUITES = ("gpu/tests/model", "gpu/tests/kernels")
 OPS = "gpu/ops"  # implementations: items with one more column, the specification
 ITEM_DIRS = SUITES + (OPS,)
 DEVICE = "gpu/tests/device"
+UNNOTICED = "gpu/tests/unnoticed"
 SPECS = "gpu/spec"
 HOST = "gpu/lib/host.rs"
 LOCK = "gpu/trusted.lock"
@@ -120,7 +122,7 @@ def check_items():
                 if rel not in registered and rel not in helpers:
                     msgs.append("%s/%s is not an item: add `ID verifies|rejected %s` to %s/items.txt "
                                 "(a file that no check runs goes stale), or delete it" % (suite, rel, rel, suite))
-    return msgs + check_device_items()
+    return msgs + check_device_items() + check_unnoticed_items()
 
 
 def check_device_items():
@@ -143,6 +145,30 @@ def check_device_items():
             if f.endswith((".rs", ".ptx")) and os.path.join(folder, f) not in files:
                 msgs.append("%s is not an item: add a line for it to %s/items.txt, or delete it"
                             % (os.path.join(DEVICE, folder, f), DEVICE))
+    return msgs
+
+
+def check_unnoticed_items():
+    """The same for gpu/tests/unnoticed, whose lines are `ID spec|file WHAT FINDINGS` (unnoticed.py)."""
+    msgs, seen, named = [], set(), {"spec": set(), "file": set()}
+    for line in read(UNNOTICED + "/items.txt").split("\n"):
+        if not line.strip() or line.startswith("#"):
+            continue
+        ident, kind, what, findings = (line.split(None, 3) + [""] * 3)[:4]
+        if ident in seen or kind not in named or not findings:
+            msgs.append("%s/items.txt: `%s`: write `ID spec NAME FINDINGS` or `ID file FILE FINDINGS` (no finding: "
+                        "`-`), with an ID that no other line has" % (UNNOTICED, line))
+            continue
+        seen.add(ident)
+        named[kind].add(os.path.normpath(what))
+    there = {"spec": {f[:-3] for f in os.listdir(os.path.join(REPO, SPECS)) if f.endswith(".rs")},
+             "file": {f for f in os.listdir(os.path.join(REPO, UNNOTICED)) if f.endswith(".rs")}}
+    for kind, where in (("spec", SPECS), ("file", UNNOTICED)):
+        for n in sorted(there[kind] - named[kind]):
+            msgs.append("%s/%s has no line in %s/items.txt: add what `gpu/x unnoticed` finds in it" % (where, n, UNNOTICED))
+    for n in sorted(named["spec"] - there["spec"]) + sorted(
+            n for n in named["file"] if not os.path.exists(os.path.join(REPO, UNNOTICED, n))):
+        msgs.append("%s/items.txt names %s, which does not exist" % (UNNOTICED, n))
     return msgs
 
 
