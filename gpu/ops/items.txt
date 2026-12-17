@@ -20,3 +20,8 @@ OPN12    rejected twice_once.rs twice
 OP3      verifies tile_scores_rounds.rs tile_scores
 OP4      verifies tile_scores_ahead.rs tile_scores
 OPN13    rejected tile_scores_wrong_register.rs tile_scores
+# ---- an attention head: sixteen queries over up to 4096 tiles, every number of the result, as sums and maxima that may be taken in any order. Met by two kernels that take them in different orders and leave different bits on a device; rejected: one that divides by the sum of other queries, and one whose shuffles count the weights of two lanes twice and those of the other two never
+OP5      verifies attention_beside_first.rs attention
+OP6      verifies attention_across_first.rs attention
+OPN14    rejected attention_other_sum.rs attention
+OPN15    rejected attention_lane_twice.rs attention

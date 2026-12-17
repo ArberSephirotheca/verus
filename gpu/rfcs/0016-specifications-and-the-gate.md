@@ -286,9 +286,9 @@ the two apart, and need not.
   review of that diff and by nothing else, as it is for the trusted model today. For that
   reason the verdict of the gate prints the hash of the specification it measured against.
 - **Numbers for floats.** The device's operations on floats are names in the model. A
-  specification over floats fixes which operations are applied to which values in which
-  order (`tile_scores` says so in its header), and an implementation that orders them
-  otherwise does not meet it, though a device may give the same bits.
+  specification over floats fixes which operations are applied to which values. `tile_scores`
+  fixes the order too, and an implementation that orders them otherwise does not meet it,
+  though a device may give the same bits; `attention` leaves the order of its sums open.
 - **Anything about time or memory.**
 - **The checks of the kernel suite.** The kernel of an implementation is expanded and
   verified like any kernel, the erasure check included. It is not yet a case: it is not

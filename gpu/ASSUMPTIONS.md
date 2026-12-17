@@ -101,8 +101,11 @@ are pinned in `trusted.lock` all the same, because they are what is asked.
   in the lock is stopped by review and by nothing else, as for the trusted files; the
   verdict of the gate prints the hash of the specification it measured against.
 - Over floats a specification fixes which operations of the device are applied to which
-  values in which order: the model gives them names, not numbers. An implementation that
-  orders them otherwise does not meet it, whatever bits a device would give.
+  values: the model gives them names, not numbers. `tile_scores` fixes the order too, and an
+  implementation that orders them otherwise does not meet it, whatever bits a device would
+  give. `attention` leaves the order of its sums and maxima open (each number once, two at a
+  time), so several results meet it, and `gpu/x unnoticed` can call them neither fixed nor
+  open. Neither says how far a result is from the one in real numbers.
 - A specification says nothing about time or memory.
 - The kernels of `ops/` are expanded and verified like any kernel, the erasure check
   included. They are not cases of `tests/kernels`: they are not compared with the
