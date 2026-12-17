@@ -11,7 +11,8 @@ FILE.rs, a program. For every store of a kernel to a buffer it is given, the ker
 some of its threads store a wrong value: thread 0, the thread in the middle of a block, the last thread of
 a block, all threads of the last block. Verus then verifies the changed program. If it does, the proof does
 not notice: what those threads store is claimed nowhere. If the program has a `pub fn host()` and there is
-a device, both programs run on it, to show a difference in what they leave.
+a device, both programs run on it, to show a difference in what they leave. Where Verus proves that a thread
+never comes to the store, the change changes nothing, and that is not counted.
 
 NAME, a specification: a file of gpu/spec, or any file with a trait and no kernel. No implementation is
 needed. Verus is asked, for each buffer and for parts of it (the cells below an integer parameter or below
@@ -30,8 +31,7 @@ Exit status: 0 if nothing was found, 1 if something was (or one of the changed p
 Not seen: whether a claim is what was meant; in a program also a claim that is too weak and not absent
 (`y[i] <= 10`), a wrong value in one round of a loop only, and errors of the host. A store is called noticed
 as soon as anything in the file fails, also a step of the proof that is stronger than what the program claims
-in the end. It is called unnoticed also where the thread in question never comes to the store, and the change
-changes nothing: the run on the device then shows no difference.
+in the end.
 """
 import argparse
 import concurrent.futures
@@ -87,6 +87,11 @@ def wrong(data, store, who):
     text = "let %s: %s = %s; %s = if %s { %s } else { %s }" % (
         name, "f32" if store["float"] else "u32", part(store["value"]), part(store["target"]), who, other, name)
     return data[:store["all"][0]] + text.encode() + data[store["all"][1]:]
+
+
+def never(data, store, who):
+    """The file with a claim before one store: no thread for which `who` holds comes here."""
+    return data[:store["all"][0]] + ("assert(!(%s)); " % who).encode() + data[store["all"][0]:]
 
 
 def with_its_modules(path, text, work):
@@ -167,7 +172,7 @@ def program(path, jobs, run):
     if said != "accepts":
         raise NoAnswer("%s does not verify as it is: %s" % (path, why))
     says = followed(path, data)
-    found, unknown = [], []
+    found, unknown, unchanged = [], [], 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         tried = {(n, who): pool.submit(verdict, path, wrong(data, s, cond))
                  for n, s in enumerate(stores) for who, cond in WHO + [("nobody", NOBODY)]}
@@ -184,10 +189,19 @@ def program(path, jobs, run):
             elif control == "accepts" and says != followed(path, same):
                 control, why = "no answer", "the launch does not follow the changed kernel"
             results = {who: tried[n, who].result() for who, _ in WHO}
-            if all(said == "accepts" for said, _ in results.values()):
+            asked = {who: pool.submit(verdict, path, never(data, s, cond)) for who, cond in WHO
+                     if results[who][0] == "accepts"}
+            absent = {who for who, answer in asked.items() if answer.result()[0] == "accepts"}
+            if len(absent) == len(WHO):  # everything can be proved here
+                print("    Verus proves that no thread comes to this store: do clauses contradict each other?")
+                absent = set()
+            unchanged += len(absent)
+            if all(said == "accepts" for said, _ in results.values()) and not absent:
                 print("    nothing claims what it stores:")
             for who, (said, what) in results.items():
-                if said == "accepts":
+                if who in absent:
+                    print("    %-37s stores nothing here" % who)
+                elif said == "accepts":
                     found.append((n, who))
                     print("    a wrong value from %-18s UNNOTICED   %s" % (who, what))
                 elif control != "accepts":  # it fails for the form of the change, not for the value
@@ -203,7 +217,7 @@ def program(path, jobs, run):
             changed = run_on_device(path, wrong(data, stores[n], dict(WHO)[who]))
             print("line %d, a wrong value from %s, %s" % (stores[n]["line"], who, difference(right, changed)))
     print("---- %d wrong programs, %d of them verify%s" % (
-        len(stores) * len(WHO), len(found), ", %d without an answer" % len(unknown) if unknown else ""))
+        len(stores) * len(WHO) - unchanged, len(found), ", %d without an answer" % len(unknown) if unknown else ""))
     return ["%d: %s%s" % (s["line"], ", ".join(w for k, w in which if k == n), more)
             for which, more in ((found, ""), (unknown, " (no answer)"))
             for n, s in enumerate(stores) if any(k == n for k, _ in which)]
