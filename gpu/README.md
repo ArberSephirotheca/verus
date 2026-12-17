@@ -33,7 +33,8 @@ gpu/x run gpu/tests/kernels/contents/gather.rs --trace     # verify a program, b
 gpu/x expand gpu/tests/kernels/barrier/cav21.rs | less
 ```
 
-`examples/engine_slice.rs` has host code and two kernels verified in one run. `spec/` holds
+`examples/engine_slice.rs` has host code and two kernels verified in one run, with what they
+leave in every cell of the result. `spec/` holds
 what is asked of an operator or a layer, as a trait with a contract, and `ops/` the kernels
 and host code that meet it; the author of an implementation does not write what is asked.
 `ASSUMPTIONS.md` says what is trusted, `gpu/x capabilities` what a kernel cannot contain

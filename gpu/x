@@ -101,7 +101,7 @@ RULES = [
     (r"^gpu/tests/model/tensor_values/tj1_layout\.rs$", ["probes", "model"]),
     (r"^gpu/tests/model/", ["model"]),
     (r"^gpu/probes/|^gpu/tools/probes\.py$", ["probes"]),
-    (r"^gpu/examples/", ["example"]),
+    (r"^gpu/examples/", ["example", "unnoticed", "device"]),
     (r"^gpu/tools/(conform|events)\.py$", ["events", "conform"]),
     (r"^gpu/tools/oracle\.py$", ["reference"]),
     (r"^gpu/tools/tamper\.py$", ["tamper"]),
@@ -137,6 +137,7 @@ def plan_self_test():
     assert plan(["gpu/lib/host.rs"]) == plan(["gpu/spec/scale.rs"]) == ["lint", "gate", "unnoticed"]
     assert plan(["gpu/tests/device/step_ahead.rs"]) == ["lint", "unnoticed", "device"]
     assert plan(["gpu/tools/unnoticed.py"]) == ["lint", "unnoticed"]
+    assert plan(["gpu/examples/engine_slice.rs"]) == ["lint", "example", "unnoticed", "device"]
     assert plan(["gpu/probes/observed/bf16.txt"]) == ["lint", "probes"]
     assert plan(["gpu/tests/model/tensor_values/tj1_layout.rs"]) == ["lint", "probes", "model"]
     assert plan(["source/vir/src/warp_participation.rs"]) == FULL

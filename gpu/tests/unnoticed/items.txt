@@ -5,6 +5,7 @@ US2 spec tile_scores  -
 US3 spec twice        t: every cell open
 # ---- contracts written to be too weak, or to contradict themselves
 UC1 file weak_contracts.rs  NothingIsKept: x: every cell open | NothingIsKept: x: gone | NothingIsKept: y: from n on open | NothingIsKept: y: gone | NothingIsKept: other buffers | OnlyABound: y: every cell unclear | TheFirstCell: y: from cell 1 on open | TheFirstCell: the result: its value open | Rows: y: from n * m on open | NoResult: contradiction | NoCall: contradiction
-# ---- programs: one that claims a single word of what its kernel stores, and the loop of an engine that claims all of them
+# ---- programs: one that claims a single word of what its kernel stores; the loop of an engine, and the example that the README names, which claim all of them
 UP1 file first_word.rs  17: the middle thread, the last thread
 UP2 file ../device/step_ahead.rs  -
+UP3 file ../../examples/engine_slice.rs  -
