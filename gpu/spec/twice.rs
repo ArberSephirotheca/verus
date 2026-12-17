@@ -29,6 +29,7 @@ pub trait Twice {
                     old(dev).mem(w.id(), i),
                     wmul(old(dev).mem(w.id(), i), old(dev).mem(x.id(), i)),
                 ),
+            forall|i: int| n <= i ==> #[trigger] final(dev).mem(y.id(), i) == old(dev).mem(y.id(), i),
             only_changed(*old(dev), *final(dev), set![t.id(), y.id()]),
     ;
 }

@@ -18,5 +18,5 @@ d37aa44be493f005b27241a45fd22a7af4bfa6b6274c8c53592de52f547174bd  gpu/lib/rt_dev
 9601ebbdf137d075a87c4d19c066a5f23d23a46f21f99d18aad4a7a515f753bd  source/gpu_kernel/src/erase.rs  the erasure check as built 2026-12-13, accepted into the lock 2026-12-14
 f4e9e35391f849d9fb1fd40402848e8ae9d053d556e400b0dbc8ac314904eb47  gpu/lib/host.rs  RFC 0016, 2026-12-14: definitions for host code, verified and not trusted
 31e0a4cc69a9deaa857c0869de6d772b46776457460439fa4fab8f88cd2e8960  gpu/spec/scale.rs  RFC 0016, 2026-12-14: a specification, verified and not trusted
-ce8ea7ef806cc294a431bc083fef0652375fdb2be2e0a804dd979cfb190cc0db  gpu/spec/twice.rs  RFC 0016, 2026-12-14: a specification, verified and not trusted
+130a01202dbbe9b8d742ac4d406bbbe3b4459e2611ef7cd59a0bed6f8c73daf0  gpu/spec/twice.rs  RFC 0016; 2026-12-16, with what `y` keeps: a specification, verified and not trusted
 80126e8b833c8f5927978b6a99ac25a9db27aaea348d0c2843e7f9f4c38e46bf  gpu/spec/tile_scores.rs  RFC 0016, 2026-12-14: a specification, verified and not trusted
