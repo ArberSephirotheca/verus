@@ -157,11 +157,12 @@ pub enum FOp {
     Max,
     Exp2,
     Log2,
+    Sqrt,
 }
 
 impl FOp {
-    pub const ALL: [FOp; 7] =
-        [FOp::Add, FOp::Sub, FOp::Mul, FOp::Div, FOp::Max, FOp::Exp2, FOp::Log2];
+    pub const ALL: [FOp; 8] =
+        [FOp::Add, FOp::Sub, FOp::Mul, FOp::Div, FOp::Max, FOp::Exp2, FOp::Log2, FOp::Sqrt];
 
     /// The model's specification function: the name of the result.
     pub fn spec(self) -> &'static str {
@@ -173,6 +174,7 @@ impl FOp {
             FOp::Max => "fmax",
             FOp::Exp2 => "fexp2",
             FOp::Log2 => "flog2",
+            FOp::Sqrt => "fsqrt",
         }
     }
 
@@ -186,12 +188,13 @@ impl FOp {
             FOp::Max => "f_max",
             FOp::Exp2 => "f_exp2",
             FOp::Log2 => "f_log2",
+            FOp::Sqrt => "f_sqrt",
         }
     }
 
     pub fn arity(self) -> usize {
         match self {
-            FOp::Exp2 | FOp::Log2 => 1,
+            FOp::Exp2 | FOp::Log2 | FOp::Sqrt => 1,
             _ => 2,
         }
     }

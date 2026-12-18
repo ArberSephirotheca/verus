@@ -25,3 +25,5 @@ OP5      verifies attention_beside_first.rs attention
 OP6      verifies attention_across_first.rs attention
 OPN14    rejected attention_other_sum.rs attention
 OPN15    rejected attention_lane_twice.rs attention
+# ---- a decoder with the layers of Qwen2.5 at toy sizes: every token it returns continues the prompt and the tokens before it, with sums, maxima and the comparisons of the pick in any order. No implementation meets it yet. Rejected: one that launches nothing and returns the first token of every prompt
+OPN16    rejected decoder_repeats_the_prompt.rs decoder

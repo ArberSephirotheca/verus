@@ -103,6 +103,7 @@ float_operations! {
     f_max(a, b) = "max.f32 {r}, {a}, {b};";
     f_exp2(a) = "ex2.approx.f32 {r}, {a};";
     f_log2(a) = "lg2.approx.f32 {r}, {a};";
+    f_sqrt(a) = "sqrt.rn.f32 {r}, {a};";
 }
 #[inline(always)]
 pub fn f_to_bf16(x: f32) -> u32 {

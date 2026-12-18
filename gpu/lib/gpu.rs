@@ -1475,7 +1475,8 @@ pub proof fn lemma_bits_of_f32(u: u32)
 {
 }
 
-/// `add.f32`, `sub.f32`, `mul.f32`, `div.f32`, `max.f32`, `ex2.approx.f32`, `lg2.approx.f32`.
+/// `add.f32`, `sub.f32`, `mul.f32`, `div.f32`, `max.f32`, `ex2.approx.f32`, `lg2.approx.f32`,
+/// `sqrt.rn.f32`.
 pub uninterp spec fn fadd(a: f32, b: f32) -> f32;
 
 pub uninterp spec fn fsub(a: f32, b: f32) -> f32;
@@ -1489,6 +1490,8 @@ pub uninterp spec fn fmax(a: f32, b: f32) -> f32;
 pub uninterp spec fn fexp2(a: f32) -> f32;
 
 pub uninterp spec fn flog2(a: f32) -> f32;
+
+pub uninterp spec fn fsqrt(a: f32) -> f32;
 
 /// `setp.lt.f32`
 pub uninterp spec fn flt(a: f32, b: f32) -> bool;
@@ -1554,6 +1557,15 @@ pub fn f_log2(a: f32) -> (r: f32)
     opens_invariants none
 {
     rt::f_log2(a)
+}
+
+#[verifier::external_body]
+pub fn f_sqrt(a: f32) -> (r: f32)
+    ensures
+        r == fsqrt(a),
+    opens_invariants none
+{
+    rt::f_sqrt(a)
 }
 
 #[verifier::external_body]

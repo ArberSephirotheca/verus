@@ -5,6 +5,7 @@ US2 spec tile_scores  -
 US3 spec twice        t: every cell open
 # ---- sums in any order: the result is one of several, so neither fixed nor open
 US4 spec attention    o: every cell unclear
+US5 spec decoder      the result: its value unclear
 # ---- contracts written to be too weak, or to contradict themselves
 UC1 file weak_contracts.rs  NothingIsKept: x: every cell open | NothingIsKept: x: gone | NothingIsKept: y: from n on open | NothingIsKept: y: gone | NothingIsKept: other buffers | OnlyABound: y: every cell unclear | TheFirstCell: y: from cell 1 on open | TheFirstCell: the result: its value open | Rows: y: from n * m on open | NoResult: contradiction | NoCall: contradiction
 # ---- programs: one that claims a single word of what its kernel stores; the loop of an engine, and the example that the README names, which claim all of them

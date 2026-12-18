@@ -306,6 +306,7 @@ device_only! {
     // a float operation of the device is not the processor's: another NaN, another approximation
     f_add(a: f32, b: f32) -> f32; f_sub(a: f32, b: f32) -> f32; f_mul(a: f32, b: f32) -> f32;
     f_div(a: f32, b: f32) -> f32; f_max(a: f32, b: f32) -> f32; f_exp2(a: f32) -> f32; f_log2(a: f32) -> f32;
+    f_sqrt(a: f32) -> f32;
     f_to_bf16(x: f32) -> u32; bf16_to_f(h: u32) -> f32;
     read(p: *mut u32, i: u32) -> u32; write(p: *mut u32, i: u32, v: u32);
     cp_async(s: *mut u32, i: u32, g: *const u32, j: u32, take: bool);

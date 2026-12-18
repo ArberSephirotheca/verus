@@ -5857,7 +5857,7 @@ impl<'k> Walker<'k> {
             }
             Expr::Cast(c) => float_type(&c.ty),
             Expr::MethodCall(m) => {
-                matches!(m.method.to_string().as_str(), "max" | "exp2" | "log2")
+                matches!(m.method.to_string().as_str(), "max" | "exp2" | "log2" | "sqrt")
                     && self.float_in(&m.receiver, inner)
             }
             Expr::Call(c) => match call_name(&c.func) {
@@ -6012,6 +6012,7 @@ impl<'k> Walker<'k> {
                     "max" => Some(FOp::Max),
                     "exp2" => Some(FOp::Exp2),
                     "log2" => Some(FOp::Log2),
+                    "sqrt" => Some(FOp::Sqrt),
                     _ => None,
                 };
                 let mut operands = vec![self.expr(&mut m.receiver)];
@@ -6023,7 +6024,7 @@ impl<'k> Walker<'k> {
                         span,
                         Missing::FloatOperation,
                         &format!(
-                            "the method `{}` of a float (the model names `max`, `exp2` and `log2`)",
+                            "the method `{}` of a float (the model names `max`, `exp2`, `log2` and `sqrt`)",
                             method
                         ),
                     );

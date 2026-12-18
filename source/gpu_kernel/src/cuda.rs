@@ -165,7 +165,7 @@ impl Printer<'_> {
                     && (self.is_float(&b.left) || self.is_float(&b.right))
             }
             Expr::MethodCall(m) => {
-                matches!(m.method.to_string().as_str(), "max" | "exp2" | "log2")
+                matches!(m.method.to_string().as_str(), "max" | "exp2" | "log2" | "sqrt")
                     && self.is_float(&m.receiver)
             }
             Expr::Call(c) => ident_of(&c.func).is_some_and(|n| {
@@ -265,6 +265,7 @@ impl Printer<'_> {
                     Some("f_max") if args.len() == 2 => self.helper("fmaxf", &args),
                     Some("f_exp2") if args.len() == 1 => self.helper("exp2f", &args),
                     Some("f_log2") if args.len() == 1 => self.helper("log2f", &args),
+                    Some("f_sqrt") if args.len() == 1 => self.helper("sqrtf", &args),
                     _ => self.no(e.span(), "a call of this function"),
                 }
             }
@@ -273,6 +274,7 @@ impl Printer<'_> {
                     ("max", 1) => "fmaxf",
                     ("exp2", 0) => "exp2f",
                     ("log2", 0) => "log2f",
+                    ("sqrt", 0) => "sqrtf",
                     _ => return self.no(m.method.span(), "this method of a float"),
                 };
                 let mut args = vec![self.expr(&m.receiver)];

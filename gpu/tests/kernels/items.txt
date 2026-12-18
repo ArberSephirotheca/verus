@@ -155,6 +155,9 @@ KFP21    rejected floats/masked_max_no_fallback.rs
 KFP22    verifies floats/rounds_max.rs
 KFP23    rejected floats/rounds_max_other_lane.rs
 KFP24    verifies floats/rounds_max_short_warp.rs
+# ---- the square root (RFC 0019): `x.sqrt()` is the device's `sqrt.rn.f32`, named `fsqrt` and not computed. The norm of a decoder, a row divided by the root of its mean square, with the sum of the squares through a shared array; the host learns a cell. Rejected: the host claims the root of the mean square of another row
+KFP25    verifies floats/rms_norm.rs
+KFP26    rejected floats/rms_norm_other_row.rs
 # ---- copies: asynchronous copies (`cp_async`, `cp_async_commit`, `cp_async_wait`). No twin: the reference has no rule for cp.async
 KC1      verifies copies/rotate.rs
 KC2      verifies copies/tiles.rs

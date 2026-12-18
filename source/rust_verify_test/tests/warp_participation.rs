@@ -1005,6 +1005,37 @@ test_verify_one_file! {
 }
 
 test_verify_one_file! {
+    // `v[i]` on a `Vec` is a call that names no implementation; host code may index.
+    #[test] index_of_a_vec_beside_kernel_code LIB.to_string() + verus_code_str! {
+        use vstd::prelude::*;
+
+        fn first(v: &Vec<u32>) -> (r: u32)
+            requires
+                v.len() >= 1,
+            ensures
+                r == v[0],
+        {
+            v[0]
+        }
+
+        fn of_rows(v: &Vec<Vec<u32>>) -> (r: u32)
+            requires
+                v.len() >= 2,
+                v[1].len() >= 3,
+            ensures
+                r == v[1][2],
+        {
+            v[1][2]
+        }
+
+        #[verifier::block(convergent)]
+        fn k() {
+            sync_threads();
+        }
+    } => Ok(())
+}
+
+test_verify_one_file! {
     #[test] termination_switched_off_on_convergent_function LIB.to_string() + verus_code_str! {
         #[verifier::block(convergent)]
         #[verifier::exec_allows_no_decreases_clause]

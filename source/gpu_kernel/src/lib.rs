@@ -2133,6 +2133,42 @@ __global__ void k(unsigned int n, unsigned int *a) {
     }
 
     #[test]
+    fn the_root_of_a_float_is_the_model_s_name_for_it() {
+        // RFC 0019: the method and the model's own name
+        let v = stored(
+            "kernel fn k(m: f32, x: &Buf<f32>, y: &Buf<f32>) {
+                let r = (m + 0.5).sqrt();
+                y[thread_idx()] = x[thread_idx()] / r * f_sqrt(m);
+            }",
+        );
+        assert_eq!(
+            v,
+            "(f32_to_bits(fmul(fdiv(f32_of_bits(l.run.grid().stable(x.id(), (tid as int))), fsqrt(fadd(m, 0.5f32))), fsqrt(m))) as int)"
+        );
+        let r =
+            rejection("kernel fn k(x: &Buf<f32>) { x[thread_idx()] = x[thread_idx()].cbrt(); }");
+        assert!(r.contains("capability `float-operation`"), "{}", r);
+        assert!(r.contains("the model names `max`, `exp2`, `log2` and `sqrt`"), "{}", r);
+    }
+
+    #[test]
+    fn the_twin_of_a_root() {
+        let tokens = preprocess(
+            "kernel fn k(m: f32, x: &Buf<f32>, y: &Buf<f32>) requires grid_dim() == 1 {
+                let r = (m + 0.5).sqrt();
+                y[thread_idx()] = x[thread_idx()] / r * f_sqrt(m);
+            }"
+            .parse()
+            .unwrap(),
+        );
+        let items = verus_syn::parse2::<Items>(tokens).unwrap().0;
+        let k = parse_items(&items).remove(0).ok().unwrap();
+        let twin = cuda::emit(&k).ok().unwrap();
+        assert!(twin.contains("float r = sqrtf((m + 0.5f));"), "{}", twin);
+        assert!(twin.contains("y[threadIdx.x] = (x[threadIdx.x] / r) * sqrtf(m);"), "{}", twin);
+    }
+
+    #[test]
     fn an_operation_on_floats_has_no_law() {
         let of = |e: &str| {
             stored(&format!(
@@ -2334,7 +2370,7 @@ __global__ void k(unsigned int n, unsigned int *a) {
             "if x[0] >= x[1] { }",
             "if x[0] == x[1] { }",
             "if x[0] != 1.0 { }",
-            "y[0] = x[0].sqrt();",
+            "y[0] = x[0].cbrt();",
             "y[0] = x[0].min(x[1]);",
             "y[0] = x[0] % x[1];",
             "let n = x[0] as u32;",

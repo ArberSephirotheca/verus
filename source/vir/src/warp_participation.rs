@@ -817,15 +817,26 @@ fn check_recorded_impls(krate: &Krate) -> Result<(), VirErr> {
         return Ok(());
     }
     let recorded: HashSet<&Path> = krate.trait_impls.iter().map(|i| &i.x.impl_path).collect();
+    // `v[i]` on a `Vec` is a call of vstd's function for it, and Verus gives that call a path
+    // that names no implementation (rust_to_vir_expr.rs: "arbitrary impl_path"). No item of a
+    // program has this path: it is not an identifier of Rust.
+    let no_impl = crate::def::prefix_spec_fn_type(0);
+    let index_of_a_vec = [
+        crate::fun!(crate::ast::CrateId::Vstd => "std_specs", "vec"; "vec_index"),
+        crate::fun!(crate::ast::CrateId::Vstd => "std_specs", "vec"; "vec_index_mut"),
+    ];
     for f in krate.functions.iter() {
         let Some(body) = &f.x.body else { continue };
         let mut err: Option<VirErr> = None;
         crate::ast_visitor::expr_visitor_walk(body, &mut |e| {
-            if let ExprX::Call { target: AstCallTarget::Fun(_, _, _, impl_paths, _), .. } = &e.x {
+            if let ExprX::Call { target: AstCallTarget::Fun(_, callee, _, impl_paths, _), .. } =
+                &e.x
+            {
                 for impl_path in impl_paths.iter() {
                     if let ImplPath::TraitImplPath(p) = impl_path {
                         let from_rust = p.is_rust_std_path() || p.is_vstd_path();
-                        if err.is_none() && !from_rust && !recorded.contains(p) {
+                        let indexes_a_vec = *p == no_impl && index_of_a_vec.contains(callee);
+                        if err.is_none() && !from_rust && !indexes_a_vec && !recorded.contains(p) {
                             err = Some(error(
                                 &e.span,
                                 format!(

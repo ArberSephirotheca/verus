@@ -397,6 +397,7 @@ const KNOWN_METHODS: &[&str] = &[
     "max",
     "exp2",
     "log2",
+    "sqrt",
     "step_by",
     "read",
     "write",
@@ -560,7 +561,7 @@ impl<'a> Run<'a> {
             }
             Term::Ev(n) => self.kinds[*n] == "mma_bf16",
             Term::Op(f, args) => match f.as_str() {
-                "uint_as_float" | "bf16_to_f" | "max" | "exp2" | "log2" | "as:f32" => true,
+                "uint_as_float" | "bf16_to_f" | "max" | "exp2" | "log2" | "sqrt" | "as:f32" => true,
                 "+" | "-" | "*" | "/" => args.iter().any(|a| self.is_float(*a)),
                 "neg" | "index" | "update" => self.is_float(args[0]),
                 "ite" => self.is_float(args[1]) || self.is_float(args[2]),
@@ -1280,6 +1281,7 @@ impl<'a> Run<'a> {
             ("f_max", 2) => Some("max"),
             ("f_exp2", 1) => Some("exp2"),
             ("f_log2", 1) => Some("log2"),
+            ("f_sqrt", 1) => Some("sqrt"),
             // (specification: Verus takes nothing in it that runs)
             ("Ghost" | "Tracked", _) => return Ok(self.terms.mk(Term::Ghost)),
             _ => None,
@@ -1365,7 +1367,7 @@ impl<'a> Run<'a> {
         let n = m.args.len();
         let receiver = ident_of(&m.receiver);
         // Methods of numbers, the same in a body and in an expansion.
-        // (`max`, `exp2`, `log2`: of a float in a body, where an expansion calls the model's
+        // (`max`, `exp2`, `log2`, `sqrt`: of a float in a body, where an expansion calls the model's
         // function of that name; of an integer, an expansion has the method as the body does)
         match (name.as_str(), n) {
             ("wrapping_add" | "wrapping_sub" | "wrapping_mul" | "max", 1) => {
@@ -1373,7 +1375,7 @@ impl<'a> Run<'a> {
                 let a = self.expr(&m.args[0])?;
                 return Ok(self.terms.op(&name, vec![r, a]));
             }
-            ("exp2" | "log2", 0) => {
+            ("exp2" | "log2" | "sqrt", 0) => {
                 let r = self.expr(&m.receiver)?;
                 return Ok(self.terms.op(&name, vec![r]));
             }

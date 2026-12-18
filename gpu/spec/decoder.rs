@@ -1,5 +1,5 @@
-//! SPECIFICATION (a draft: it needs the square root of RFC 0019). A decoder with the layers
-//! of Qwen2.5 at toy sizes: which tokens it continues a prompt with.
+//! SPECIFICATION. A decoder with the layers of Qwen2.5 at toy sizes: which tokens it
+//! continues a prompt with.
 //!
 //! The sizes: 2 layers; a row of 32 numbers; 4 query heads of 8 numbers that share 2 heads of
 //! keys and values, two each; an MLP of width 64; 64 tokens; 64 positions.
@@ -350,9 +350,8 @@ pub fn client<T: Decoder>() {
     assert(weight == 7);
     let kept = dev.download(&other, 0);
     assert(kept == 11);
-    let row = out.as_slice()[0].as_slice();
-    let a = row[0];
-    let b = row[1];
+    let a = out[0][0];
+    let b = out[0][1];
     assert(prompts[0]@ + out[0]@.take(1) =~= seq![1u32, 2u32, a]);
     assert(held(before, &w).continues(seq![1u32, 2u32, a], b));
     assert(a < 64 && b < 64);

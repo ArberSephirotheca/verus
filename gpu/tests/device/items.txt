@@ -1,5 +1,5 @@
 # ID  what has to happen  FILE or FILE+HOST  what the output has to contain, in this order, separated by `|`
-# ---- programs that run: verified, built, and the device gives what Verus proved
+# ---- programs that run: verified, built, and the device gives what Verus proved. BP6 and BP8 have a host that needs `std` in a second file: two threads of the host, and a host that has its input in a `Vec` and indexes it (`v[i]`, and a row of a vector of vectors), as the host of an engine has its prompts
 BP1  runs     ../kernels/contents/gather.rs  download [77] = 77
 BP2  runs     step_ahead.rs  get [0] = 100|get [0] = 101|get [0] = 102|get [0] = 103|get [0] = 104|get [0] = 105|get [0] = 106|get [0] = 107|get [0] = 100
 BP3  runs     product_between_branches.rs  download [7] = 1098907648
@@ -7,6 +7,7 @@ BP4  runs     ../kernels/tensor/head_normalised.rs  after attend 1 32
 BP5  runs     not_a_number.rs  download [5] = 2147483647|download [37] = 2147483647
 BP6  runs     two_host_threads.rs+two_host_threads_host.rs  23 verified, 0 errors|cells 8c55f0c436af7945|download|download
 BP7  runs     ../../examples/engine_slice.rs  download [0] = 257
+BP8  runs     tokens_in_a_vec.rs+tokens_in_a_vec_host.rs  verified, 0 errors|download [2] = 8
 # ---- programs that do not: a page that does not exist; another program for the device than for Verus; a kernel object without device code
 BN1  refused  page_out_of_range.rs  pt[i] < 4
 BN2  refused  two_programs.rs  `cfg`

@@ -1,4 +1,4 @@
-// SV1  PROBES: is the contract of the proposal contradictory, or does it prove too much?
+// SV1  PROBES: is the contract of the square root contradictory, or does it prove too much?
 //      -> rejected
 //
 // Each function uses the new operation. Every assertion marked below must FAIL; the ones

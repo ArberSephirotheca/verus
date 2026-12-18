@@ -277,6 +277,12 @@ BN2      rejected bf16/bn2_not_a_pattern.rs
 BN3      rejected bf16/bn3_whole_register.rs
 # ---- probes: the new contracts are not contradictory and do not prove too much
 BV1      rejected bf16/bv1_vacuity_of_the_new_contracts.rs
+# ---- the square root (RFC 0019): `f_sqrt`, the device's `sqrt.rn.f32`, named and not computed: the last step of a norm, a row divided by the root of a mean square, and a host that learns which operations gave a cell
+SP1      verifies sqrt/sp1_scaled_by_a_root.rs
+# ---- rejected: the host claims the row divided by the mean square itself
+SN1      rejected sqrt/sn1_root_left_out.rs
+# ---- probes: the new contract is not contradictory and does not prove too much
+SV1      rejected sqrt/sv1_vacuity_of_the_new_contract.rs
 # ---- what a buffer holds, in the launch contract (RFC 0013): the targets written by hand, what the expansion is to write for a kernel whose `requires` has a clause about the contents of a buffer argument. A page table whose entries are pages that exist (the bound of a load through it; the keys of a product on the tensor cores, with what the host learns); a table without a page twice (two blocks that store into their pages do not race); row pointers that stay inside the buffer a loop reads; for a buffer that the kernel stores to, what it holds at the launch; and a table that one kernel writes and the next one requires a fact about, with the host between them
 CT1      verifies contents/ct1_expansion_target_gather.rs
 CT2      verifies contents/ct2_expansion_target_scores.rs

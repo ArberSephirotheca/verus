@@ -55,7 +55,9 @@ are about a launch that has finished (partial correctness).
   (order and rounding of the multiply-accumulate, the approximations, the bits of a NaN)
   nothing more is assumed. An element of the product depends on its row of A, its column of
   B and its element of C. A float is its 32 bits. Which lane holds which element is PTX's
-  text (`tests/model/tensor_values/tj1_layout.rs` has it as functions).
+  text (`tests/model/tensor_values/tj1_layout.rs` has it as functions). The square root is
+  `sqrt.rn.f32`, of which PTX says that it rounds as IEEE 754 does; the model does not say
+  it, and names the root like every other result.
 - 16-bit floats. The two conversions between `f32` and BF16 are each a function of its
   operand, and the result of the conversion to BF16 has 16 bits (`lemma_bf16_is_16_bits`,
   the one assumed lemma). No law relates the two conversions, and no pattern is computed.
@@ -131,7 +133,11 @@ assumption above, not a proof of it. The records are of a device of compute capa
 - the two BF16 conversions, on all 2^32 floats and all 2^16 patterns: an operand has one
   result, whichever thread converts it. The record also says which functions they are (to
   BF16: a NaN gives `7fff`, any other float is rounded to the nearest, a tie to the even
-  pattern; from BF16: the pattern followed by sixteen zero bits). The model assumes neither.
+  pattern; from BF16: the pattern followed by sixteen zero bits). The model assumes neither;
+- `sqrt.rn.f32` on all 2^32 floats: an operand has one result, whichever thread takes its
+  root. The record also says which function it is: the result is the square root of the
+  processor (`sqrtf`), bit for bit, wherever one of the two is a number, and a NaN of other
+  bits for the negative floats and the NaNs. The model assumes neither.
 
 Not probed: that the result of the conversion to BF16 has 16 bits (it is the size of the
 register PTX gives the instruction), and everything about when a copy or a store becomes
