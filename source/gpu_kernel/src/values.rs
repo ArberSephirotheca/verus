@@ -248,21 +248,6 @@ fn has_warp_sync(items: &[Sched]) -> bool {
     })
 }
 
-/// Does the value depend on memory?
-fn loaded(s: &Sym) -> bool {
-    s.mentions(&|x| {
-        matches!(
-            x,
-            Sym::Load(..)
-                | Sym::BlockLoad(..)
-                | Sym::WarpLoad(..)
-                | Sym::At(..)
-                | Sym::Mem(..)
-                | Sym::Spec(..)
-        )
-    })
-}
-
 /// Does the value depend on memory in another way than through cells of buffers that the
 /// kernel never stores to (`Sym::Load`, also one at an index that is such a load)? Such a cell
 /// has one value for the whole launch, the one the device held before it.
@@ -370,9 +355,24 @@ impl Resolver<'_> {
                         for q in 0..p {
                             self.step(Step::Kept { buf: buf.clone(), bp: q, index: i.clone() });
                         }
-                        Sym::Mem(buf.clone(), Box::new(i))
+                        // (the index may be loaded through a table that nobody stores to:
+                        // the host names that cell by the device, as it names this one)
+                        Sym::Mem(buf.clone(), Box::new(self.host(&i)?))
                     }
                     Some((_, at)) => {
+                        // Whether a thread of the block stored to a cell that a table
+                        // names depends on what the table holds: the cell has the value of
+                        // that store, or the one it had before. That choice is not worked
+                        // out. (Before the first store to the buffer there is none: above.)
+                        if i.mentions(&|x| matches!(x, Sym::Load(..))) {
+                            return Err(NotFollowed::new(
+                                Kind::LoadOrigin,
+                                format!(
+                                    "a load from `{}` at an index loaded from another buffer, in a block phase after one in which the kernel stores to `{}` (whether a thread of the block stored to that cell depends on what the other buffer holds)",
+                                    buf, buf
+                                ),
+                            ));
+                        }
                         // The stores of that block phase (several of a thread are stores to
                         // different cells: the four cells of a copy of 16 bytes are such).
                         // The one whose index names a thread for this cell, and for a store
@@ -851,9 +851,11 @@ pub fn plan(
             Sym::Load(_, i) if beyond_the_launch(i) => {
                 bad = Some("a load at an index loaded from a buffer the kernel stores to".into())
             }
-            Sym::At(_, i, _) if loaded(i) => {
+            // (so is a cell of a buffer the kernel stores to, at such an index, before the
+            // block's first store to the buffer: `Resolver::host`)
+            Sym::At(_, i, _) if beyond_the_launch(i) => {
                 bad = Some(
-                    "a load at a loaded index from a buffer the kernel stores to or from a shared array"
+                    "a load, from a buffer the kernel stores to or from a shared array, at an index loaded from such a buffer"
                         .into(),
                 )
             }
@@ -1640,14 +1642,25 @@ mod tests {
             ),
             (
                 // (`x[idx[thread_idx()]]`, of two buffers nobody stores to, is followed:
-                // RFC 0013)
-                "store-value",
-                "a store to `y` whose value mentions a load at a loaded index from a buffer the kernel stores to or from a shared array",
+                // RFC 0013; so is `y[idx[thread_idx()]]` before the block's first store
+                // to `y`: `a_cell_that_a_table_names_is_the_device_s_before_the_first_store`)
+                // after a store to the buffer: the cell is that store's or as it was
+                "load-origin",
+                "a load from `s` at an index loaded from another buffer, in a block phase after one in which the kernel stores to `s` (whether a thread of the block stored to that cell depends on what the other buffer holds)",
                 "kernel fn k(idx: &Buf, x: &Buf, y: &Buf) {
                     let s = shared_buf(64);
                     s[thread_idx()] = x[thread_idx()];
                     sync_threads();
                     y[thread_idx()] = s[idx[thread_idx()]];
+                }",
+            ),
+            (
+                "load-origin",
+                "a load from `c` at an index loaded from another buffer, in a block phase after one in which the kernel stores to `c` (whether a thread of the block stored to that cell depends on what the other buffer holds)",
+                "kernel fn k(from: &Buf, to: &Buf, c: &Buf, y: &Buf) {
+                    c[to[block_idx()] + thread_idx()] = 1;
+                    sync_threads();
+                    y[thread_idx()] = c[from[block_idx()] + thread_idx()];
                 }",
             ),
             (
@@ -1765,6 +1778,38 @@ mod tests {
     }
 
     #[test]
+    fn a_cell_that_a_table_names_is_the_device_s_before_the_first_store() {
+        // A page of a cache that a table names, loaded where the block has not stored to
+        // the cache: the cell of the device before the launch, at the index that the host
+        // has for it (the table's cell on the device).
+        let a = analysed(
+            "kernel fn k(from: &Buf, to: &Buf, c: &Buf) {
+                c[16 * to[block_idx()] + thread_idx()] = c[16 * from[block_idx()] + thread_idx()];
+            }",
+        );
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let table = |t: &str| Sym::Mem(t.into(), Box::new(Sym::Bidx));
+        let cell = |t: &str| {
+            simp(Sym::Add(
+                Box::new(Sym::Mul(Box::new(int(16)), Box::new(table(t)))),
+                Box::new(Sym::Tid),
+            ))
+        };
+        assert_eq!(plan.outputs.len(), 1);
+        assert_eq!(plan.outputs[0].index, cell("to"));
+        assert_eq!(plan.outputs[0].value, Sym::Mem("c".into(), Box::new(cell("from"))));
+        // also in a later block phase, as long as no store to the cache comes before
+        let a = analysed(
+            "kernel fn k(from: &Buf, to: &Buf, c: &Buf) {
+                sync_threads();
+                c[16 * to[block_idx()] + thread_idx()] = c[16 * from[block_idx()] + thread_idx()];
+            }",
+        );
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        assert_eq!(plan.outputs[0].value, Sym::Mem("c".into(), Box::new(cell("from"))));
+    }
+
+    #[test]
     fn a_load_after_several_stores_of_a_thread_finds_its_store() {
         // RFC 0014: the four cells of a copy of 16 bytes are four stores of a thread in one
         // block phase. A load written as `4 * w + c` is of store `c` of thread `w`.
@@ -1848,6 +1893,18 @@ mod tests {
         assert_eq!(
             why(&p, &p, true),
             is("store-in-loop", "a store to `y` under a condition on the variable of another loop")
+        );
+        // a load at an index loaded from a buffer the kernel stores to (a kernel with one
+        // has an access whose place depends on memory: an earlier reason)
+        let cell = |i: Sym| Sym::At("y".into(), Box::new(i), Box::new(int(0)));
+        let twice = [(proto.sites[0].id, Some((cell(cell(Sym::Tid)), Ty::U32)))];
+        let w = plan(kernel, proto, last, proto, &twice, true, None).unwrap_err();
+        assert_eq!(
+            (w.code(), w.to_string()),
+            is(
+                "store-value",
+                "a store to `y` whose value mentions a load, from a buffer the kernel stores to or from a shared array, at an index loaded from such a buffer"
+            )
         );
         // what the walk for values refused comes first
         let refused = NotFollowed::new(Kind::PhaseAcrossLoop, "a phase across a loop");

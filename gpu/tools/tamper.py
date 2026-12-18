@@ -625,6 +625,26 @@ EXPERIMENTS = [
         "values",
     ),
     (
+        "page-of-another-block",
+        "contents/shared_page_of_another_block.rs",
+        "a block that loads from the page of a cache that its entry of a table names, in a kernel that "
+        "stores to the cache, is said to load from the page of block 0: the value of the store to `cache`, "
+        "the lemma for its cell and the postcondition of the launch all name entry 0 of the table, so the "
+        "host's claim of what page 7 held follows; the body loads through the entry of its block, and its "
+        "proof that the thread leaves the promised value is left out",
+        [
+            ("pub open spec fn val_3(&self, l: Launch, tid: nat) -> u32 { ((((l.run.at(self.cache.id(), ((tid as int) + "
+             "(16int * (l.run.grid().stable(self.prompt.id(), (l.bidx as int)) as int)))",
+             "pub open spec fn val_3(&self, l: Launch, tid: nat) -> u32 { ((((l.run.at(self.cache.id(), ((tid as int) + "
+             "(16int * (l.run.grid().stable(self.prompt.id(), 0int) as int)))", 1),
+            ("mem0__.mem(self.prompt.id(), (l__.bidx as int))", "mem0__.mem(self.prompt.id(), 0int)", 1),
+            ("(*old(dev)).mem(prompt.id(), (b__ as int))", "(*old(dev)).mem(prompt.id(), 0int)", 1),
+            ("mem0__.mem(prompt.id(), (b__ as int))", "mem0__.mem(prompt.id(), 0int)", 1),
+            ("implies self.next(l__, 0, 0, buf__, i__, th__.leaves(buf__, i__),) by {", "implies true by {", 1),
+        ],
+        "values",
+    ),
+    (
         "copy-carries-another-tile",
         "copies/tile_sum_ahead_same_tile.rs",
         "a loop over tiles fetches tile t again where it should fetch tile t + 1; the kernel's function of "
