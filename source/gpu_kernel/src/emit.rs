@@ -1050,6 +1050,17 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
                             "assert(step(*self, l__, 0, {bp}, self.{buf}.id(), {i})); "
                         ));
                     }
+                    Step::Untouched { buf, bp, index } => {
+                        let i = inside(index);
+                        let msg = format!(
+                            "the kernel inference takes the cell of `{buf}` that the store to `{}` at line {} loaded, at an index loaded from another buffer, to be as it was before the block stored to `{buf}` (the stores to `{buf}` name their cells by other loads); that no thread of the block stores to that cell could not be shown from what the kernel requires",
+                            s.buf,
+                            proto.sites[s.site].span.start().line
+                        );
+                        steps.push_str(&format!(
+                            "#[verifier::custom_err({msg:?})] assert(no_writer(*self, l__, 0, {bp}, self.{buf}.id(), {i})); assert(step(*self, l__, 0, {bp}, self.{buf}.id(), {i})); "
+                        ));
+                    }
                 }
             }
             steps.push_str(&format!(
@@ -1091,6 +1102,12 @@ pub fn expand(kernel: &Kernel, inferred: &Inferred) -> Result<TokenStream, Vec<E
             }
             steps.push('}');
             let steps = em.parse(&steps);
+            // (a step that the contract has to give: its failure is reported at the store)
+            let steps = if o.steps.iter().any(|st| matches!(st, Step::Untouched { .. })) {
+                crate::infer::respan(quote!(#steps), proto.sites[s.site].span)
+            } else {
+                quote!(#steps)
+            };
             let line = proto.sites[s.site].span.start().line;
             let cell_doc = if group.len() == 1 {
                 format!(

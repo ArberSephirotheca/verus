@@ -71,6 +71,12 @@ pub enum Step {
     Stored { site: usize, buf: String, bp: Sym, thread: Sym, index: Sym, vars: Vec<Sym> },
     /// No thread of the block stores to `buf` in block phase `bp`: the cell is unchanged.
     Kept { buf: String, bp: i128, index: Sym },
+    /// Threads of the block store to `buf` in block phase `bp`, and none of them to cell
+    /// `index`, by what the kernel's contract says of the buffers that name the cells (two
+    /// pages that two tables name, and a clause that they differ): the cell is unchanged.
+    /// The lemma proves it of the contract; of a kernel whose contract does not say so, the
+    /// lemma fails with a message of its own.
+    Untouched { buf: String, bp: i128, index: Sym },
 }
 
 /// A store to a buffer argument: what the device holds in its cell after the launch.
@@ -360,19 +366,6 @@ impl Resolver<'_> {
                         Sym::Mem(buf.clone(), Box::new(self.host(&i)?))
                     }
                     Some((_, at)) => {
-                        // Whether a thread of the block stored to a cell that a table
-                        // names depends on what the table holds: the cell has the value of
-                        // that store, or the one it had before. That choice is not worked
-                        // out. (Before the first store to the buffer there is none: above.)
-                        if i.mentions(&|x| matches!(x, Sym::Load(..))) {
-                            return Err(NotFollowed::new(
-                                Kind::LoadOrigin,
-                                format!(
-                                    "a load from `{}` at an index loaded from another buffer, in a block phase after one in which the kernel stores to `{}` (whether a thread of the block stored to that cell depends on what the other buffer holds)",
-                                    buf, buf
-                                ),
-                            ));
-                        }
                         // The stores of that block phase (several of a thread are stores to
                         // different cells: the four cells of a copy of 16 bytes are such).
                         // The one whose index names a thread for this cell, and for a store
@@ -415,6 +408,42 @@ impl Resolver<'_> {
                                 }
                             }
                         }
+                        // A cell that a buffer nobody stores to names (a page that a table
+                        // names): whether a thread of the block stored to it depends on what
+                        // that buffer holds. One answer is chosen, by how the stores of the
+                        // phase name their cells. As this load does, for some thread: that
+                        // thread's store, below. Through such a buffer too, and otherwise:
+                        // the cell is taken for one that no thread of the block stored to
+                        // there, and holds what it held when the block entered the phase.
+                        // The lemma proves that of the kernel's contract
+                        // (`Step::Untouched`); a kernel whose contract does not say it is
+                        // rejected there.
+                        let table = |x: &Sym| x.mentions(&|y| matches!(y, Sym::Load(..)));
+                        let as_a_store = matches!(named.as_slice(), [(_, w, _)] if !table(w));
+                        if table(&i) && !as_a_store && there.iter().any(|s| table(&s.index)) {
+                            if !(self.is_param)(buf) || there.iter().any(|s| s.copy) {
+                                return Err(NotFollowed::new(
+                                    Kind::LoadOrigin,
+                                    format!(
+                                        "a load from `{}` at an index loaded from another buffer, where the stores to `{}` of the block phase before name their cells by other loads (of a shared array, or after a copy: what a cell holds that no thread of the block stored to is not followed)",
+                                        buf, buf
+                                    ),
+                                ));
+                            }
+                            self.step(Step::Untouched {
+                                buf: buf.clone(),
+                                bp: at,
+                                index: i.clone(),
+                            });
+                            for q in (at + 1)..p {
+                                self.step(Step::Kept { buf: buf.clone(), bp: q, index: i.clone() });
+                            }
+                            return self.host(&Sym::At(
+                                buf.clone(),
+                                Box::new(i),
+                                Box::new(int(at)),
+                            ));
+                        }
                         let in_loop = there.iter().any(|s| !s.binders.is_empty());
                         let (s, w, iterations) = match named.as_slice() {
                             [one] => one.clone(),
@@ -456,8 +485,10 @@ impl Resolver<'_> {
                             });
                             at_thread(&x, &w)
                         };
-                        self.cond(cmp(CmpOp::Le, int(0), w.clone()));
-                        self.cond(cmp(CmpOp::Lt, w.clone(), Sym::Bdim));
+                        // (the thread may be named by a cell of a buffer nobody stores to)
+                        let on_host = self.host(&w)?;
+                        self.cond(cmp(CmpOp::Le, int(0), on_host.clone()));
+                        self.cond(cmp(CmpOp::Lt, on_host, Sym::Bdim));
                         for (b, r) in &iterations {
                             let (lo, hi) = self.bounds[*b].clone();
                             if let Some(lo) = lo {
@@ -1642,25 +1673,16 @@ mod tests {
             ),
             (
                 // (`x[idx[thread_idx()]]`, of two buffers nobody stores to, is followed:
-                // RFC 0013; so is `y[idx[thread_idx()]]` before the block's first store
-                // to `y`: `a_cell_that_a_table_names_is_the_device_s_before_the_first_store`)
-                // after a store to the buffer: the cell is that store's or as it was
+                // RFC 0013; so is a cell of a buffer argument that the kernel stores to, at
+                // such an index: the tests about a cell that a table names)
+                // a shared array has no cell that the device held before
                 "load-origin",
-                "a load from `s` at an index loaded from another buffer, in a block phase after one in which the kernel stores to `s` (whether a thread of the block stored to that cell depends on what the other buffer holds)",
-                "kernel fn k(idx: &Buf, x: &Buf, y: &Buf) {
+                "a load from `s` at an index loaded from another buffer, where the stores to `s` of the block phase before name their cells by other loads (of a shared array, or after a copy: what a cell holds that no thread of the block stored to is not followed)",
+                "kernel fn k(from: &Buf, to: &Buf, y: &Buf) {
                     let s = shared_buf(64);
-                    s[thread_idx()] = x[thread_idx()];
+                    s[to[block_idx()] + thread_idx()] = 1;
                     sync_threads();
-                    y[thread_idx()] = s[idx[thread_idx()]];
-                }",
-            ),
-            (
-                "load-origin",
-                "a load from `c` at an index loaded from another buffer, in a block phase after one in which the kernel stores to `c` (whether a thread of the block stored to that cell depends on what the other buffer holds)",
-                "kernel fn k(from: &Buf, to: &Buf, c: &Buf, y: &Buf) {
-                    c[to[block_idx()] + thread_idx()] = 1;
-                    sync_threads();
-                    y[thread_idx()] = c[from[block_idx()] + thread_idx()];
+                    y[thread_idx()] = s[from[block_idx()] + thread_idx()];
                 }",
             ),
             (
@@ -1807,6 +1829,62 @@ mod tests {
         );
         let plan = a.inferred.values.as_ref().expect("the values are followed");
         assert_eq!(plan.outputs[0].value, Sym::Mem("c".into(), Box::new(cell("from"))));
+    }
+
+    #[test]
+    fn a_cell_that_a_table_names_after_a_store_of_the_block_has_one_answer() {
+        // The block stores into the page that `to` names, and after a barrier a thread
+        // loads its cell of the page that `from` names and its cell of the page that `to`
+        // names. The second is named as the store names its cells: the thread's own store.
+        // The first is named through another buffer: taken for a cell that no thread of
+        // the block stored to (which the lemma has to prove of the contract), it is the
+        // device's before the launch.
+        let a = analysed(
+            "kernel fn k(from: &Buf, to: &Buf, x: &Buf, c: &Buf, y: &Buf) {
+                c[16 * to[block_idx()] + thread_idx()] = x[thread_idx()];
+                sync_threads();
+                let a = c[16 * from[block_idx()] + thread_idx()];
+                let b = c[16 * to[block_idx()] + thread_idx()];
+                y[thread_idx()] = a.wrapping_add(b);
+            }",
+        );
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let o = plan.outputs.iter().find(|o| plan.stores[o.store].buf == "y").expect("of `y`");
+        let table = |t: &str| Sym::Mem(t.into(), Box::new(Sym::Bidx));
+        let page = |t: &str| {
+            Sym::Mem(
+                "c".into(),
+                Box::new(simp(Sym::Add(
+                    Box::new(Sym::Mul(Box::new(int(16)), Box::new(table(t)))),
+                    Box::new(Sym::Tid),
+                ))),
+            )
+        };
+        assert!(o.value.mentions(&|x| *x == page("from")), "{:?}", o.value);
+        assert!(o.value.mentions(&|x| *x == Sym::Mem("x".into(), Box::new(Sym::Tid))));
+        assert!(!o.value.mentions(&|x| *x == page("to")));
+        assert!(
+            o.steps.iter().any(|s| matches!(s, Step::Untouched { buf, bp: 0, .. } if buf == "c"))
+        );
+        assert!(o.steps.iter().any(
+            |s| matches!(s, Step::Stored { buf, thread, .. } if buf == "c" && *thread == Sym::Tid)
+        ));
+        // Stores that name their cells without such a buffer: a cell that a table names is
+        // the store of the thread that the table names, if it is a thread of the block.
+        let a = analysed(
+            "kernel fn k(idx: &Buf, x: &Buf, y: &Buf) {
+                let s = shared_buf(64);
+                s[thread_idx()] = x[thread_idx()];
+                sync_threads();
+                y[thread_idx()] = s[idx[thread_idx()]];
+            }",
+        );
+        let plan = a.inferred.values.as_ref().expect("the values are followed");
+        let o = &plan.outputs[0];
+        let thread = Sym::Mem("idx".into(), Box::new(Sym::Tid));
+        assert_eq!(o.value, Sym::Mem("x".into(), Box::new(thread.clone())));
+        assert!(o.stored.contains(&cmp(CmpOp::Lt, thread.clone(), Sym::Bdim)), "{:?}", o.stored);
+        assert!(!o.steps.iter().any(|s| matches!(s, Step::Untouched { .. })));
     }
 
     #[test]
