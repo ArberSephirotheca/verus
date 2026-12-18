@@ -1,0 +1,7 @@
+# what gpu/probes/sqrt.cu printed on 2026-12-18
+# compute capability 11.0, CUDA runtime 13030
+sqrt-operands 4294967296
+sqrt-sum af0730c909630bb8
+sqrt-twice-differs 0
+sqrt-not-the-processor's 0
+sqrt-nan-of-other-bits 2155872252

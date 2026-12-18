@@ -25,6 +25,9 @@ the comparison is made again whenever the model changes, also where there is no 
   bf16         Each conversion is a function of its operand: two passes that give the
                operands to different threads agree. The rest of the record says which
                function it is; the model does not say that.
+  sqrt         `sqrt.rn.f32` is a function of its operand, likewise. The rest of the record
+               says which: the square root of the processor, bit for bit, wherever the root
+               is a number; the model does not say that.
 """
 import datetime
 import os
@@ -40,7 +43,7 @@ REPO = harness.REPO
 PROBES = os.path.join(REPO, "gpu", "probes")
 OBSERVED = os.path.join(PROBES, "observed")
 LAYOUT_ITEM = os.path.join(REPO, "gpu", "tests", "model", "tensor_values", "tj1_layout.rs")
-NAMES = ["mma_layout", "zero_fill", "bf16"]
+NAMES = ["mma_layout", "zero_fill", "bf16", "sqrt"]
 MARK = "deadbeef"
 
 # ---- records -----------------------------------------------------------------------------
@@ -293,11 +296,47 @@ def wrong_bf16(lines, work=None):
     ]
 
 
+# ---- sqrt --------------------------------------------------------------------------------
+
+
+def check_sqrt(lines, work=None):
+    bad = []
+    f = fields(lines)
+    if f.get("sqrt-operands") != str(2 ** 32):
+        bad.append("not every operand was tried")
+    if f.get("sqrt-twice-differs") != "0":
+        bad.append("sqrt-twice-differs is %s: the instruction gave an operand two results" % f.get("sqrt-twice-differs"))
+    return bad
+
+
+def beyond_sqrt(lines):
+    """What the record says that the model does not: complaints if it stopped being so."""
+    f = fields(lines)
+    bad = []
+    for key, wanted in (("sqrt-not-the-processor's", "0"), ("sqrt-sum", "af0730c909630bb8")):
+        if f.get(key) != wanted:
+            bad.append("%s is %s, was %s" % (key, f.get(key), wanted))
+    return bad
+
+
+def wrong_sqrt(lines, work=None):
+    def changed(key):
+        return [x[:-1] + ("0" if x[-1] != "0" else "1") if x.startswith(key + " ") else x for x in lines]
+
+    return [
+        ("an operand with two results", bool(check_sqrt(changed("sqrt-twice-differs")))),
+        ("operands left out", bool(check_sqrt(changed("sqrt-operands")))),
+        ("a root that is not the processor's", bool(beyond_sqrt(changed("sqrt-not-the-processor's")))),
+    ]
+
+
 CHECKS = {
     "mma_layout": (check_mma_layout, wrong_mma_layout),
     "zero_fill": (check_zero_fill, wrong_zero_fill),
     "bf16": (check_bf16, wrong_bf16),
+    "sqrt": (check_sqrt, wrong_sqrt),
 }
+BEYOND = {"bf16": beyond_bf16, "sqrt": beyond_sqrt}
 
 # ---- commands ----------------------------------------------------------------------------
 
@@ -310,8 +349,8 @@ def check():
             lines = read(name)
             ok_check, wrong = CHECKS[name]
             bad = ok_check(lines, work)
-            if name == "bf16":
-                bad += beyond_bf16(lines)
+            if name in BEYOND:
+                bad += BEYOND[name](lines)
             not_refused = [what for what, refused in wrong(lines, work) if not refused]
             for what in not_refused:
                 bad.append("a wrong record is accepted: " + what)

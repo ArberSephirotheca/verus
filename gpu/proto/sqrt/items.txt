@@ -1,0 +1,6 @@
+# ---- accepted: the last step of a norm, a row divided by the root of a mean square, and a host that learns which operations gave a cell
+SP1      verifies sp1_scaled_by_a_root.rs
+# ---- rejected: the host claims the row divided by the mean square itself
+SN1      rejected sn1_root_left_out.rs
+# ---- probes: the new contract is not contradictory and does not prove too much
+SV1      rejected sv1_vacuity_of_the_new_contract.rs
